@@ -511,12 +511,32 @@ async fn fetch_authorize_code(url: &str) -> String {
     query_value(&location, "code").expect("code in redirect")
 }
 
+/// The state cookie the authorize-url response set in this browser.
+fn state_cookie(state: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, state.as_bytes());
+    let name: String = digest.as_ref()[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("dnscraft_oidc_{name}={state}")
+}
+
 async fn callback(router: &Router, code: &str, state: &str) -> (StatusCode, HeaderMap, Value) {
+    callback_with(router, code, state, &state_cookie(state)).await
+}
+
+async fn callback_with(
+    router: &Router,
+    code: &str,
+    state: &str,
+    cookies: &str,
+) -> (StatusCode, HeaderMap, Value) {
     let uri = format!("{CALLBACK_PATH}?code={code}&state={state}");
     let req = Request::builder()
         .method("GET")
         .uri(uri)
         .header(header::HOST, HOST)
+        .header(header::COOKIE, cookies)
         .body(Body::empty())
         .unwrap();
     send(router.clone(), req).await
@@ -611,7 +631,12 @@ fn assert_oidc_rejection(status: StatusCode, headers: &HeaderMap, _body: &Value)
         .unwrap_or("");
     assert_eq!(location, "/login?oidc=error");
     assert!(
-        headers.get(header::SET_COOKIE).is_none(),
+        !headers.get_all(header::SET_COOKIE).iter().any(|value| {
+            value
+                .to_str()
+                .unwrap_or("")
+                .starts_with("dnscraft_session=")
+        }),
         "a rejected OIDC login must not mint a session"
     );
 }
@@ -803,6 +828,60 @@ async fn hs256_alg_confusion_is_rejected() {
     })
     .await;
     assert_oidc_rejection(status, &headers, &body);
+}
+
+// --- threat model: login CSRF, the state is bound to the browser ------------
+
+#[tokio::test]
+async fn callback_needs_the_state_cookie_of_the_browser_that_started_the_login() {
+    let harness = harness().await;
+    let (url, state) = authorize_url(&harness.router).await;
+    let code = fetch_authorize_code(&url).await;
+    let (_, other_state) = authorize_url(&harness.router).await;
+    let wrong_value = format!("{}x", state_cookie(&state));
+    for cookies in ["", &state_cookie(&other_state), &wrong_value] {
+        let (status, headers, body) = callback_with(&harness.router, &code, &state, cookies).await;
+        assert_oidc_rejection(status, &headers, &body);
+    }
+
+    // The attempts did not use up the login of the right browser, and a second
+    // tab's cookie does not get in the way.
+    let cookies = format!("{}; {}", state_cookie(&other_state), state_cookie(&state));
+    let (status, headers, body) = callback_with(&harness.router, &code, &state, &cookies).await;
+    assert_login_redirect(status, &headers, &body);
+    let set: Vec<&str> = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .collect();
+    assert_eq!(set.len(), 2, "{set:?}");
+    assert!(set[0].starts_with("dnscraft_session="), "{set:?}");
+    let (name, _) = state_cookie(&state)
+        .split_once('=')
+        .map(|(n, v)| (n.to_owned(), v.to_owned()))
+        .unwrap();
+    assert!(set[1].starts_with(&format!("{name}=;")), "{set:?}");
+    assert!(set[1].contains("Max-Age=0"), "{set:?}");
+}
+
+#[tokio::test]
+async fn authorize_url_sets_a_short_lived_state_cookie() {
+    let harness = harness().await;
+    let req = Request::builder()
+        .uri("/api/v1/auth/oidc/authorize-url")
+        .header(header::HOST, HOST)
+        .body(Body::empty())
+        .unwrap();
+    let (_, headers, body) = send(harness.router.clone(), req).await;
+    let cookie = headers[header::SET_COOKIE].to_str().unwrap();
+    let state = body["data"]["state"].as_str().unwrap();
+    assert_eq!(
+        cookie,
+        format!(
+            "{}; HttpOnly; SameSite=Lax; Path={CALLBACK_PATH}; Max-Age=600",
+            state_cookie(state)
+        )
+    );
 }
 
 // --- threat model: state is validated and one-time -------------------------

@@ -11,7 +11,10 @@ use dnscraft_policy::DnsProtocol;
 use dnscraft_proto::{Message, Rcode};
 use dnscraft_tls::CertResolver;
 use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
-use quinn::{Endpoint, EndpointConfig, RecvStream, SendStream, ServerConfig, TokioRuntime, VarInt};
+use quinn::{
+    Endpoint, EndpointConfig, ReadToEndError, RecvStream, SendStream, ServerConfig, TokioRuntime,
+    VarInt,
+};
 use rustls::ServerConfig as RustlsServerConfig;
 use tokio::sync::{Notify, Semaphore, oneshot, watch};
 
@@ -703,7 +706,9 @@ enum DoqReadError {
 async fn read_doq_message(recv: &mut RecvStream) -> Result<Vec<u8>, DoqReadError> {
     let data = match recv.read_to_end(MAX_MESSAGE_LEN + 2).await {
         Ok(d) => d,
-        Err(_) => return Err(DoqReadError::Protocol),
+        Err(ReadToEndError::TooLong) => return Err(DoqReadError::Protocol),
+        // The client cancelled the stream or the connection went away.
+        Err(ReadToEndError::Read(_)) => return Err(DoqReadError::Closed),
     };
     if data.is_empty() {
         return Err(DoqReadError::Closed);

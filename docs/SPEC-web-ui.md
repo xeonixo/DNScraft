@@ -1246,7 +1246,7 @@ Deliberately not included:
 10. **First-run local admin provisioning — resolved.** `/setup` creates the first
     local admin via public `POST /api/v1/auth/local/bootstrap` while
     `GET /api/v1/auth/bootstrap` reports `needs_setup`. The endpoint refuses once
-    any account exists (`control_api.auth.bootstrap_taken`). Env seeding via
+    any account exists or while OIDC is active (`control_api.auth.bootstrap_taken`). Env seeding via
     `DNSCRAFT_ADMIN_PASSWORD_FILE` remains supported and skips the wizard.
 11. **TLS actions — resolved.** The control-api now exposes `/tls/renew`, `/tls/revoke`,
     `/tls/rotate`, `/tls/preflight`, `/tls/dyndns`, `/tls/records`, `/tls/account`,

@@ -42,7 +42,7 @@ use crate::backend::McpBackend;
 use crate::config::McpConfig;
 use crate::rate_limit::{BucketClass, TokenRateLimiter};
 use crate::tools::McpServer;
-use crate::tools::write;
+use crate::tools::{v2_write, write};
 use dnscraft_common::clock::{Clock, SystemClock};
 
 const VERSION_HEADER: &str = "MCP-Protocol-Version";
@@ -397,7 +397,8 @@ fn bucket_class(headers: &HeaderMap) -> BucketClass {
     let name = headers
         .get(MCP_NAME_HEADER)
         .and_then(|value| value.to_str().ok());
-    if method == Some("tools/call") && name.is_some_and(write::is_write_tool) {
+    let is_write = |name| write::is_write_tool(name) || v2_write::is_v2_write_tool(name);
+    if method == Some("tools/call") && name.is_some_and(is_write) {
         BucketClass::Write
     } else {
         BucketClass::Read

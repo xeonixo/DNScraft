@@ -49,9 +49,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::Role;
-use super::ensure_same_origin;
 use super::roles::Authenticated;
 use super::sessions::{secure_cookie, session_set_cookie};
+use super::{cookie_value, ensure_same_origin};
 use crate::config::AuthConfig;
 use crate::error::ControlApiError;
 use crate::oidc_secrets;
@@ -503,11 +503,56 @@ pub(crate) async fn oidc_authorize_url(
         .unwrap_or_else(|| DEFAULT_RETURN_TO.to_owned());
     let redirect_url = callback_url(&state, &headers)?;
     let (authorization_url, csrf_state) = oidc.authorization_url(redirect_url, return_to).await?;
-    Ok(crate::api::response::success(json!({
+    let cookie = state_cookie(&state, &headers, &csrf_state, &csrf_state, PENDING_TTL_SECS)?;
+    let mut response = crate::api::response::success(json!({
         "authorization_url": authorization_url,
         "state": csrf_state,
     }))
-    .into_response())
+    .into_response();
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
+    Ok(response)
+}
+
+/// Name of the cookie that binds the login `state` to the browser that started
+/// it. The name depends on the state, so parallel logins do not overwrite each
+/// other's cookie.
+fn state_cookie_name(login_state: &str) -> String {
+    let digest = crate::audit::sha256_hex(login_state.as_bytes());
+    format!("dnscraft_oidc_{}", &digest[..16])
+}
+
+/// `Set-Cookie` value for the state cookie of `login_state`; an empty `value`
+/// with `max_age` 0 clears it. `SameSite=Lax` still sends it on the provider's
+/// redirect back to the callback.
+fn state_cookie(
+    state: &AppState,
+    headers: &HeaderMap,
+    login_state: &str,
+    value: &str,
+    max_age: i64,
+) -> Result<HeaderValue, ControlApiError> {
+    let name = state_cookie_name(login_state);
+    let secure = if request_is_secure(state, headers) {
+        "; Secure"
+    } else {
+        ""
+    };
+    HeaderValue::from_str(&format!(
+        "{name}={value}; HttpOnly; SameSite=Lax; Path={CALLBACK_PATH}; Max-Age={max_age}{secure}"
+    ))
+    .map_err(|err| ControlApiError::Internal {
+        message: format!("build OIDC state cookie: {err}"),
+    })
+}
+
+/// Whether cookies set on this request carry `Secure`.
+fn request_is_secure(state: &AppState, headers: &HeaderMap) -> bool {
+    secure_cookie(
+        state.tls_status().is_some(),
+        headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok()),
+    )
 }
 
 /// Query parameters of the authorization response.
@@ -618,7 +663,8 @@ pub(crate) async fn put_oidc_client_secret(
 }
 
 /// `GET /api/v1/auth/oidc/callback`: completes the login, sets the session
-/// cookie, and redirects the browser to the SPA (`return_to`).
+/// cookie, and redirects the browser to the SPA (`return_to`). The state cookie
+/// is cleared whatever the outcome.
 pub(crate) async fn oidc_callback(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -626,6 +672,25 @@ pub(crate) async fn oidc_callback(
     Query(query): Query<OidcCallbackQuery>,
 ) -> Result<Response, ControlApiError> {
     ensure_same_origin(&headers)?;
+    let clear = match query.state.as_deref() {
+        Some(login_state) if cookie_value(&headers, &state_cookie_name(login_state)).is_some() => {
+            Some(state_cookie(&state, &headers, login_state, "", 0)?)
+        }
+        _ => None,
+    };
+    let mut response = finish_login(state, peer, headers, query).await?;
+    if let Some(clear) = clear {
+        response.headers_mut().append(header::SET_COOKIE, clear);
+    }
+    Ok(response)
+}
+
+async fn finish_login(
+    state: AppState,
+    peer: SocketAddr,
+    headers: HeaderMap,
+    query: OidcCallbackQuery,
+) -> Result<Response, ControlApiError> {
     let oidc = match state.oidc_state() {
         Some(oidc) => oidc,
         None => return redirect_response(LOGIN_ERROR_PATH, None),
@@ -653,7 +718,16 @@ pub(crate) async fn oidc_callback(
         Some(state) => state,
         None => return redirect_response(LOGIN_ERROR_PATH, None),
     };
-    let (actor_id, role, return_to) = match oidc.complete_login(code, &csrf_state).await {
+    // Login CSRF: only the browser that started this login may finish it. The
+    // pending login stays usable for that browser.
+    let same_browser =
+        cookie_value(&headers, &state_cookie_name(&csrf_state)).as_deref() == Some(&csrf_state);
+    let login = if same_browser {
+        oidc.complete_login(code, &csrf_state).await
+    } else {
+        Err(oidc_error("OIDC state was not issued to this browser"))
+    };
+    let (actor_id, role, return_to) = match login {
         Ok(login) => login,
         Err(err) => {
             crate::audit::record_auth_event(
@@ -697,12 +771,7 @@ pub(crate) async fn oidc_callback(
     .await;
     let cookie = session_set_cookie(
         created.cookie().expose(),
-        secure_cookie(
-            state.tls_status().is_some(),
-            headers
-                .get("x-forwarded-proto")
-                .and_then(|value| value.to_str().ok()),
-        ),
+        request_is_secure(&state, &headers),
         sessions.absolute(),
     );
     let cookie = HeaderValue::from_str(&cookie).map_err(|err| ControlApiError::Internal {

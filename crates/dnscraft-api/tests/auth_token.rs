@@ -387,7 +387,9 @@ async fn missing_or_malformed_token_returns_unauthenticated() {
 async fn token_creation_requires_admin_and_all_four_scopes_are_selectable() {
     let db = db(clock()).await;
     let store = tokens(&db);
-    let app = AppState::new().with_auth(auth_state(&db));
+    let app = AppState::new()
+        .with_db(db.clone())
+        .with_auth(auth_state(&db));
     let router = app.router().layer(MockConnectInfo(test_addr()));
 
     let viewer = store
@@ -429,6 +431,15 @@ async fn token_creation_requires_admin_and_all_four_scopes_are_selectable() {
         assert!(!seen.contains(&token));
         seen.push(token);
     }
+
+    // The audit names the bearer token as what it is.
+    let rows = db.audit_list(100, 0).await.unwrap();
+    let created: Vec<_> = rows
+        .iter()
+        .filter(|row| row.action == "auth.token.create" && row.result == "ok")
+        .collect();
+    assert_eq!(created.len(), 4, "{rows:?}");
+    assert!(created.iter().all(|row| row.actor_type == "token"));
 }
 
 #[tokio::test]

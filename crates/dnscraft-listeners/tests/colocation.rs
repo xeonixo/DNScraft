@@ -7,13 +7,13 @@ mod support;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use dnscraft_listeners::{
-    ClusterAttachment, ClusterSlot, DohServeParams, DohStats, EmptyClientIds, Exposure,
-    FakeHandler, Limits, ListenerConfig, Protocol, PublicConfig, SniGate, SystemClock, TlsStats,
-    serve_doh,
+    Clock, ClusterAttachment, ClusterSlot, DohServeParams, DohStats, EmptyClientIds, Exposure,
+    FakeHandler, Limits, ListenerConfig, ManualClock, Protocol, PublicConfig, SniGate, SystemClock,
+    TlsStats, serve_doh,
 };
 use dnscraft_policy::ListenerId;
 use dnscraft_tls::{CertResolver, ReservedLabels};
@@ -27,6 +27,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use support::certs::{example_dns_cert, self_signed};
 use support::{encode_a_query, fake_a_answer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, watch};
 use tokio_rustls::TlsConnector;
@@ -87,8 +88,16 @@ fn connector(alpn: &[&[u8]]) -> TlsConnector {
     TlsConnector::from(Arc::new(cfg))
 }
 
-#[tokio::test]
-async fn cluster_path_and_doh_share_one_tcp_port() {
+struct Coloc {
+    addr: SocketAddr,
+    cluster_hits: Arc<AtomicUsize>,
+    stats: Arc<DohStats>,
+    shutdown_tx: watch::Sender<bool>,
+    join: tokio::task::JoinHandle<Result<(), dnscraft_listeners::ListenersError>>,
+}
+
+/// One DoH listener with a cluster attachment that counts its requests.
+async fn spawn_colocated(clock: Arc<dyn Clock>) -> Coloc {
     install_ring();
     let (chain, key, _) = example_dns_cert();
     let certs = Arc::new(CertResolver::new());
@@ -139,7 +148,7 @@ async fn cluster_path_and_doh_share_one_tcp_port() {
         limits: Limits::default(),
         admission: support::admission_for(&Limits::default(), &PublicConfig::default()),
         handler: Arc::new(FakeHandler::new(fake_a_answer(Ipv4Addr::new(192, 0, 2, 9)))),
-        clock: Arc::new(SystemClock),
+        clock,
         stats: Arc::clone(&stats),
         tls_stats: Arc::new(TlsStats::default()),
         certs,
@@ -162,6 +171,91 @@ async fn cluster_path_and_doh_share_one_tcp_port() {
         .await
         .unwrap()
         .unwrap();
+    Coloc {
+        addr,
+        cluster_hits,
+        stats,
+        shutdown_tx,
+        join,
+    }
+}
+
+/// HTTP/1.1 over TLS to the cluster server name, without a client certificate.
+async fn cluster_tls(addr: SocketAddr) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let server = ServerName::try_from("127.0.0.1").unwrap();
+    connector(&[b"http/1.1"])
+        .connect(server, tcp)
+        .await
+        .unwrap()
+}
+
+/// Reads until the response contains `needle`.
+async fn read_until(tls: &mut (impl AsyncRead + Unpin), needle: &str) {
+    let mut seen = Vec::new();
+    let read = async {
+        while !String::from_utf8_lossy(&seen).contains(needle) {
+            assert_ne!(tls.read_buf(&mut seen).await.unwrap(), 0, "closed early");
+        }
+    };
+    let done = tokio::time::timeout(Duration::from_secs(5), read).await;
+    assert!(
+        done.is_ok(),
+        "no {needle:?} in {:?}",
+        String::from_utf8_lossy(&seen)
+    );
+}
+
+#[tokio::test]
+async fn unauthenticated_cluster_bodies_are_bounded() {
+    let clock = Arc::new(ManualClock::new(SystemTime::UNIX_EPOCH));
+    let coloc = spawn_colocated(clock.clone()).await;
+
+    // Without a client certificate only the enroll body is read at all.
+    let mut tls = cluster_tls(coloc.addr).await;
+    tls.write_all(b"POST /cluster/v1/logs HTTP/1.1\r\nhost: x\r\ncontent-length: 999\r\n\r\n")
+        .await
+        .unwrap();
+    read_until(&mut tls, "cluster:/cluster/v1/logs").await;
+    assert_eq!(coloc.cluster_hits.load(Ordering::SeqCst), 1);
+
+    let enroll =
+        b"POST /cluster/v1/enroll HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n";
+    let mut tls = cluster_tls(coloc.addr).await;
+    tls.write_all(enroll).await.unwrap();
+    tls.write_all(b"10001\r\n").await.unwrap();
+    tls.write_all(&vec![b'a'; 0x10001]).await.unwrap();
+    read_until(&mut tls, "413 Payload Too Large").await;
+
+    // A stalled body is given up after ten seconds.
+    let mut tls = cluster_tls(coloc.addr).await;
+    tls.write_all(enroll).await.unwrap();
+    let advance = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            clock.advance(Duration::from_secs(11));
+        }
+    };
+    tokio::select! {
+        () = read_until(&mut tls, "408 Request Timeout") => {}
+        () = advance => {}
+    }
+    assert!(coloc.stats.request_timeouts.load(Ordering::Relaxed) >= 1);
+    assert_eq!(coloc.cluster_hits.load(Ordering::SeqCst), 1);
+
+    let _ = coloc.shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), coloc.join).await;
+}
+
+#[tokio::test]
+async fn cluster_path_and_doh_share_one_tcp_port() {
+    let Coloc {
+        addr,
+        cluster_hits,
+        shutdown_tx,
+        join,
+        ..
+    } = spawn_colocated(Arc::new(SystemClock)).await;
 
     // Cluster path on shared socket.
     let tcp = TcpStream::connect(addr).await.unwrap();

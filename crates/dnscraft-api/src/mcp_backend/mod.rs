@@ -1667,7 +1667,7 @@ impl McpBackend for ControlMcpBackend {
             comment: params.comment,
             tags: params.tags,
         };
-        let actor = ConfigActor::new("mcp", "token");
+        let actor = ConfigActor::new(params.token_id, "token");
         let stored = Arc::new(Mutex::new(Value::Null));
         let stored_slot = Arc::clone(&stored);
         let version = service
@@ -1695,7 +1695,7 @@ impl McpBackend for ControlMcpBackend {
             name: params.name.clone(),
             rtype: params.r#type.clone(),
         };
-        let actor = ConfigActor::new("mcp", "token");
+        let actor = ConfigActor::new(params.token_id, "token");
         let version = service
             .mutate(&actor, "mcp.delete_policy_record", None, move |snapshot| {
                 delete_policy_record(snapshot, key)?;

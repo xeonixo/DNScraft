@@ -1004,3 +1004,44 @@ async fn shutdown_drains_inflight_doq_stream() {
         .unwrap()
         .unwrap();
 }
+
+/// A client that resets a query stream cancels the query (RFC 9250 section 4.3.1);
+/// it must not be struck or lose its connection. The harness bans after two strikes.
+#[tokio::test]
+async fn reset_streams_are_not_protocol_violations() {
+    install_ring();
+    let engine = policy_engine_with_client_ids(&["phone"]).await;
+    let gate = SniGate {
+        public_domain: DOMAIN.into(),
+        reserved: Arc::new(std::sync::RwLock::new(ReservedLabels::new(
+            ["node1".into()],
+        ))),
+        registry: Arc::new(PolicyClientIds(engine)),
+    };
+    let (pem, key, _) = example_dns_cert();
+    let certs = Arc::new(CertResolver::new());
+    certs.install(&pem, &key).unwrap();
+    let doq = DoqHarness::spawn(
+        Exposure::Public,
+        Limits::default(),
+        gate,
+        certs,
+        Ipv4Addr::new(192, 0, 2, 9),
+    )
+    .await;
+
+    let conn = connect_doq(doq.addr, "phone.dns.example.com").await;
+    for _ in 0..3 {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(&[0]).await.unwrap();
+        // Let the server start reading before the reset.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        send.reset(quinn::VarInt::from_u32(0)).unwrap();
+        let _ = recv.read_to_end(64).await;
+    }
+    let answer = query_on_stream(&conn, &encode_a_query(0, "example.com.")).await;
+    assert!(!answer.is_empty());
+    assert_eq!(doq.stats.protocol_errors.load(Ordering::Relaxed), 0);
+    connect_doq(doq.addr, "phone.dns.example.com").await;
+    doq.stop().await;
+}

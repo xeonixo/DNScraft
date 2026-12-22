@@ -189,21 +189,27 @@ pub(crate) async fn list_domain_zone_records(
 /// `POST /api/v1/domain-zones/{zone_id}/records`.
 pub(crate) async fn create_domain_zone_record(
     State(state): State<AppState>,
+    auth: Option<Extension<Authenticated>>,
     Path(zone_id): Path<String>,
     body: Result<Json<CreateDomainZoneRecordBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
     let body = json_body(body, "tls.config.invalid")?;
-    let admin = tls_admin(&state)?;
-    require_cloudflare_token(&state, admin.as_ref()).await?;
-    let record = admin
-        .create_domain_zone_record(&zone_id, record_value_from_create(&body))
-        .await?;
-    Ok(success(record))
+    let value = record_value_from_create(&body);
+    let target = json!({ "zone_id": zone_id, "record": value });
+    let result = async {
+        let admin = tls_admin(&state)?;
+        require_cloudflare_token(&state, admin.as_ref()).await?;
+        admin.create_domain_zone_record(&zone_id, value).await
+    }
+    .await;
+    audit_record(&state, auth, "domain_zones.record.create", &target, &result).await;
+    Ok(success(result?))
 }
 
 /// `PUT /api/v1/domain-zones/{zone_id}/records`.
 pub(crate) async fn update_domain_zone_record(
     State(state): State<AppState>,
+    auth: Option<Extension<Authenticated>>,
     Path(zone_id): Path<String>,
     body: Result<Json<UpdateDomainZoneRecordBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
@@ -212,17 +218,24 @@ pub(crate) async fn update_domain_zone_record(
     if record_id.is_empty() {
         return Err(ControlApiError::config("id is required"));
     }
-    let admin = tls_admin(&state)?;
-    require_cloudflare_token(&state, admin.as_ref()).await?;
-    let record = admin
-        .update_domain_zone_record(&zone_id, record_id, record_value_from_update(&body))
-        .await?;
-    Ok(success(record))
+    let value = record_value_from_update(&body);
+    let target = json!({ "zone_id": zone_id, "record_id": record_id, "record": value });
+    let result = async {
+        let admin = tls_admin(&state)?;
+        require_cloudflare_token(&state, admin.as_ref()).await?;
+        admin
+            .update_domain_zone_record(&zone_id, record_id, value)
+            .await
+    }
+    .await;
+    audit_record(&state, auth, "domain_zones.record.update", &target, &result).await;
+    Ok(success(result?))
 }
 
 /// `DELETE /api/v1/domain-zones/{zone_id}/records`.
 pub(crate) async fn delete_domain_zone_record(
     State(state): State<AppState>,
+    auth: Option<Extension<Authenticated>>,
     Path(zone_id): Path<String>,
     body: Result<Json<DeleteDomainZoneRecordBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
@@ -231,10 +244,32 @@ pub(crate) async fn delete_domain_zone_record(
     if record_id.is_empty() {
         return Err(ControlApiError::config("id is required"));
     }
-    let admin = tls_admin(&state)?;
-    require_cloudflare_token(&state, admin.as_ref()).await?;
-    admin.delete_domain_zone_record(&zone_id, record_id).await?;
+    let target = json!({ "zone_id": zone_id, "record_id": record_id });
+    let result = async {
+        let admin = tls_admin(&state)?;
+        require_cloudflare_token(&state, admin.as_ref()).await?;
+        admin.delete_domain_zone_record(&zone_id, record_id).await
+    }
+    .await;
+    audit_record(&state, auth, "domain_zones.record.delete", &target, &result).await;
+    result?;
     Ok(success(json!({ "deleted": true, "id": record_id })))
+}
+
+/// Audits one record write at the DNS provider, which creates no config version.
+async fn audit_record<T>(
+    state: &AppState,
+    auth: Option<Extension<Authenticated>>,
+    action: &str,
+    target: &Value,
+    result: &Result<T, ControlApiError>,
+) {
+    if let Some(config) = state.config_service() {
+        let error_code = result.as_ref().err().map(ControlApiError::code);
+        config
+            .record_action(&actor(auth), action, None, Some(target), error_code)
+            .await;
+    }
 }
 
 /// `POST /api/v1/domain-zones/attach`.

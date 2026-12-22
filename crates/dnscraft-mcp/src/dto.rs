@@ -1019,6 +1019,8 @@ pub struct UpsertPolicyRecordParams {
     pub overrides: Option<std::collections::BTreeMap<String, Value>>,
     pub comment: Option<String>,
     pub tags: Option<Vec<String>>,
+    /// Calling token; the backend audits the change under this id.
+    pub token_id: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1033,6 +1035,8 @@ pub struct DeletePolicyRecordParams {
     pub name: String,
     #[serde(rename = "type")]
     pub r#type: String,
+    /// Calling token; the backend audits the change under this id.
+    pub token_id: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

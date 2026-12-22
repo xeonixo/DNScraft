@@ -101,6 +101,10 @@ const MAX_SUCCESS_SOURCES: usize = 1_024;
 /// no length floor — existing hashes stay valid).
 const MIN_BOOTSTRAP_PASSWORD_LEN: usize = 8;
 
+/// Longest accepted username in bytes. Usernames reach the audit log before
+/// anyone is authenticated, so their size must be bounded.
+const MAX_USERNAME_BYTES: usize = 128;
+
 /// Audit action for the one-shot first-admin create.
 const BOOTSTRAP_ACTION: &str = "auth.local.bootstrap";
 
@@ -364,6 +368,10 @@ impl LocalAccountStore {
         username: &str,
         password: String,
     ) -> Result<Role, ControlApiError> {
+        // Refused before anything is stored, with the answer of a wrong password.
+        if username.len() > MAX_USERNAME_BYTES {
+            return Err(ControlApiError::AuthLocal);
+        }
         let now = self.db.now_unix();
         let window = self.lock_window.as_secs() as i64;
         if self.source_locked(source, now, window) {
@@ -717,7 +725,8 @@ pub(crate) struct LocalLoginRequest {
 /// `GET /api/v1/auth/bootstrap`: whether the SPA should show the first-run wizard.
 #[derive(Serialize)]
 pub(crate) struct BootstrapStatus {
-    /// True only when local login is enabled and no account exists yet.
+    /// True only when local login is enabled, no account exists yet and OIDC
+    /// is off.
     needs_setup: bool,
     /// Whether `POST /auth/local/login` (and bootstrap) are mounted.
     local_login: bool,
@@ -776,8 +785,8 @@ pub(crate) async fn auth_bootstrap_status(
 ) -> Result<axum::Json<crate::api::response::Success<BootstrapStatus>>, ControlApiError> {
     let local = state.local_login_store();
     let needs_setup = match local {
-        Some(store) => store.is_empty().await?,
-        None => false,
+        Some(store) if state.oidc_state().is_none() => store.is_empty().await?,
+        _ => false,
     };
     let oidc = state
         .oidc_runtime()
@@ -793,8 +802,9 @@ pub(crate) async fn auth_bootstrap_status(
 ///
 /// Creates an `admin` local account, audits `auth.local.bootstrap`, and returns
 /// the same cookie session shape as login. Refused with
-/// `control_api.auth.bootstrap_taken` once any account exists, and unavailable
-/// on cluster sub-nodes (accounts replicate from the master).
+/// `control_api.auth.bootstrap_taken` once any account exists or while OIDC is
+/// active (its admins own the system then), and unavailable on cluster
+/// sub-nodes (accounts replicate from the master).
 pub(crate) async fn local_bootstrap(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -813,8 +823,21 @@ pub(crate) async fn local_bootstrap(
             message: "local login is not configured".to_owned(),
         })?
         .clone();
+    if req.username.len() > MAX_USERNAME_BYTES {
+        return Err(ControlApiError::config(format!(
+            "local account username must be at most {MAX_USERNAME_BYTES} bytes"
+        )));
+    }
     let actor_id = req.username.trim().to_owned();
-    match local.bootstrap_admin(&req.username, &req.password).await {
+    let created = if state.oidc_state().is_some() {
+        Err(ControlApiError::Module {
+            code: "control_api.auth.bootstrap_taken",
+            params: None,
+        })
+    } else {
+        local.bootstrap_admin(&req.username, &req.password).await
+    };
+    match created {
         Ok(()) => {
             let _ = local.audit(BOOTSTRAP_ACTION, &actor_id, "ok", None).await;
         }

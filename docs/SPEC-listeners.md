@@ -80,10 +80,11 @@ Every query is admitted before policy sees it:
 1. **Source class:** `private` = RFC 1918, loopback, link-local, ULA `fc00::/7`, CGNAT `100.64.0.0/10`,
    IPv4-mapped forms of these; everything else is `public`. For DoH, the classified address is the
    **effective client IP**: when the TCP peer is in `control_api.trusted_proxies`, the peer's
-   `X-Forwarded-For` is walked right-to-left (same rule as the control API) and the first
+   `X-Forwarded-For` (all header lines, in order) is walked right-to-left (same rule as the control API) and the first
    non-trusted hop is used; otherwise the TCP peer. Spoofed XFF from untrusted peers is ignored.
    Connection accept still keys off the TCP peer (so a reverse proxy keeps its connection);
-   per-request path admission, rate limits, and ban strikes use the effective IP.
+   per-request path admission, web UI/API access (private/public, `allowed_cidrs`, bans), rate
+   limits, and ban strikes use the effective IP.
 2. **Do53 from a public source** (any listener): dropped silently (UDP) / connection closed (TCP);
    counted as `listeners.admission.public_do53`. Never answered (SPEC.md "Internet exposure").
 3. **Public listener, public source:** requires a registered Client ID.
@@ -98,7 +99,8 @@ Every query is admitted before policy sees it:
    limit") and per Client ID for public sources. Over limit → UDP: drop; TCP/DoT/DoQ: `REFUSED`;
    DoH: `429`. Defaults in the configuration excerpt.
 6. **Temporary bans:** a public source IP that collects `ban_strikes` strikes (unknown Client ID,
-   failed TLS handshake, malformed DoH/DoQ framing) within `ban_window` is banned for `ban_duration`:
+   failed TLS handshake, malformed DoH/DoQ framing including an over-length body; a stream reset or a
+   body the client breaks off is a cancelled request, not a strike) within `ban_window` is banned for `ban_duration`:
    connections/handshakes from it are closed immediately. Bans and buckets live in bounded tables
    (LRU, `max_tracked_sources`), so a spoofed-source flood cannot grow memory.
 

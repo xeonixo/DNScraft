@@ -250,6 +250,10 @@ struct Master {
 }
 
 async fn start_master(name: &str, ingest: Arc<dyn LogIngest>) -> Master {
+    start_master_with(name, ingest, QuotaConfig::default()).await
+}
+
+async fn start_master_with(name: &str, ingest: Arc<dyn LogIngest>, quota: QuotaConfig) -> Master {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let dir = TestDir::new(name);
@@ -267,7 +271,7 @@ async fn start_master(name: &str, ingest: Arc<dyn LogIngest>) -> Master {
             },
             server_name: "127.0.0.1".to_owned(),
             node_cert_ttl: NODE_CERT_TTL,
-            quota: QuotaConfig::default(),
+            quota,
             timing: dnscraft_cluster::TimingConfig::default(),
         },
         ca,
@@ -486,6 +490,34 @@ async fn zstd_log_batch_round_trips_and_shrinks_wire_size() {
     assert_eq!(plain_client.post_logs(&next).await.unwrap(), 41);
     assert_eq!(ingest.inserted(), 41);
 
+    master.server.shutdown().await;
+}
+
+/// `cluster.log.max_batch_bytes` allows batches of up to 16 MiB.
+#[tokio::test]
+async fn log_batch_above_two_mebibytes_is_accepted() {
+    let ingest = Arc::new(MockIngest::default());
+    let quota = QuotaConfig {
+        max_log_bytes_per_second: 64 * 1024 * 1024,
+        ..QuotaConfig::default()
+    };
+    let master = start_master_with("large", Arc::clone(&ingest) as _, quota).await;
+    let identity = enroll_node(&master, "node-a").await;
+    let client = ClusterClient::new(&master.url, &identity, master.clock.clone())
+        .unwrap()
+        .with_compression(false, 1);
+    let batch = LogBatch {
+        protocol: dnscraft_cluster::PROTOCOL_VERSION,
+        node_id: "node-a".to_owned(),
+        first_seq: 1,
+        last_seq: 1,
+        records: vec![LogRecord {
+            id: "r1".to_owned(),
+            record: json!({ "id": "r1", "seq": 1, "padding": "x".repeat(15 * 1024 * 1024) }),
+        }],
+    };
+    assert_eq!(client.post_logs(&batch).await.unwrap(), 1);
+    assert_eq!(ingest.inserted(), 1);
     master.server.shutdown().await;
 }
 

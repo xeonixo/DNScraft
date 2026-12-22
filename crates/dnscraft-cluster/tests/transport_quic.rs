@@ -15,6 +15,8 @@ use dnscraft_cluster::{
 };
 use dnscraft_common::clock::ManualClock;
 use dnscraft_common::secret::Secret;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 use serde_json::Value;
 
 struct NoWrites;
@@ -171,5 +173,62 @@ async fn h2_only_skips_quic() {
         client.fallback_reason(),
         Some(dnscraft_cluster::FallbackReason::ModeH2Only)
     );
+    env.server.shutdown().await;
+}
+
+/// HTTP/3 without a client certificate: only the enroll body is read, up to its cap.
+#[tokio::test]
+async fn quic_bounds_bodies_of_peers_without_a_certificate() {
+    let env = start_env().await;
+    let ca = std::fs::read(env.dir.join("ca.pem")).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(&ca).unwrap())
+        .unwrap();
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut endpoint = quinn::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let conn = endpoint
+        .connect(env.server.addr(), "127.0.0.1")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut driver, mut requests) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    let post = |path: &str| {
+        http::Request::post(format!("{}{path}", env.url))
+            .body(())
+            .unwrap()
+    };
+    let wait = Duration::from_secs(5);
+
+    // The request is never finished; the answer must not wait for the body.
+    let mut logs = requests
+        .send_request(post("/cluster/v1/logs"))
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(wait, logs.recv_response())
+        .await
+        .expect("answered without reading the body")
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
+
+    let mut enroll = requests
+        .send_request(post("/cluster/v1/enroll"))
+        .await
+        .unwrap();
+    let _ = enroll.send_data(vec![b'a'; 64 * 1024 + 1].into()).await;
+    let response = tokio::time::timeout(wait, enroll.recv_response())
+        .await
+        .expect("given up at the cap");
+    assert!(response.is_err(), "over-length enroll body must be refused");
     env.server.shutdown().await;
 }

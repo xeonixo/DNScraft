@@ -558,28 +558,15 @@ async fn upsert_policy_record(
         overrides: args.overrides.map(|map| map.into_iter().collect()),
         comment: args.comment,
         tags: args.tags,
+        token_id: token.token_id.clone(),
     };
     match server.backend.upsert_policy_record(params).await {
         Ok(result) => {
-            let after = json!({
+            // The backend audits the config change with this token's id.
+            tool_ok(json!({
                 "version": result.version,
                 "record": result.record,
-            });
-            if record(
-                server,
-                token,
-                "mcp.upsert_policy_record",
-                None,
-                Some(after.clone()),
-                AuditResult::Success,
-                None,
-            )
-            .await
-            .is_err()
-            {
-                return audit_failed("mcp.upsert_policy_record");
-            }
-            tool_ok(after)
+            }))
         }
         Err(error) => tool_error(error.code(), error.params().unwrap_or_else(|| json!({}))),
     }
@@ -605,30 +592,17 @@ async fn delete_policy_record_tool(
     let params = DeletePolicyRecordParams {
         name: args.name,
         r#type: args.record_type,
+        token_id: token.token_id.clone(),
     };
     match server.backend.delete_policy_record(params).await {
         Ok(result) => {
-            let after = json!({
+            // The backend audits the config change with this token's id.
+            tool_ok(json!({
                 "deleted": result.deleted,
                 "version": result.version,
                 "name": sanitize(&result.name, CAP_DOMAIN),
                 "type": sanitize(&result.r#type, CAP_LIST_ID),
-            });
-            if record(
-                server,
-                token,
-                "mcp.delete_policy_record",
-                None,
-                Some(after.clone()),
-                AuditResult::Success,
-                None,
-            )
-            .await
-            .is_err()
-            {
-                return audit_failed("mcp.delete_policy_record");
-            }
-            tool_ok(after)
+            }))
         }
         Err(error) => tool_error(error.code(), error.params().unwrap_or_else(|| json!({}))),
     }

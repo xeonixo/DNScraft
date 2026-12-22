@@ -171,6 +171,11 @@ upstream messages are ordinary `POST`s on the same session (`/cluster/v1/logs`,
 `/cluster/v1/writes`, `/cluster/v1/heartbeat`, `/cluster/v1/renew`,
 `/cluster/v1/tls/certificate`). No custom framing or webhook callbacks.
 
+**Request bodies:** a shared DoH listener and the QUIC listener buffer a body only up to
+a limit: 64 KiB within 10 s for `/cluster/v1/enroll`, otherwise about 22 MiB (a 16 MiB
+log batch in its zstd/base64 envelope) within 60 s. Without a client certificate, only
+the enroll body is read. The cluster's own TCP listener applies the same size limits.
+
 **Protocol version 2 (default for new deployments; ADR-0008):**
 
 | Aspect | v2 (preferred) | v1 (compatible) |

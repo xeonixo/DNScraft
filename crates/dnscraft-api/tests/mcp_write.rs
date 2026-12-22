@@ -1239,3 +1239,38 @@ async fn propose_exception_is_capped_per_set_and_expired_proposals_free_a_slot()
         .expect("expired proposals are pruned");
     assert_eq!(current_proposals(&h).await.len(), 1);
 }
+
+#[tokio::test]
+async fn policy_record_tools_write_one_audit_row_under_the_token() {
+    let h = harness().await;
+    let created = h
+        .tokens
+        .create("actor-w".into(), "write".into(), Scope::McpWrite, None)
+        .await
+        .expect("write token");
+    let config = McpConfig {
+        enabled: true,
+        write_tools_enabled: true,
+        ..McpConfig::default()
+    };
+    let router = mcp_router(h.backend.clone(), config);
+    let record = json!({ "name": "nas.lan", "type": "A", "rdata": "192.168.1.5" });
+    let key = json!({ "name": "nas.lan", "type": "A" });
+    for (tool, args) in [
+        ("upsert_policy_record", record),
+        ("delete_policy_record", key),
+    ] {
+        let (status, body) = mcp_tool(&router, created.plaintext().expose(), tool, args).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!tool_is_error(&body), "{body}");
+        let rows = audits(&h).await;
+        let rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == format!("mcp.{tool}"))
+            .collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].actor_id, created.id());
+        assert_eq!(rows[0].actor_type, "token");
+        assert!(rows[0].config_version.is_some());
+    }
+}

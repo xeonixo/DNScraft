@@ -282,6 +282,54 @@ async fn web_access_refuses_public_without_auth() {
     );
 }
 
+/// With OIDC active the public bootstrap is closed, so no local account is needed.
+#[tokio::test]
+async fn web_access_may_be_public_with_oidc_only() {
+    let clock = Arc::new(ManualClock::new(
+        UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+    ));
+    let db = Db::open_in_memory(clock.clone()).await.unwrap();
+    let service = ConfigService::new(
+        ConfigStore::new(db.clone()),
+        Audit::new(db.clone()),
+        ModuleAppliers::default(),
+        "node-a",
+    );
+    let sessions = SessionStore::new(
+        db.clone(),
+        Duration::from_secs(3600),
+        Duration::from_secs(12 * 3600),
+    );
+    let tokens = TokenStore::new(db.clone(), Duration::from_secs(365 * 24 * 3600));
+    let admin = tokens
+        .create("admin".into(), "admin".into(), Scope::Admin, None)
+        .await
+        .unwrap();
+    let bearer = Some(admin.plaintext().expose());
+    let state = AppState::new()
+        .with_clock(clock)
+        .with_db(db)
+        .with_auth(AuthState::new(sessions, tokens))
+        .with_config_service(Arc::new(service));
+    let put = || Some(json!({ "public_enabled": true }));
+
+    let uri = "/api/v1/web-access";
+    let (status, body) = call(&state, Method::PUT, uri, put(), bearer).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let oidc = dnscraft_api::OidcState::from_config(&dnscraft_api::AuthConfig {
+        oidc_enabled: true,
+        oidc_issuer: "https://idp.example".to_owned(),
+        oidc_client_id: "dnscraft".to_owned(),
+        ..Default::default()
+    })
+    .unwrap()
+    .expect("configured");
+    let state = state.with_oidc(Arc::new(oidc));
+    let (status, body) = call(&state, Method::PUT, uri, put(), bearer).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 struct FakeBans(std::sync::Mutex<Vec<BannedSource>>);
 
 impl WebBans for FakeBans {

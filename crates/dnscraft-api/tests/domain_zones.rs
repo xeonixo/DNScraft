@@ -99,6 +99,7 @@ fn tls_cfg() -> TlsConfig {
 struct Harness {
     router: Router,
     tokens: TokenStore,
+    db: Db,
     mock: MockCloudflare,
     #[allow(dead_code)]
     data_dir: PathBuf,
@@ -181,7 +182,7 @@ async fn harness(with_token: bool) -> Harness {
     );
 
     let router = AppState::new()
-        .with_db(db)
+        .with_db(db.clone())
         .with_config_service(service)
         .with_auth(auth)
         .with_tls_admin(Arc::new(EngineTlsAdmin::new(engine)))
@@ -191,6 +192,7 @@ async fn harness(with_token: bool) -> Harness {
     Harness {
         router,
         tokens,
+        db,
         mock,
         data_dir,
     }
@@ -531,6 +533,46 @@ async fn mutate_records_admin_only_and_crud_round_trip() {
     .await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["code"], "control_api.config.invalid");
+
+    let (code, body) = request_json(
+        &harness.router,
+        Method::DELETE,
+        &path,
+        Some(&admin),
+        Some(json!({ "id": "no-such-record" })),
+    )
+    .await;
+    assert_ne!(code, StatusCode::OK, "{body}");
+    let failure = body["error"]["code"].as_str().unwrap().to_owned();
+
+    // Every write that passed authorization is audited, newest first.
+    let rows = harness.db.audit_list(20, 0).await.unwrap();
+    let rows: Vec<_> = rows
+        .iter()
+        .filter(|row| row.action.starts_with("domain_zones.record."))
+        .map(|row| (&row.action[20..], row.error_code.as_deref()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("delete", Some(failure.as_str())),
+            ("create", Some("control_api.config.invalid")),
+            ("delete", None),
+            ("create", None),
+            ("update", None),
+            ("create", None),
+        ]
+    );
+    let rows = harness.db.audit_list(20, 0).await.unwrap();
+    let update = rows
+        .iter()
+        .find(|row| row.action == "domain_zones.record.update")
+        .unwrap();
+    assert_eq!(update.actor_type, "token");
+    let target: Value = serde_json::from_str(update.after.as_deref().unwrap()).unwrap();
+    assert_eq!(target["zone_id"], ZONE_ID);
+    assert_eq!(target["record_id"], record_id);
+    assert_eq!(target["record"]["content"], "203.0.113.81");
 
     let mem = harness.mock.records().await;
     assert!(mem.iter().all(|r| r.id != record_id));

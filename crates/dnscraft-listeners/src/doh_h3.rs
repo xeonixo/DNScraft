@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
+use dnscraft_common::net::cluster_body_limits;
 use dnscraft_tls::CertResolver;
 use http::header;
 use http::{Method, Request, StatusCode};
@@ -449,12 +450,8 @@ where
             Ok(Some(resolver)) => {
                 let attachment = attachment.clone();
                 let peer_cert = peer_cert.clone();
-                // Bound the request-body read only; the NDJSON response may sit quiet.
-                let body_timeout = shared.doh.limits.tcp_idle_timeout;
                 tokio::spawn(async move {
-                    let _ =
-                        dispatch_cluster_h3(resolver, attachment, peer, peer_cert, body_timeout)
-                            .await;
+                    let _ = dispatch_cluster_h3(resolver, attachment, peer, peer_cert).await;
                 });
             }
             Ok(None) => return,
@@ -468,7 +465,6 @@ async fn dispatch_cluster_h3(
     attachment: ClusterAttachment,
     peer: SocketAddr,
     peer_cert: Option<Vec<u8>>,
-    body_timeout: Duration,
 ) -> Result<(), ()> {
     let (req, mut stream) = resolver.resolve_request().await.map_err(|_| ())?;
     let (parts, ()) = req.into_parts();
@@ -482,29 +478,23 @@ async fn dispatch_cluster_h3(
         return Ok(());
     }
 
-    // Cap stalled /cluster uploads; leave the response stream uncapped so Prefer-QUIC
-    // NDJSON can stay quiet between pushes (keep-alive holds the QUIC connection).
+    // Cap /cluster uploads in size and time; leave the response stream uncapped so
+    // Prefer-QUIC NDJSON can stay quiet between pushes (keep-alive holds the QUIC connection).
     let mut body = Vec::new();
-    let body_read = async {
-        loop {
-            match stream.recv_data().await {
-                Ok(Some(mut chunk)) => {
-                    // Cluster H3 currently carries stream hello / small POSTs only.
-                    const MAX_CLUSTER_H3_BODY: usize = 256 * 1024;
-                    if body.len().saturating_add(chunk.remaining()) > MAX_CLUSTER_H3_BODY {
-                        return Err(());
-                    }
-                    body.extend_from_slice(chunk.chunk());
-                    chunk.advance(chunk.remaining());
+    if let Some((limit, timeout)) = cluster_body_limits(parts.uri.path(), peer_cert.is_some()) {
+        let body_read = async {
+            while let Some(mut chunk) = stream.recv_data().await.map_err(|_| ())? {
+                if body.len().saturating_add(chunk.remaining()) > limit {
+                    return Err(());
                 }
-                Ok(None) => return Ok(()),
-                Err(_) => return Err(()),
+                body.extend_from_slice(chunk.chunk());
+                chunk.advance(chunk.remaining());
             }
-        }
-    };
-    match tokio::time::timeout(body_timeout, body_read).await {
-        Ok(Ok(())) => {}
-        _ => return Err(()),
+            Ok(())
+        };
+        tokio::time::timeout(timeout, body_read)
+            .await
+            .map_err(|_| ())??;
     }
     let request = Request::from_parts(parts, Bytes::from(body));
     let response = (attachment.handler)(peer, peer_cert, request).await;

@@ -26,13 +26,14 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Extension, State};
+use axum::extract::{DefaultBodyLimit, Extension, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dnscraft_common::clock::Clock;
+use dnscraft_common::net::{MAX_CLUSTER_BODY_BYTES, MAX_CLUSTER_ENROLL_BODY_BYTES};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
 use rcgen::{
@@ -949,8 +950,11 @@ fn router(state: Arc<ServerState>) -> Router {
         ));
 
     Router::new()
-        .route("/cluster/v1/enroll", post(enroll))
-        .merge(protected)
+        .route(
+            "/cluster/v1/enroll",
+            post(enroll).layer(DefaultBodyLimit::max(MAX_CLUSTER_ENROLL_BODY_BYTES)),
+        )
+        .merge(protected.layer(DefaultBodyLimit::max(MAX_CLUSTER_BODY_BYTES)))
         .fallback(not_found)
         .with_state(state)
 }

@@ -465,3 +465,62 @@ fn existing_error_codes_and_statuses_still_hold() {
         "control_api.auth.locked"
     );
 }
+
+/// An SSO-only install has no local account; that must not let anyone who
+/// reaches the API create the first admin.
+#[tokio::test]
+async fn bootstrap_is_closed_while_oidc_is_active() {
+    let db = db(clock()).await;
+    let sessions = SessionStore::new(db.clone(), IDLE, ABSOLUTE);
+    let auth = AuthState::new(sessions, TokenStore::new(db.clone(), MAX_TTL));
+    let local = LocalAccountStore::new(db.clone(), MAX_ATTEMPTS, WINDOW);
+    let oidc = dnscraft_api::OidcState::from_config(&dnscraft_api::AuthConfig {
+        oidc_enabled: true,
+        oidc_issuer: "https://idp.example".to_owned(),
+        oidc_client_id: "dnscraft".to_owned(),
+        ..Default::default()
+    })
+    .unwrap()
+    .expect("configured");
+    let router = AppState::new()
+        .with_auth(auth)
+        .with_local_login(local.clone())
+        .with_oidc(Arc::new(oidc))
+        .router()
+        .layer(MockConnectInfo(test_addr()));
+
+    let req = Request::builder()
+        .uri("/api/v1/auth/bootstrap")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = send(router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["needs_setup"], false);
+
+    let (status, headers, body) = bootstrap(&router, "owner", PASSWORD).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "control_api.auth.bootstrap_taken");
+    assert!(headers.get(header::SET_COOKIE).is_none());
+    assert!(local.is_empty().await.unwrap());
+}
+
+/// Usernames are audited before anyone is authenticated, so their size is capped.
+#[tokio::test]
+async fn oversized_usernames_are_refused_without_an_audit_row() {
+    let long = "a".repeat(129);
+    let (router, _, _, db) = setup(clock()).await;
+    let (status, _, body) = login(&router, &long, PASSWORD).await;
+    let (wrong_status, _, wrong) = login(&router, "nobody", PASSWORD).await;
+    assert_eq!(status, wrong_status);
+    assert_eq!(body["error"]["code"], wrong["error"]["code"]);
+    let rows = db.audit_list(10, 0).await.unwrap();
+    assert_eq!(rows.len(), 1, "only the short name is audited: {rows:?}");
+    assert_eq!(rows[0].actor_id, "nobody");
+
+    let (router, local, _, db) = empty_setup(clock()).await;
+    let (status, _, body) = bootstrap(&router, &long, PASSWORD).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "control_api.config.invalid");
+    assert!(local.is_empty().await.unwrap());
+    assert!(db.audit_list(10, 0).await.unwrap().is_empty());
+}

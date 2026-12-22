@@ -213,8 +213,8 @@ async fn refuse_public_with_bootstrap_auth(state: &AppState) -> Result<(), Contr
     let Some(auth) = state.auth_state() else {
         return Err(bootstrap("no_auth"));
     };
-    let snap = auth.auth_snapshot().await?;
-    if snap.oidc.is_none() && snap.local_accounts.is_empty() {
+    // The same OIDC check that closes the public first-admin bootstrap.
+    if state.oidc_state().is_none() && auth.auth_snapshot().await?.local_accounts.is_empty() {
         return Err(bootstrap("no_auth"));
     }
     Ok(())

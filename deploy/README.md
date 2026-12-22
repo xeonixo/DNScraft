@@ -94,7 +94,7 @@ Supply secrets at runtime through environment variables or `*_FILE` paths (Docke
 | `DNSCRAFT_TLS_CERT` / `DNSCRAFT_TLS_CERT_FILE` | PEM chain for DoT/DoH/DoQ listeners |
 | `DNSCRAFT_TLS_KEY` / `DNSCRAFT_TLS_KEY_FILE` | PEM private key |
 | `DNSCRAFT_OIDC_CLIENT_SECRET` / `*_FILE` | OIDC client secret (control-api auth) |
-| `DNSCRAFT_ADMIN_PASSWORD_FILE` | Seeds the local `break-glass` admin on a fresh install (only while no local account exists) |
+| `DNSCRAFT_ADMIN_PASSWORD_FILE` | Seeds the local `break-glass` admin on a fresh install (only while no local account exists). Also the way in when OIDC is broken |
 | `DNSCRAFT_UNIFI_API_KEY` / `*_FILE` | UniFi integration |
 | `DNSCRAFT_CLOUDFLARE_API_TOKEN` / `*_FILE` | ACME DNS-01 (see `dnscraft-tls`) |
 | `DNSCRAFT_CLUSTER_JOIN_TOKEN` / `*_FILE` | Sub-node enrollment |
@@ -120,7 +120,7 @@ Public encrypted listeners (`192.0.2.1`, `example.com`) stay commented in `dnscr
 
 ### Source classification & proxies
 
-Do53 / DoT / DoQ classify a client from the **TCP/UDP peer**. DoH uses the same peer unless the peer is listed in `control_api.trusted_proxies` and sends `X-Forwarded-For`; then admission, query-log enrichment, and policy see the forwarded client IP (right-to-left trusted-hop walk, same as the control API). The TCP peer is still recorded as `peer_ip` on the query-log row when it differs.
+Do53 / DoT / DoQ classify a client from the **TCP/UDP peer**. DoH uses the same peer unless the peer is listed in `control_api.trusted_proxies` and sends `X-Forwarded-For`; then admission, web UI access (including `allowed_cidrs`), bans, query-log enrichment, and policy see the forwarded client IP (right-to-left trusted-hop walk, same as the control API). The TCP peer is still recorded as `peer_ip` on the query-log row when it differs.
 
 Without trusted proxies, Docker's userland proxy, NAT, and reverse proxies replace the real client address with the proxy's, so every DoH client can look private. In that case:
 
@@ -134,7 +134,7 @@ The control API warns at startup when it shares a DoH listener and `trusted_prox
 
 - [ ] **TLS and auth before publishing 443.** Configure `DNSCRAFT_TLS_*` or `[tls]` ACME, and do not expose the control API as plain HTTP.
 - [ ] **Public web access stays off.** It is off by default. Enable it only on purpose, through the web-access setting (`/api/v1/web-access`, stored as `control_api_settings.web_access.public_enabled`). Optional `allowed_cidrs` limits which public addresses may reach it; private addresses stay allowed either way. The API still does not open its own public socket.
-- [ ] **Break-glass admin.** Set `DNSCRAFT_ADMIN_PASSWORD_FILE` for the first boot to seed the `break-glass` admin. Create your normal accounts, then remove the variable and file. Existing accounts are never overwritten.
+- [ ] **Break-glass admin.** Set `DNSCRAFT_ADMIN_PASSWORD_FILE` for the first boot to seed the `break-glass` admin. Create your normal accounts, then remove the variable and file. Existing accounts are never overwritten. While OIDC is active, `/setup` does not offer to create the first admin. If OIDC breaks on an install without local accounts, set the variable, restart and log in as `break-glass`.
 - [ ] **Reverse proxy.** Set `control_api.trusted_proxies` to the proxy's address (as seen by the node). The proxy must send `X-Forwarded-For` and `X-Forwarded-Proto`. Both the control API and DoH honour those headers only from trusted proxies, so query-log names and DoH admission follow the real client.
 - [ ] **Public DoH.** Public DoH listeners need Client IDs (`<id>.dns.<domain>` or `/dns-query/<id>`). Do not run an open DoH listener on a public address.
 - [ ] **HTTP/3.** For DoH over HTTP/3, publish UDP 443 as well (`443:443/udp`). Compose currently publishes only TCP 443.

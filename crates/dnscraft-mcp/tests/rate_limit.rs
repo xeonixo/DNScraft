@@ -149,6 +149,16 @@ async fn read_and_write_tools_have_separate_buckets() {
 }
 
 #[tokio::test]
+async fn v2_write_tools_use_the_write_bucket() {
+    let server = spawn(rate_config(100, 1, 100)).await;
+    let client = reqwest::Client::new();
+    let first = call(&client, &server, "secret", "delete_policy_record").await;
+    assert_eq!(first.status(), 200);
+    let second = call(&client, &server, "secret", "delete_policy_record").await;
+    assert_eq!(second.status(), 429);
+}
+
+#[tokio::test]
 async fn tokens_are_rate_limited_independently() {
     let server = spawn(rate_config(1, 100, 100)).await;
     server.backend.set_token_for(

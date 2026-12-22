@@ -14,7 +14,7 @@ pub mod read;
 pub mod write;
 
 mod v2_read;
-mod v2_write;
+pub(crate) mod v2_write;
 mod workflow;
 
 use std::borrow::Cow;

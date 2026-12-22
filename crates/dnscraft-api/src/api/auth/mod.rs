@@ -73,8 +73,9 @@ pub struct AuthSnapshot {
     pub local_accounts: Vec<LocalAccountSnapshot>,
     /// Non-secret OIDC settings, or `None` when OIDC is not configured.
     pub oidc: Option<OidcSettings>,
-    /// Monotonic epoch incremented whenever auth state is invalidated
-    /// (token revocation, account change, explicit session invalidation).
+    /// Monotonic epoch incremented whenever cookie sessions are invalidated
+    /// (account change, explicit session invalidation). A token revocation
+    /// leaves it alone: the token's row is missing from `tokens`.
     pub session_epoch: u64,
 }
 
@@ -100,7 +101,6 @@ impl AuthState {
     /// Bundles the cookie-session and bearer-token stores.
     pub fn new(mut sessions: SessionStore, mut tokens: TokenStore) -> Self {
         let epoch = Arc::new(AtomicU64::new(0));
-        tokens.set_epoch(epoch.clone());
         sessions.set_epoch(epoch.clone());
         let (changes, _) = watch::channel(0);
         tokens.set_notifier(changes.clone());
@@ -164,7 +164,7 @@ impl AuthState {
     /// Gathers the auth state a sub-node needs to authenticate bearer tokens
     /// offline.
     ///
-    /// Token revocations, local-account changes and explicit
+    /// Local-account changes and explicit
     /// [`invalidate_sessions`](Self::invalidate_sessions) calls bump the
     /// `session_epoch`; the mTLS transport and encryption at rest are handled
     /// by the cluster layer.
@@ -350,18 +350,22 @@ fn has_bearer(headers: &HeaderMap) -> bool {
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
 }
 
-/// Extracts the session cookie value from the `Cookie` header, if present.
+/// Extracts the session cookie value from the request cookies, if present.
 pub(crate) fn session_cookie_value(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    for pair in raw.split(';') {
-        let pair = pair.trim();
-        if let Some((name, value)) = pair.split_once('=')
-            && name.trim() == SESSION_COOKIE
-        {
-            return Some(value.trim().to_owned());
-        }
-    }
-    None
+    cookie_value(headers, SESSION_COOKIE)
+}
+
+/// The value of the first cookie called `name`. HTTP/2 clients may split the
+/// cookies over several `Cookie` headers (RFC 9113 section 8.2.3).
+pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|raw| raw.to_str().ok())
+        .flat_map(|raw| raw.split(';'))
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| key.trim() == name)
+        .map(|(_, value)| value.trim().to_owned())
 }
 
 /// Rejects a cross-site `Origin` on the public cookie-setting endpoints (login
@@ -536,16 +540,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revocation_bumps_the_session_epoch() {
+    async fn token_revocation_drops_the_token_and_keeps_sessions() {
         let (auth, created, _) = auth_state().await;
+        let session = auth
+            .sessions()
+            .create("alice".to_owned(), Role::Admin)
+            .await
+            .unwrap();
+        let mut changes = auth.subscribe_changes();
+        changes.mark_unchanged();
         auth.tokens().revoke(created.id()).await.unwrap();
 
+        // Sub-nodes are pushed a snapshot without the token.
+        assert!(changes.has_changed().unwrap());
         let snapshot = auth.auth_snapshot().await.unwrap();
         assert!(snapshot.tokens.is_empty());
-        assert_eq!(snapshot.session_epoch, 1);
+        assert_eq!(snapshot.session_epoch, 0);
+        let plaintext = created.plaintext().expose();
+        assert!(auth.tokens().authenticate(plaintext).await.is_err());
+        let cookie = session.cookie().expose();
+        assert!(auth.sessions().validate(cookie).await.is_ok());
 
         auth.invalidate_sessions();
-        assert_eq!(auth.auth_snapshot().await.unwrap().session_epoch, 2);
+        assert_eq!(auth.auth_snapshot().await.unwrap().session_epoch, 1);
+    }
+
+    #[test]
+    fn session_cookie_is_found_in_any_cookie_header() {
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, HeaderValue::from_static("theme=dark"));
+        headers.append(
+            header::COOKIE,
+            HeaderValue::from_static("lang=de; dnscraft_session=abc"),
+        );
+        assert_eq!(session_cookie_value(&headers).as_deref(), Some("abc"));
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use bytes::{Buf, Bytes};
+use dnscraft_common::net::cluster_body_limits;
 use http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -237,7 +238,12 @@ async fn dispatch_h3_request(
 ) -> Result<(), ()> {
     let (req, mut stream) = resolver.resolve_request().await.map_err(|_| ())?;
     let (parts, _) = req.into_parts();
-    let body = read_h3_body(&mut stream).await?;
+    let body = match cluster_body_limits(parts.uri.path(), peer.is_some()) {
+        Some((limit, timeout)) => tokio::time::timeout(timeout, read_h3_body(&mut stream, limit))
+            .await
+            .map_err(|_| ())??,
+        None => Bytes::new(),
+    };
 
     let mut request = Request::builder()
         .method(parts.method)
@@ -258,11 +264,15 @@ async fn dispatch_h3_request(
 
 async fn read_h3_body(
     stream: &mut h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    limit: usize,
 ) -> Result<Bytes, ()> {
     let mut body = Vec::new();
     loop {
         match stream.recv_data().await {
             Ok(Some(mut chunk)) => {
+                if body.len().saturating_add(chunk.remaining()) > limit {
+                    return Err(());
+                }
                 body.extend_from_slice(chunk.chunk());
                 chunk.advance(chunk.remaining());
             }

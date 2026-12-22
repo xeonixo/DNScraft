@@ -1,13 +1,13 @@
 //! DNS over HTTPS (RFC 8484) over HTTP/2 and HTTP/1.1 via hyper.
 
 use bytes::Bytes;
-use dnscraft_common::net::client_ip_from_forwarded_for;
+use dnscraft_common::net::{client_ip_from_forwarded_for, cluster_body_limits};
 use dnscraft_policy::{ClientId, DnsProtocol};
 use dnscraft_proto::{Message, Rcode, RecordType};
 use dnscraft_tls::CertResolver;
 use dnscraft_tls::ClientIdRegistry;
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, header};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -589,34 +589,21 @@ where
         && ClusterAttachment::is_cluster_path(req.uri().path())
     {
         let (parts, incoming) = req.into_parts();
-        let collected = match incoming.collect().await {
-            Ok(collected) => collected.to_bytes(),
-            Err(error) => {
-                return Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .body(
-                        Full::new(Bytes::from(format!("body: {error}")))
-                            .map_err(|never| -> Box<dyn std::error::Error + Send + Sync> {
-                                match never {}
-                            })
-                            .boxed_unsync(),
-                    )
-                    .unwrap_or_else(|_| {
-                        Response::new(
-                            Full::new(Bytes::new())
-                                .map_err(|never| -> Box<dyn std::error::Error + Send + Sync> {
-                                    match never {}
-                                })
-                                .boxed_unsync(),
-                        )
-                    });
-            }
+        let limits = cluster_body_limits(parts.uri.path(), peer_cert.is_some());
+        let body = match limits {
+            Some((limit, timeout)) => match read_body(&shared, incoming, limit, timeout).await {
+                Ok(body) => body,
+                Err(error) => return web_body(status_empty(error.status())),
+            },
+            None => Bytes::new(),
         };
-        return (cluster.handler)(peer, peer_cert, Request::from_parts(parts, collected)).await;
+        return (cluster.handler)(peer, peer_cert, Request::from_parts(parts, body)).await;
     }
+    // The client behind a trusted proxy, not the proxy, is admitted, banned and struck.
+    let (source, _) = effective_doh_source(&shared, peer.ip(), req.headers());
     if let Some(web) = shared.web.get()
         && parse_doh_path(req.uri().path()) == DohPath::Other
-        && web_allowed(&shared, peer.ip())
+        && web_allowed(&shared, source)
     {
         let is_login = req.method() == Method::POST && req.uri().path() == WEB_LOGIN_PATH;
         let response = web(peer, req).await;
@@ -632,40 +619,84 @@ where
                 ))
         {
             let now = shared.clock.now();
-            shared
-                .admission
-                .strike(peer.ip(), StrikeReason::WebAuth, now);
+            shared.admission.strike(source, StrikeReason::WebAuth, now);
         }
         return response;
     }
-    handle_http(shared, peer.ip(), req).await.map(|body| {
+    web_body(handle_http(shared, peer.ip(), req).await)
+}
+
+fn web_body(response: Response<Full<Bytes>>) -> Response<WebBody> {
+    response.map(|body| {
         body.map_err(|never| -> Box<dyn std::error::Error + Send + Sync> { match never {} })
             .boxed_unsync()
     })
 }
 
+/// Why a request body could not be read.
+enum BodyError {
+    TooLarge,
+    /// The client reset the stream or broke off the body.
+    Aborted,
+    TimedOut,
+}
+
+impl BodyError {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Aborted => StatusCode::BAD_REQUEST,
+            Self::TimedOut => StatusCode::REQUEST_TIMEOUT,
+        }
+    }
+}
+
+/// Reads a body of at most `limit` bytes within `timeout` in total. Without the deadline a peer
+/// that sends headers and then trickles or stalls the body would hold the connection open
+/// indefinitely, since idle close is suspended while a request is in flight.
+async fn read_body<H: ?Sized>(
+    shared: &DohShared<H>,
+    body: Incoming,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Bytes, BodyError> {
+    let deadline = add_duration(shared.clock.now(), timeout);
+    let wake = Notify::new();
+    tokio::select! {
+        r = Limited::new(body, limit).collect() => match r {
+            Ok(collected) => Ok(collected.to_bytes()),
+            Err(error) if error.is::<LengthLimitError>() => Err(BodyError::TooLarge),
+            Err(_) => Err(BodyError::Aborted),
+        },
+        () = wait_until(shared.clock.as_ref(), deadline, &wake) => {
+            DohStats::bump(&shared.stats.request_timeouts);
+            Err(BodyError::TimedOut)
+        }
+    }
+}
+
 /// Path of the break-glass sign-in (failures count as web strikes).
 const WEB_LOGIN_PATH: &str = "/api/v1/auth/local/login";
 
-/// Whether `peer` may reach the web handler: private sources always; public sources only on a
-/// public listener while public web access is on, the source matches the CIDR allowlist (an
-/// empty list does not restrict), and the source is not banned.
-fn web_allowed<H: ?Sized>(shared: &DohShared<H>, peer: IpAddr) -> bool {
-    if private_source(shared, peer) {
+/// Whether `source` (the effective client) may reach the web handler: private sources always;
+/// public sources only on a public listener while public web access is on, the source matches
+/// the CIDR allowlist (an empty list does not restrict), and the source is not banned.
+fn web_allowed<H: ?Sized>(shared: &DohShared<H>, source: IpAddr) -> bool {
+    if private_source(shared, source) {
         return true;
     }
     let now = shared.clock.now();
     shared.web.public()
         && shared.listener.exposure == Exposure::Public
-        && shared.web.allows_public_cidr(peer)
-        && !shared.admission.is_banned(peer, now)
+        && shared.web.allows_public_cidr(source)
+        && !shared.admission.is_banned(source, now)
 }
 
-/// `true` for a private TCP peer: the web UI is routed by source, never for public sources. On a
+/// `true` for a private client: the web UI is routed by source, never for public sources. On a
 /// public-exposure listener this extends the rule that already gives private sources local DNS
 /// rules; the owner opts in per listener with `control_api.shared_doh_listener`.
-fn private_source<H: ?Sized>(shared: &DohShared<H>, peer: IpAddr) -> bool {
-    shared.admission.classify(peer) == SourceClass::Private
+fn private_source<H: ?Sized>(shared: &DohShared<H>, source: IpAddr) -> bool {
+    shared.admission.classify(source) == SourceClass::Private
 }
 
 async fn handle_http<H>(
@@ -685,28 +716,18 @@ where
             Err(status) => return status_empty(status),
         };
 
-    // Total read budget for the body (same window as HTTP/3 and idle close). Without it a
-    // peer that sends headers and then trickles or stalls the body would hold the connection
-    // open indefinitely, since idle close is suspended while a request is in flight.
-    let read_deadline = add_duration(shared.clock.now(), shared.limits.tcp_idle_timeout);
-    let read_wake = Notify::new();
-    let collected = tokio::select! {
-        r = Limited::new(body, MAX_MESSAGE_LEN + 1).collect() => match r {
-            Ok(c) => c.to_bytes(),
-            Err(_) => {
+    // Same read window as HTTP/3 and idle close.
+    let timeout = shared.limits.tcp_idle_timeout;
+    let collected = match read_body(&shared, body, MAX_MESSAGE_LEN, timeout).await {
+        Ok(body) => body,
+        Err(error) => {
+            // Only an over-length body is a violation; clients may cancel a request.
+            if matches!(error, BodyError::TooLarge) {
                 strike_malformed(&shared, source);
-                return status_empty(StatusCode::PAYLOAD_TOO_LARGE);
             }
-        },
-        () = wait_until(shared.clock.as_ref(), read_deadline, &read_wake) => {
-            DohStats::bump(&shared.stats.request_timeouts);
-            return status_empty(StatusCode::REQUEST_TIMEOUT);
+            return status_empty(error.status());
         }
     };
-    if collected.len() > MAX_MESSAGE_LEN {
-        strike_malformed(&shared, source);
-        return status_empty(StatusCode::PAYLOAD_TOO_LARGE);
-    }
 
     let parts_out = process_doh_request(
         &shared,
@@ -733,10 +754,9 @@ pub(crate) fn effective_doh_source<H: ?Sized>(
         .trusted_proxies
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let xff = headers
-        .get(header::HeaderName::from_static("x-forwarded-for"))
-        .and_then(|value| value.to_str().ok());
-    let source = client_ip_from_forwarded_for(peer, &trusted, xff);
+    let lines = headers.get_all("x-forwarded-for").iter();
+    let source =
+        client_ip_from_forwarded_for(peer, &trusted, lines.map(header::HeaderValue::as_bytes));
     let peer_ip = (source != peer).then_some(peer);
     (source, peer_ip)
 }

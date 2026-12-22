@@ -310,9 +310,9 @@ or secret token material. The `CertResolver` is passed to listeners as
 | GET | `/api/v1/stats/cache` | viewer/admin | cache hit ratio | – |
 | GET | `/api/v1/auth/oidc/authorize-url` | public | PKCE authorization URL | `control_api.auth.oidc` |
 | GET | `/api/v1/auth/oidc/callback` | public | code exchange, session | `control_api.auth.oidc` |
-| GET | `/api/v1/auth/bootstrap` | public | `{ needs_setup, local_login, oidc }` for `/setup` | – |
+| GET | `/api/v1/auth/bootstrap` | public | `{ needs_setup, local_login, oidc }` for `/setup`; `needs_setup` is false while OIDC is active | – |
 | POST | `/api/v1/auth/local/login` | public | break-glass login | `control_api.auth.locked` |
-| POST | `/api/v1/auth/local/bootstrap` | public | one-shot first local admin (empty store only) | `control_api.auth.bootstrap_taken` |
+| POST | `/api/v1/auth/local/bootstrap` | public | one-shot first local admin (empty store and no active OIDC only) | `control_api.auth.bootstrap_taken` |
 | POST | `/api/v1/auth/logout` | viewer/admin | delete session | – |
 | GET | `/api/v1/auth/me` | viewer/admin | current principal | – |
 | GET/POST | `/api/v1/auth/tokens` | admin | list/create bearer tokens (`viewer`, `admin`, `mcp:read`, `mcp:write`; plaintext shown once) | – |
@@ -608,7 +608,11 @@ Rollups retain 365 days by default and allow dashboard periods up to a year.
 ### OIDC flow
 
 - Authorization Code flow with PKCE S256 (RFC 7636).
-- State: random 128-bit value, stored in session and matched on callback.
+- State: random 128-bit value, single use, valid for ten minutes. The authorize-URL
+  response also sets it as a cookie (`dnscraft_oidc_<hash of state>`, `HttpOnly`,
+  `SameSite=Lax`, callback path only, `Secure` like the session cookie). The callback
+  refuses a state whose cookie is missing or different (login CSRF) and clears the
+  cookie. Each login has its own cookie, so parallel tabs do not disturb each other.
 - Nonce: random 128-bit value, sent in authentication request, validated in the
   ID token.
 - Token validation:
@@ -638,7 +642,12 @@ contacted over the internet from CI; tests use an in-process mock provider.
 - Lockout after `local_login_max_attempts` (default 5) within
   `local_login_lock_window` (default 15 min): HTTP 423 with
   `control_api.auth.locked`.
-- Every local login success/failure is written to the audit log.
+- Every local login success/failure is written to the audit log. The exception is a
+  username over 128 bytes: login answers it like wrong credentials, bootstrap with
+  `control_api.config.invalid`, and neither audits it.
+- First-admin bootstrap is closed while OIDC is active, also without a local account.
+  If OIDC is broken, a restart with `DNSCRAFT_ADMIN_PASSWORD_FILE` set seeds the
+  `break-glass` admin as long as no local account exists.
 - Local accounts are scoped to `admin` or `viewer` and cannot have more
   privileges than OIDC-mapped roles.
 
@@ -876,7 +885,8 @@ non-`/api/v1/*` paths.
   validate → persist the **explicit** master version (no local bump) → apply in
   leaf order → roll back on failure; audited with `node_id`.
 - `auth_snapshot() -> Result<AuthSnapshot, _>` — encrypted token/account hashes,
-  OIDC settings, session-invalidation epoch.
+  OIDC settings, session-invalidation epoch. Revoking a token pushes a snapshot
+  without it and leaves the epoch, and so all cookie sessions, alone.
 - `apply_runtime_command(kind, payload) -> Result<(), _>` — pause/resume and
   temporary allows (volatile).
 - durable query-log outbox cursor: transactional enqueue + contiguous ack
@@ -1010,7 +1020,7 @@ tested. Codes are forwarded from module errors where applicable.
 | `control_api.auth.oidc` | OIDC provider/configuration error |
 | `control_api.auth.local` | local login credential failure |
 | `control_api.auth.locked` | local account temporarily locked |
-| `control_api.auth.bootstrap_taken` | first-run local admin already provisioned (HTTP 409) |
+| `control_api.auth.bootstrap_taken` | first-run local admin already provisioned, or OIDC is active (HTTP 409) |
 | `control_api.tls.self_signed` | warning (status, not an HTTP error): serving the self-signed bootstrap certificate |
 | `control_api.auth.unknown_token` | token id not found or not owned by actor (token-management calls only) |
 | `control_api.auth.unauthenticated` | missing, malformed, unknown, revoked or expired bearer token (HTTP 401) |
@@ -1217,7 +1227,8 @@ The operational surface below is read-mostly: it reports what the `tls` engine
 is doing and triggers the actions the engine already implements. Every mutating
 action is audited through the shared config-service audit path (action names
 `tls.certificate.upload`, `tls.cert.renew`, `tls.cert.revoke`,
-`tls.cert.rotate`, `tls.dyndns.update`).
+`tls.cert.rotate`, `tls.dyndns.update`). Domain-Zonen record writes use the same path
+(`domain_zones.record.create`, `domain_zones.record.update`, `domain_zones.record.delete`).
 
 ### `GET /api/v1/tls/status` DTO
 

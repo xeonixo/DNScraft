@@ -70,10 +70,12 @@ impl RateLimiter {
 
 /// Resolves the rate-limit source via [`dnscraft_common::net::client_ip_from_forwarded_for`].
 fn resolve_source(peer: IpAddr, trusted: &[IpAddr], headers: &HeaderMap) -> IpAddr {
-    let xff = headers
-        .get(HeaderName::from_static("x-forwarded-for"))
-        .and_then(|value| value.to_str().ok());
-    dnscraft_common::net::client_ip_from_forwarded_for(peer, trusted, xff)
+    let lines = headers.get_all("x-forwarded-for").iter();
+    dnscraft_common::net::client_ip_from_forwarded_for(
+        peer,
+        trusted,
+        lines.map(HeaderValue::as_bytes),
+    )
 }
 
 /// The client address for a request: the trusted-proxy rule of
@@ -289,6 +291,19 @@ mod tests {
         );
         assert_eq!(
             resolve_source(peer, &trusted, &headers),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn resolve_source_reads_every_forwarded_header_line() {
+        // The client sent its own header line; the proxy added a second one.
+        let peer = "10.0.0.1".parse::<IpAddr>().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", HeaderValue::from_static("192.0.2.66"));
+        headers.append("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
+        assert_eq!(
+            resolve_source(peer, &[peer], &headers),
             "198.51.100.7".parse::<IpAddr>().unwrap()
         );
     }

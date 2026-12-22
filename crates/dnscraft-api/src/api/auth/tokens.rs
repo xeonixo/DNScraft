@@ -11,8 +11,6 @@
 //! [`Secret`] redacts `Debug` and `Serialize`, and the one-time plaintext is
 //! emitted only by the creation handler below.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -135,7 +133,6 @@ pub struct TokenSnapshot {
 pub struct TokenStore {
     db: Db,
     max_ttl: Duration,
-    epoch: Arc<AtomicU64>,
     /// Set by [`AuthState`](super::AuthState) so mutations wake the master's
     /// auth-snapshot push task.
     notifier: Option<watch::Sender<u64>>,
@@ -150,15 +147,8 @@ impl TokenStore {
         Self {
             db,
             max_ttl,
-            epoch: Arc::new(AtomicU64::new(0)),
             notifier: None,
         }
-    }
-
-    /// Shares the session-invalidation epoch owned by the surrounding
-    /// [`AuthState`](super::AuthState).
-    pub(crate) fn set_epoch(&mut self, epoch: Arc<AtomicU64>) {
-        self.epoch = epoch;
     }
 
     /// Shares the surrounding auth-change notifier.
@@ -436,8 +426,8 @@ impl TokenStore {
     /// Revokes a token by its id (the stored hash). Unknown ids yield
     /// [`ControlApiError::AuthUnknownToken`].
     ///
-    /// A successful revocation bumps the session-invalidation epoch so the
-    /// change is visible in the next [`AuthSnapshot`](super::AuthSnapshot).
+    /// A successful revocation wakes the auth-snapshot push, so sub-nodes drop
+    /// the token too. Cookie sessions are unaffected.
     pub async fn revoke(&self, id: &str) -> Result<(), ControlApiError> {
         let id = id.to_owned();
         let deleted = self
@@ -450,7 +440,6 @@ impl TokenStore {
         if deleted == 0 {
             return Err(ControlApiError::AuthUnknownToken);
         }
-        self.epoch.fetch_add(1, Ordering::Relaxed);
         self.notify();
         Ok(())
     }
@@ -490,7 +479,7 @@ pub(crate) async fn create_token(
     crate::audit::record_auth_event(
         state.db(),
         principal.actor_id(),
-        "user",
+        principal.actor_type().as_str(),
         "auth.token.create",
         created.id(),
         "ok",

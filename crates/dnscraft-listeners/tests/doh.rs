@@ -1480,3 +1480,122 @@ async fn doh_requires_client_id_when_xff_makes_source_public() {
     assert_eq!(status, StatusCode::OK);
     h.stop().await;
 }
+
+/// Public listener behind a trusted proxy on loopback (itself a private source).
+async fn proxied_web_harness(web: Arc<WebSlot>) -> DohHarness {
+    install_ring();
+    let gate = SniGate {
+        public_domain: DOMAIN.into(),
+        reserved: Arc::new(std::sync::RwLock::new(ReservedLabels::new(
+            ["node1".into()],
+        ))),
+        registry: Arc::new(PolicyClientIds(policy_engine_with_client_ids(&[]).await)),
+    };
+    let (pem, key, _) = example_dns_cert();
+    let certs = Arc::new(CertResolver::new());
+    certs.install(&pem, &key).unwrap();
+    DohHarness::spawn_web_proxies(
+        Exposure::Public,
+        Limits::default(),
+        gate,
+        certs,
+        Arc::new(FakeHandler::new(fake_a_answer(Ipv4Addr::new(
+            192, 0, 2, 44,
+        )))),
+        web,
+        false,
+        vec![Ipv4Addr::LOCALHOST.into()],
+        None,
+    )
+    .await
+}
+
+/// Sends `req` with one `X-Forwarded-For` header line per entry of `lines`.
+async fn forwarded(
+    h: &DohHarness,
+    mut req: Request<Full<Bytes>>,
+    lines: &[&'static str],
+) -> StatusCode {
+    for line in lines {
+        req.headers_mut()
+            .append("x-forwarded-for", header::HeaderValue::from_static(line));
+    }
+    doh_exchange_h1(h.addr, req).await.0
+}
+
+#[tokio::test]
+async fn web_access_follows_the_client_behind_a_trusted_proxy() {
+    let web = web_slot();
+    let h = proxied_web_harness(web.clone()).await;
+    let private = ["192.168.1.2"];
+    let public = ["198.51.100.7"];
+    // The client sent the first line itself; the proxy appended the second.
+    let spoofed = ["192.168.1.2", "198.51.100.7"];
+
+    assert_eq!(forwarded(&h, get_req("/"), &private).await, StatusCode::OK);
+    for lines in [&public[..], &spoofed[..]] {
+        let status = forwarded(&h, get_req("/"), lines).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{lines:?}");
+    }
+
+    web.set_public(true);
+    assert_eq!(forwarded(&h, get_req("/"), &public).await, StatusCode::OK);
+    web.set_public_cidrs(vec!["203.0.113.0/24".parse().unwrap()]);
+    let status = forwarded(&h, get_req("/"), &spoofed).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let status = forwarded(&h, get_req("/"), &["203.0.113.9"]).await;
+    assert_eq!(status, StatusCode::OK);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn failed_web_logins_ban_the_client_behind_a_trusted_proxy() {
+    let h = proxied_web_harness(web_slot_status(StatusCode::UNAUTHORIZED)).await;
+    let login = || post_req("/api/v1/auth/local/login", Bytes::new(), None);
+    for _ in 0..5 {
+        let status = forwarded(&h, login(), &["198.51.100.7"]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let status = forwarded(&h, get_req("/"), &["198.51.100.7"]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the client is banned");
+    // The proxy and its other clients are not.
+    let status = forwarded(&h, get_req("/"), &["198.51.100.8"]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    h.stop().await;
+}
+
+/// A client that breaks off its request body cancels a request; it does not
+/// violate the protocol. An over-length body does.
+#[tokio::test]
+async fn aborted_doh_bodies_do_not_ban_but_oversized_ones_do() {
+    let h = web_harness_for(Exposure::Public, Arc::default(), true).await;
+    for _ in 0..6 {
+        let tcp = TcpStream::connect(h.addr).await.unwrap();
+        let name = ServerName::try_from("dns.example.com").unwrap();
+        let mut tls = connector(&[b"http/1.1"]).connect(name, tcp).await.unwrap();
+        tls.write_all(
+            b"POST /dns-query/phone HTTP/1.1\r\nhost: dns.example.com\r\n\
+              content-type: application/dns-message\r\ncontent-length: 100\r\n\r\nshort",
+        )
+        .await
+        .unwrap();
+        tls.shutdown().await.unwrap();
+        // Returns once the server is done with the request.
+        let _ = tls.read_to_end(&mut Vec::new()).await;
+    }
+    let oversized = || {
+        post_req(
+            "/dns-query/phone",
+            Bytes::from(vec![0; 70_000]),
+            Some(DNS_MESSAGE_TYPE),
+        )
+    };
+    for _ in 0..5 {
+        let (status, _, _) = doh_exchange_h2(h.addr, oversized()).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let addr = h.addr;
+    let banned = tokio::spawn(async move { doh_exchange_h2(addr, get_req("/")).await }).await;
+    assert!(banned.is_err(), "over-length bodies must still ban");
+    h.stop().await;
+}

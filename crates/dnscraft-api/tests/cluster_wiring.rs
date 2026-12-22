@@ -3271,7 +3271,8 @@ impl CfCluster {
 async fn cloudflare_token_reaches_a_dyndns_sub_node_and_a_disable_clears_it() {
     let c = cf_cluster("cf-push", dyndns_snapshot(true, "node-b"), Some(CF_TOKEN)).await;
     for _ in 0..20_000 {
-        if c.stored().await.is_some() {
+        // The node stores the token first and hands it to the admin last.
+        if !c.admin.calls().is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -3291,7 +3292,7 @@ async fn cloudflare_token_reaches_a_dyndns_sub_node_and_a_disable_clears_it() {
         .await
         .unwrap();
     for _ in 0..20_000 {
-        if c.stored().await.is_none() {
+        if c.admin.calls().last() == Some(&None) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;

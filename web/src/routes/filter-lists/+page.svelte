@@ -94,7 +94,6 @@
 	let submitted = $state(false);
 	let formUpdateInterval = $state('1d');
 	let formMaxListSizeMb = $state('64');
-	let filteringBaseline = $state<Record<string, unknown>>({});
 	let globalsBusy = $state(false);
 	let globalsFailure = $state<Failure | null>(null);
 
@@ -211,7 +210,6 @@
 							unknown
 						>)
 					: {};
-			filteringBaseline = filtering;
 			const interval = filtering.update_interval;
 			formUpdateInterval =
 				typeof interval === 'string' ? interval : interval != null ? String(interval) : '1d';
@@ -219,7 +217,7 @@
 			formMaxListSizeMb =
 				typeof maxMb === 'number' && Number.isFinite(maxMb) ? String(maxMb) : '64';
 		} catch {
-			filteringBaseline = {};
+			// The form fields keep their defaults until the next successful load.
 		}
 	}
 
@@ -228,8 +226,10 @@
 		globalsBusy = true;
 		globalsFailure = null;
 		try {
+			// Only the two managed fields: patchConfigSection merges into a
+			// fresh snapshot, so keys changed elsewhere since this page opened
+			// must not be written back from a stale baseline.
 			await patchConfigSection('filtering', {
-				...filteringBaseline,
 				update_interval: formUpdateInterval.trim() || '1d',
 				max_list_size_mb: Number(formMaxListSizeMb.trim()) || 64,
 			});

@@ -334,6 +334,8 @@
 	"querylog_export_csv": "Als CSV exportieren",
 	"querylog_export_note": "Exporte nutzen die aktuellen Filter und ignorieren die Seitenaufteilung.",
 	"querylog_dropped_title": "Die Daten sind möglicherweise unvollständig",
+	"querylog_timeout_title": "Suche nach 8 Sekunden beendet.",
+	"querylog_timeout_body": "Es werden nur die bis dahin gefundenen Treffer gezeigt. Grenze den Zeitraum oder die Filter ein.",
 	"querylog_dropped_body": "Seit dem Start dieses Knotens wurden unter Last {count} Anfrage-Ereignisse verworfen.",
 	"querylog_ip_note": "Quell-IPs können aus Datenschutzgründen gekürzt gespeichert sein. Gekürzte Werte sind markiert.",
 	"querylog_show_full": "Vollständigen Wert anzeigen",

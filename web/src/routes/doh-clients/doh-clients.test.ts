@@ -17,7 +17,7 @@ const json = (status: number, body: unknown): Response =>
 const ok = (data: unknown): Response => json(200, { data });
 const fail = (status: number, code: string): Response => json(status, { error: { code } });
 
-type Handler = (init?: RequestInit, url?: URL) => Response;
+type Handler = (init?: RequestInit, url?: URL) => Response | Promise<Response>;
 let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>;
 let handlers: Record<string, Handler>;
 let calls: { key: string; body: unknown }[];
@@ -320,7 +320,7 @@ describe('DoH clients page', () => {
 		});
 		expect(await screen.findByText(expected)).toBeInTheDocument();
 		expect(screen.getByText(m.doh_seen_warn())).toBeInTheDocument();
-		expect(screen.getAllByText(m.doh_seen_never())).toHaveLength(2);
+		await waitFor(() => expect(screen.getAllByText(m.doh_seen_never())).toHaveLength(2));
 	});
 
 	it('chooses the Netzbereich for the road, defaulting to none, and saves it on create', async () => {
@@ -414,5 +414,69 @@ describe('DoH clients page', () => {
 		expect(
 			screen.queryByText(m.error_policy_config_invalid({ reason: 'invalid' })),
 		).not.toBeInTheDocument();
+	});
+});
+
+describe('last-seen reads', () => {
+	it('reads one client after another and fills each card as its answer arrives', async () => {
+		let inFlight = 0;
+		let maxInFlight = 0;
+		const answers: (() => void)[] = [];
+		serve({
+			'GET /api/v1/query-log': (init) => {
+				inFlight += 1;
+				maxInFlight = Math.max(maxInFlight, inFlight);
+				return new Promise<Response>((resolve, reject) => {
+					answers.push(() => {
+						inFlight -= 1;
+						resolve(ok({ queries: [], has_more: false, next_offset: null }));
+					});
+					init?.signal?.addEventListener('abort', () =>
+						reject(new DOMException('aborted', 'AbortError')),
+					);
+				});
+			},
+		});
+		render(DohClientsPage);
+
+		for (let done = 0; done < ENTRIES.length; done++) {
+			while (answers.length <= done) await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(maxInFlight).toBe(1);
+			answers[done]!();
+		}
+		await waitFor(() =>
+			expect(screen.getAllByText(m.doh_seen_never())).toHaveLength(ENTRIES.length),
+		);
+	});
+
+	it('leaves a card unknown when the read timed out without a row', async () => {
+		serve({
+			'GET /api/v1/query-log': () =>
+				ok({ queries: [], has_more: false, next_offset: null, timed_out: true }),
+		});
+		render(DohClientsPage);
+
+		await waitFor(() => expect(callsTo('GET /api/v1/query-log')).toHaveLength(ENTRIES.length));
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(screen.queryByText(m.doh_seen_never())).toBeNull();
+	});
+
+	it('aborts the pending read when the page is left', async () => {
+		let signal: AbortSignal | undefined;
+		serve({
+			'GET /api/v1/query-log': (init) => {
+				signal = init?.signal ?? undefined;
+				return new Promise<Response>((_resolve, reject) => {
+					signal?.addEventListener('abort', () =>
+						reject(new DOMException('aborted', 'AbortError')),
+					);
+				});
+			},
+		});
+		render(DohClientsPage);
+		await waitFor(() => expect(signal).toBeDefined());
+
+		cleanup();
+		expect(signal!.aborted).toBe(true);
 	});
 });

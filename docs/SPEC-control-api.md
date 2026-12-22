@@ -300,7 +300,7 @@ or secret token material. The `CertResolver` is passed to listeners as
 | GET | `/api/v1/cluster/settings` | admin | node-local cluster transport/compression/reverse preferences (not in fleet snapshot) | `cluster.settings.*` |
 | PUT | `/api/v1/cluster/settings` | admin | update node-local cluster settings; sub-node: local only; master: local listener prefs | `cluster.settings.*` |
 | POST | `/api/v1/cluster/nodes/{id}/rpc` | admin | trigger allowlisted reverse RPC toward a connected sub-node (master only) | `cluster.reverse_rpc.*`, `cluster.node.*` |
-| GET | `/api/v1/query-log` | viewer/admin | query-log search / paginate | `control_api.query_log.*` |
+| GET | `/api/v1/query-log` | viewer/admin | query-log search / paginate; response `{ queries, has_more, next_offset, total, timed_out, ... }`: `total` is capped at 10,000 and `null` when its count ran out of budget; `timed_out: true` means the 8 s deadline stopped the search and `queries` holds only the rows found so far (`has_more` false) | `control_api.query_log.*` |
 | GET | `/api/v1/query-log/{id}` | viewer/admin | single query-log record | `control_api.not_found` |
 | GET | `/api/v1/query-log/export.csv` | viewer/admin | CSV export of current filter | `control_api.query_log.export` |
 | GET | `/api/v1/query-log/export.ndjson` | viewer/admin | NDJSON stream of current filter | `control_api.query_log.export` |

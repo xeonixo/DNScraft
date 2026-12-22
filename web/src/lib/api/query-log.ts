@@ -91,6 +91,10 @@ export interface QueryPage {
 	queries: QueryRecord[];
 	has_more: boolean;
 	next_offset: number | null;
+	/** The server's search time limit ended the search: `queries` is only what was found so far. Missing on older nodes (= false). */
+	timed_out?: boolean;
+	/** Events the query log sink has dropped since process start (a counter). Missing on older nodes (= 0). */
+	query_log_dropped?: number;
 }
 
 export interface TempAllowBody {
@@ -129,8 +133,8 @@ export function answersOf(record: { answers?: unknown }): QueryAnswer[] {
 }
 
 /** `GET /api/v1/query-log` with the canonical parameters from `toSearchParams`. */
-export const listQueryLog = (query: URLSearchParams): Promise<QueryPage> =>
-	get<QueryPage>(`/query-log?${query.toString()}`);
+export const listQueryLog = (query: URLSearchParams, signal?: AbortSignal): Promise<QueryPage> =>
+	get<QueryPage>(`/query-log?${query.toString()}`, signal ? { signal } : undefined);
 
 export const getQueryRecord = (id: string): Promise<QueryRecord> =>
 	get<QueryRecord>(`/query-log/${encodeURIComponent(id)}`);

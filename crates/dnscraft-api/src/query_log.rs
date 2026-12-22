@@ -15,8 +15,10 @@
 //! stays stringly-typed — see [`crate::query_log_codec`].
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use dnscraft_listeners::{QueryEvent, QueryEventSink};
 use dnscraft_policy::DecisionStep;
@@ -30,7 +32,7 @@ use rusqlite::types::Value;
 use serde_json::{Value as Json, json};
 use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc};
 
 use crate::config::{IpTruncate, QueryLogConfig};
 use crate::error::ControlApiError;
@@ -109,6 +111,8 @@ const BATCH_MAX: usize = 1024;
 /// Expired `query_log` rows deleted per retention transaction; bounds each
 /// commit (and the WAL frames it appends) while a large window ages out.
 const RETENTION_CHUNK: usize = 5_000;
+/// Smallest expired-row delete one insert performs (see `insert_batch`).
+const RETENTION_MIN_BUDGET: usize = 1_000;
 
 /// Live-stream queue per subscriber, in events (WX2).
 const STREAM_QUEUE: usize = 512;
@@ -243,8 +247,24 @@ pub struct QueryLogPage {
     pub has_more: bool,
     /// Offset to request for the next page.
     pub next_offset: Option<u64>,
-    /// Rows matching the filter, ignoring pagination.
-    pub total: i64,
+    /// Rows matching the filter, ignoring pagination, capped at 10,000.
+    /// `None` when the count ran out of its time budget.
+    pub total: Option<i64>,
+    /// The search hit its deadline, so `records` is a partial result and
+    /// `has_more` is false.
+    pub timed_out: bool,
+}
+
+impl QueryLogPage {
+    fn timed_out() -> Self {
+        Self {
+            records: Vec::new(),
+            has_more: false,
+            next_offset: None,
+            total: None,
+            timed_out: true,
+        }
+    }
 }
 
 /// Sink half of the bounded query-log channel.
@@ -303,6 +323,8 @@ pub struct QueryLog {
     stream_tx: broadcast::Sender<Arc<str>>,
     stream_dropped: AtomicU64,
     streams: Arc<StreamSlots>,
+    /// Bounds concurrent `list`/export reads so the reader pool keeps spare connections.
+    list_permits: Arc<Semaphore>,
     pub(crate) stats_memo: crate::stats::StatsMemo,
 }
 
@@ -355,6 +377,7 @@ impl QueryLog {
             stream_tx: broadcast::channel(STREAM_QUEUE).0,
             stream_dropped: AtomicU64::new(0),
             streams: Arc::new(StreamSlots::default()),
+            list_permits: Arc::new(Semaphore::new(LIST_CONCURRENCY)),
             stats_memo: crate::stats::StatsMemo::default(),
         }
     }
@@ -403,17 +426,12 @@ impl QueryLog {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let (clause, clause_values) = filter_clause(filter);
+        let (clause, clause_values) = filter_clause_direct(filter);
         let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
         let fetched = self
             .db
             .with_read_conn(move |conn| {
-                let placeholders = vec!["?"; ids.len()].join(",");
-                let sql = format!(
-                    "SELECT {HYDRATE_COLS} FROM query_log
-                     WHERE id IN ({placeholders}){clause}
-                     ORDER BY time ASC, rowid ASC"
-                );
+                let sql = stream_sql(ids.len(), &clause);
                 let mut values: Vec<Value> = ids.into_iter().map(Value::Text).collect();
                 values.extend(clause_values);
                 let mut stmt = conn.prepare(&sql).map_err(db_err)?;
@@ -562,6 +580,9 @@ impl QueryLog {
         let cutoff =
             now_us.saturating_sub(i64::from(config.retention_days).saturating_mul(MICROS_PER_DAY));
         let seq_key = outbox_key(SEQ_ALLOC_PREFIX, &node_id);
+        // One bounded delete per insert: it must outpace inflow (ingest batches are
+        // up to 500 rows) without holding the writer for the whole backlog.
+        let retention_budget = (4 * rows.len()).max(RETENTION_MIN_BUDGET);
         let ids = db
             .with_conn(move |conn| {
                 // Retention keeps the window bounded without an extra timer task.
@@ -570,7 +591,7 @@ impl QueryLog {
                 // rows) and deletes in bounded chunks, each in its own
                 // transaction, so no single commit grows the WAL by the whole
                 // expired window at once.
-                delete_expired_chunked(conn, cutoff)?;
+                delete_expired_batch(conn, cutoff, retention_budget)?;
                 let tx = conn.transaction().map_err(db_err)?;
                 // The per-node `seq` is allocated in this same transaction: a
                 // crash can roll the rows and the cursor back together, never
@@ -671,9 +692,20 @@ impl QueryLog {
             .now_unix()
             .saturating_mul(1_000_000)
             .saturating_sub(window);
+        // One writer hold per chunk, so logins and session refreshes can interleave.
+        let mut deleted = 0;
+        loop {
+            let chunk = self
+                .db
+                .with_conn(move |conn| delete_expired_batch(conn, cutoff, RETENTION_CHUNK))
+                .await?;
+            if chunk == 0 {
+                break;
+            }
+            deleted += chunk;
+        }
         self.db
             .with_conn(move |conn| {
-                let deleted = delete_expired_chunked(conn, cutoff)?;
                 // The single anti-join per explicit retention run: names whose
                 // rows have all aged out leave the substring-search inventory.
                 // The per-batch path leaves orphans behind on purpose — they are
@@ -691,70 +723,57 @@ impl QueryLog {
 
     /// Runs one filtered, ordered and paginated query.
     pub async fn list(&self, filter: &QueryLogFilter) -> Result<QueryLogPage, ControlApiError> {
+        self.list_within(filter, ListBudget::default()).await
+    }
+
+    /// [`Self::list`] with explicit time budgets.
+    ///
+    /// A broad time-ordered search walks the time index instead of the planner's
+    /// choice, because a rare-match plan is slow for broad matches and vice versa.
+    /// So a short walk goes first, and only if it does not finish does the capped
+    /// COUNT decide between the two plans. The walk yields the newest matches
+    /// first, so an interrupted walk still returns correct rows. The sort runs on
+    /// rowids only; the rows are hydrated afterwards, in the same read snapshot.
+    pub(crate) async fn list_within(
+        &self,
+        filter: &QueryLogFilter,
+        budget: ListBudget,
+    ) -> Result<QueryLogPage, ControlApiError> {
+        let deadline = Instant::now() + budget.deadline;
         let limit = filter
             .limit
             .clamp(1, self.config().max_rows_per_request.max(1));
         let offset = i64::try_from(filter.offset).unwrap_or(i64::MAX);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _cancel = CancelOnDrop(Arc::clone(&cancel));
 
-        let (conditions, mut values) = filter_clause(filter);
-        // ponytail: total is capped at TOTAL_CAP so a rare substring search stops
-        // early instead of counting the whole table; exact counts need an index.
-        let count_sql = format!(
-            "SELECT COUNT(*) FROM (SELECT 1 FROM query_log WHERE 1 = 1{conditions} LIMIT {TOTAL_CAP})"
-        );
-        let count_values = values.clone();
-
-        let mut sql = format!("SELECT {HYDRATE_COLS} FROM query_log WHERE 1 = 1");
-        sql.push_str(&conditions);
-        let column = match filter.order_by {
-            OrderBy::Time => "time",
-            OrderBy::Client => "COALESCE(client_name, client_id, '')",
-            OrderBy::Domain => "query_name",
-            OrderBy::Rcode => "rcode",
+        let wait = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            Arc::clone(&self.list_permits).acquire_owned(),
+        )
+        .await;
+        let Ok(Ok(permit)) = wait else {
+            return Ok(QueryLogPage::timed_out());
         };
-        let direction = match filter.order {
-            Order::Asc => "ASC",
-            Order::Desc => "DESC",
-        };
-        // Only constant strings from the matches above are interpolated.
-        sql.push_str(&format!(
-            " ORDER BY {column} {direction}, id {direction} LIMIT ? OFFSET ?"
-        ));
-        // Probe one extra row to expose `has_more`. `total` is the separate COUNT above.
-        values.push(Value::Integer(i64::from(limit) + 1));
-        values.push(Value::Integer(offset));
 
-        // COUNT and page run on the same reader connection in one roundtrip:
-        // the probe/scan work is not paid twice and no second reader slot is
-        // taken while the first one waits.
-        let (total, fetched) = self
+        let base_offset = filter.offset;
+        let filter = filter.clone();
+        let page = self
             .db
             .with_read_conn(move |conn| {
-                let total = conn
-                    .query_row(&count_sql, params_from_iter(count_values), |row| {
-                        row.get::<_, i64>(0)
-                    })
-                    .map_err(db_err)?;
-                let mut stmt = conn.prepare(&sql).map_err(db_err)?;
-                let rows = stmt
-                    .query_map(params_from_iter(values), |row| hydrate_from_row(row, None))
-                    .map_err(db_err)?;
-                let fetched = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
-                Ok((total, fetched))
+                // Held until this closure returns, even if the caller gave up.
+                let _permit = permit;
+                read_page(conn, &filter, limit, offset, &cancel, deadline, budget)
             })
             .await
             .map_err(read_error)?;
 
-        let has_more = fetched.len() > limit as usize;
-        let mut records = Vec::with_capacity(fetched.len().min(limit as usize));
-        for result in fetched.into_iter().take(limit as usize) {
-            records.push(result?);
-        }
         Ok(QueryLogPage {
-            records,
-            has_more,
-            next_offset: has_more.then_some(filter.offset + u64::from(limit)),
-            total,
+            records: page.records,
+            has_more: page.has_more,
+            next_offset: page.has_more.then_some(base_offset + u64::from(limit)),
+            total: page.total,
+            timed_out: page.timed_out,
         })
     }
 
@@ -764,6 +783,7 @@ impl QueryLog {
     /// (exclusive), so the caller can loop until an empty page without
     /// materialising the whole export in memory. The filter's `limit`/`offset`
     /// are deliberately ignored: an export covers the whole filtered set.
+    /// Unlike `list` there is no deadline, because an export must be complete.
     pub(crate) async fn export_records(
         &self,
         filter: &QueryLogFilter,
@@ -771,16 +791,24 @@ impl QueryLog {
         page: u32,
     ) -> Result<Vec<(i64, String)>, ControlApiError> {
         let (conditions, mut values) = filter_clause(filter);
-        let sql = format!(
-            "SELECT rowid, {HYDRATE_COLS} FROM query_log WHERE 1 = 1{conditions}
-             AND rowid > ? ORDER BY rowid LIMIT ?"
-        );
+        let sql = export_sql(&conditions);
         values.push(Value::Integer(after_rowid));
         values.push(Value::Integer(i64::from(page.max(1))));
+        let permit = Arc::clone(&self.list_permits)
+            .acquire_owned()
+            .await
+            .map_err(|error| ControlApiError::QueryLogExport {
+                message: error.to_string(),
+            })?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _cancel = CancelOnDrop(Arc::clone(&cancel));
         let fetched = self
             .db
             .with_read_conn(move |conn| {
-                let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+                let _permit = permit;
+                let mut scope = ReadScope::begin(conn).map_err(db_err)?;
+                scope.arm(&cancel, None).map_err(db_err)?;
+                let mut stmt = scope.prepare(&sql).map_err(db_err)?;
                 let rows = stmt
                     .query_map(params_from_iter(values), |row| {
                         let rowid: i64 = row.get(0)?;
@@ -1492,12 +1520,330 @@ fn prepare_remote_row(
 /// Upper bound for [`QueryLogPage::total`]; a value equal to it means "at least".
 const TOTAL_CAP: i64 = 10_000;
 
+/// Reads a `list` call may hold at once; the rest of the reader pool stays free.
+const LIST_CONCURRENCY: usize = 3;
+/// Wall-clock budget of one `list` call, including the wait for a permit.
+const LIST_DEADLINE: Duration = Duration::from_secs(8);
+/// Budget of the first time-index walk; enough for any broad search.
+const FIRST_WALK_BUDGET: Duration = Duration::from_millis(500);
+/// Budget of the capped COUNT when the page is already complete.
+const COUNT_AFTER_PAGE_BUDGET: Duration = Duration::from_millis(250);
+/// Budget of the capped COUNT that probes selectivity.
+const COUNT_PROBE_BUDGET: Duration = Duration::from_millis(1_500);
+/// Virtual-machine instructions between progress-handler callbacks.
+const PROGRESS_OPS: i32 = 10_000;
+
+/// Time budgets of one `list` call. Injected by tests to force a timeout.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ListBudget {
+    /// The whole call, permit wait included.
+    pub(crate) deadline: Duration,
+    /// The first walk of the time index.
+    pub(crate) first_walk: Duration,
+    /// The count when the page is already complete.
+    pub(crate) count_after_page: Duration,
+    /// The selectivity probe alone.
+    pub(crate) count_probe: Duration,
+}
+
+impl Default for ListBudget {
+    fn default() -> Self {
+        Self {
+            deadline: LIST_DEADLINE,
+            first_walk: FIRST_WALK_BUDGET,
+            count_after_page: COUNT_AFTER_PAGE_BUDGET,
+            count_probe: COUNT_PROBE_BUDGET,
+        }
+    }
+}
+
+/// Sets the cancel flag when dropped. A dropped `list`/export future therefore
+/// stops the blocking query it started instead of holding its reader.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// One read transaction on a pooled reader connection.
+///
+/// [`Self::arm`] installs a progress handler that stops the running statement.
+/// Dropping the scope clears the handler and rolls the transaction back, also
+/// on error and panic, because the connection goes back to the pool.
+struct ReadScope<'a> {
+    conn: &'a mut Connection,
+}
+
+impl<'a> ReadScope<'a> {
+    fn begin(conn: &'a mut Connection) -> rusqlite::Result<Self> {
+        conn.execute_batch("BEGIN")?;
+        Ok(Self { conn })
+    }
+
+    /// Stops the running statement once `deadline` passes or `cancel` is set.
+    /// The returned flag records whether this handler stopped a statement.
+    fn arm(
+        &mut self,
+        cancel: &Arc<AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> rusqlite::Result<Arc<AtomicBool>> {
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&fired);
+        let cancel = Arc::clone(cancel);
+        self.conn.progress_handler(
+            PROGRESS_OPS,
+            Some(move || {
+                let stop = cancel.load(Ordering::Relaxed)
+                    || deadline.is_some_and(|at| Instant::now() >= at);
+                if stop {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                stop
+            }),
+        )?;
+        Ok(fired)
+    }
+
+    fn disarm(&mut self) -> rusqlite::Result<()> {
+        self.conn.progress_handler(0, None::<fn() -> bool>)
+    }
+}
+
+impl Drop for ReadScope<'_> {
+    fn drop(&mut self) {
+        let _ = self.disarm();
+        let _ = self.conn.execute_batch("ROLLBACK");
+    }
+}
+
+impl Deref for ReadScope<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+
+impl DerefMut for ReadScope<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.conn
+    }
+}
+
+/// Whether `error` is SQLITE_INTERRUPT. Only our own handler can cause it here.
+fn interrupted(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(failure, _)
+            if failure.code == rusqlite::ErrorCode::OperationInterrupted
+    )
+}
+
+/// What one `list` read produced inside its read transaction.
+struct PageRead {
+    total: Option<i64>,
+    records: Vec<Json>,
+    has_more: bool,
+    timed_out: bool,
+}
+
+/// Collects rowids until the page is full, the rows end or `until` passes.
+/// The flag tells whether the time limit (or a cancel) cut the read short.
+fn read_keys(
+    scope: &mut ReadScope<'_>,
+    sql: &str,
+    values: &[Value],
+    want: usize,
+    cancel: &Arc<AtomicBool>,
+    until: Instant,
+) -> Result<(Vec<i64>, bool), ControlApiError> {
+    let fired = scope.arm(cancel, Some(until)).map_err(db_err)?;
+    let mut rowids = Vec::with_capacity(want.min(1024));
+    let mut stmt = scope.prepare(sql).map_err(db_err)?;
+    let mut rows = stmt.query(params_from_iter(values)).map_err(db_err)?;
+    while rowids.len() < want {
+        match rows.next() {
+            Ok(Some(row)) => rowids.push(row.get::<_, i64>(0).map_err(db_err)?),
+            Ok(None) => break,
+            Err(error) if interrupted(&error) && fired.load(Ordering::Relaxed) => {
+                return Ok((rowids, true));
+            }
+            Err(error) => return Err(db_err(error)),
+        }
+    }
+    Ok((rowids, false))
+}
+
+/// Runs the page query, the capped count and the hydration of one `list` call on
+/// a single read transaction, so the total, the page and the rows share a snapshot.
+fn read_page(
+    conn: &mut Connection,
+    filter: &QueryLogFilter,
+    limit: u32,
+    offset: i64,
+    cancel: &Arc<AtomicBool>,
+    deadline: Instant,
+    budget: ListBudget,
+) -> Result<PageRead, ControlApiError> {
+    let (conditions, values) = filter_clause(filter);
+    let mut scope = ReadScope::begin(conn).map_err(db_err)?;
+
+    let want = limit as usize + 1;
+    let mut key_values = values.clone();
+    // One extra row exposes `has_more`.
+    key_values.push(Value::Integer(i64::from(limit) + 1));
+    key_values.push(Value::Integer(offset));
+
+    // First try: a short walk of the time index. It fills a page of any broad
+    // search at once; only rare matches leave it unfinished.
+    let by_time = filter.order_by == OrderBy::Time;
+    let mut page = None;
+    if by_time {
+        let until = (Instant::now() + budget.first_walk).min(deadline);
+        let (rowids, stopped) = read_keys(
+            &mut scope,
+            &key_sql(&conditions, filter, true),
+            &key_values,
+            want,
+            cancel,
+            until,
+        )?;
+        if !stopped {
+            page = Some((rowids, false));
+        }
+    }
+
+    // The capped count: `total`, and the selectivity probe when the walk gave up.
+    // Once the page is known it only gets a short budget.
+    let count_budget = if page.is_some() {
+        budget.count_after_page
+    } else {
+        budget.count_probe
+    };
+    let probe_fired = scope
+        .arm(cancel, Some((Instant::now() + count_budget).min(deadline)))
+        .map_err(db_err)?;
+    let count_sql = format!(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM query_log WHERE 1 = 1{conditions} LIMIT {TOTAL_CAP})"
+    );
+    let total = match scope.query_row(&count_sql, params_from_iter(values), |row| {
+        row.get::<_, i64>(0)
+    }) {
+        Ok(count) => Some(count),
+        Err(error) if interrupted(&error) && probe_fired.load(Ordering::Relaxed) => None,
+        Err(error) => return Err(db_err(error)),
+    };
+
+    let (mut rowids, timed_out) = match page {
+        Some(page) => page,
+        None => {
+            // Few matches: the planner's index plus a small sort. Otherwise walk on.
+            let walk = by_time && total.is_none_or(|count| count >= TOTAL_CAP);
+            read_keys(
+                &mut scope,
+                &key_sql(&conditions, filter, walk),
+                &key_values,
+                want,
+                cancel,
+                deadline,
+            )?
+        }
+    };
+
+    // Hydration is at most one page, so it runs without the deadline.
+    scope.disarm().map_err(db_err)?;
+    let has_more = !timed_out && rowids.len() == want;
+    rowids.truncate(limit as usize);
+    let mut records = Vec::with_capacity(rowids.len());
+    {
+        let mut stmt = scope
+            .prepare(&format!(
+                "SELECT {HYDRATE_COLS} FROM query_log WHERE rowid = ?"
+            ))
+            .map_err(db_err)?;
+        for rowid in rowids {
+            let found = stmt
+                .query_row([rowid], |row| hydrate_from_row(row, None))
+                .optional()
+                .map_err(db_err)?;
+            if let Some(record) = found {
+                records.push(record?);
+            }
+        }
+    }
+    Ok(PageRead {
+        total,
+        records,
+        has_more,
+        timed_out,
+    })
+}
+
+/// The page's key query: rowids in the requested order, offset and limited.
+/// `walk` forces the time index (see `list_within`).
+fn key_sql(conditions: &str, filter: &QueryLogFilter, walk: bool) -> String {
+    let column = match filter.order_by {
+        OrderBy::Time => "time",
+        OrderBy::Client => "COALESCE(client_name, client_id, '')",
+        OrderBy::Domain => "query_name",
+        OrderBy::Rcode => "rcode",
+    };
+    let direction = match filter.order {
+        Order::Asc => "ASC",
+        Order::Desc => "DESC",
+    };
+    let indexed = if walk {
+        " INDEXED BY query_log_time_id_idx"
+    } else {
+        ""
+    };
+    // Only constant strings are interpolated.
+    format!(
+        "SELECT rowid FROM query_log{indexed} WHERE 1 = 1{conditions}
+         ORDER BY {column} {direction}, id {direction} LIMIT ? OFFSET ?"
+    )
+}
+
+/// The live-stream lookup: rows by id through `query_log_id_idx`. The index is
+/// forced because the planner otherwise picks a status or time index and visits
+/// far more rows; the remaining filters are then tested on the few id matches.
+fn stream_sql(id_count: usize, conditions: &str) -> String {
+    let placeholders = vec!["?"; id_count].join(",");
+    format!(
+        "SELECT {HYDRATE_COLS} FROM query_log INDEXED BY query_log_id_idx
+         WHERE id IN ({placeholders}){conditions}
+         ORDER BY time ASC, rowid ASC"
+    )
+}
+
+/// The export page query. `NOT INDEXED` forces a rowid walk: with an index the
+/// planner would sort every page by `rowid`.
+fn export_sql(conditions: &str) -> String {
+    format!(
+        "SELECT rowid, {HYDRATE_COLS} FROM query_log NOT INDEXED WHERE 1 = 1{conditions}
+         AND rowid > ? ORDER BY rowid LIMIT ?"
+    )
+}
+
 /// Builds the shared `WHERE` conditions for a [`QueryLogFilter`].
 ///
 /// The returned suffix starts with `" AND "` and is appended to
 /// `WHERE 1 = 1`. Every user value is a bind parameter; only fixed column names
 /// are part of the SQL text.
 fn filter_clause(filter: &QueryLogFilter) -> (String, Vec<Value>) {
+    filter_clause_mode(filter, false)
+}
+
+/// Like [`filter_clause`], but the name filters test the columns directly
+/// instead of going through `query_log_name`. That is what the id-driven stream
+/// lookup needs: it matches the same rows, without touching the name inventory.
+fn filter_clause_direct(filter: &QueryLogFilter) -> (String, Vec<Value>) {
+    filter_clause_mode(filter, true)
+}
+
+fn filter_clause_mode(filter: &QueryLogFilter, direct: bool) -> (String, Vec<Value>) {
     let mut sql = String::new();
     let mut values = Vec::new();
     if let Some(from_us) = filter.from_us {
@@ -1513,6 +1859,7 @@ fn filter_clause(filter: &QueryLogFilter) -> (String, Vec<Value>) {
         values.push(Value::Text(node_id.clone()));
     }
     if let Some(subnet) = &filter.subnet {
+        // ponytail: subnet is unindexed on purpose; the list deadline covers it.
         sql.push_str(" AND ip_in_cidr(source_ip, ?)");
         values.push(Value::Text(subnet.clone()));
     }
@@ -1525,30 +1872,57 @@ fn filter_clause(filter: &QueryLogFilter) -> (String, Vec<Value>) {
         values.push(Value::Text(device_id.clone()));
     }
     if let Some(needle) = &filter.client_name_substr {
-        sql.push_str(" AND LOWER(client_name) LIKE ? ESCAPE '\\'");
-        values.push(Value::Text(like_contains(needle)));
+        if direct {
+            sql.push_str(" AND LOWER(client_name) LIKE ? ESCAPE '\\'");
+            values.push(Value::Text(like_contains(needle)));
+        } else {
+            // The distinct client names are few, so they are resolved first with a
+            // skip scan over `query_log_client_name_idx` (v20). Matching the
+            // resulting names with LIKE keeps the semantics of the old per-row
+            // `LOWER(client_name) LIKE`: ASCII-case-insensitive, `%`/`_` literal.
+            sql.push_str(
+                " AND client_name IN (
+                 WITH RECURSIVE client_names(n) AS (
+                     SELECT MIN(client_name) FROM query_log WHERE client_name IS NOT NULL
+                     UNION ALL
+                     SELECT (SELECT MIN(client_name) FROM query_log
+                             WHERE client_name > client_names.n)
+                     FROM client_names WHERE client_names.n IS NOT NULL
+                 )
+                 SELECT n FROM client_names
+                 WHERE n IS NOT NULL AND LOWER(n) LIKE ? ESCAPE '\\'
+             )",
+            );
+            values.push(Value::Text(like_contains(needle)));
+        }
     }
     if let Some(domain) = &filter.domain {
         sql.push_str(" AND query_name = ?");
         values.push(Value::Text(normalize_name(domain)));
     }
     if let Some(needle) = &filter.domain_substr {
-        // The distinct-name inventory lives in `query_log_name` (v17), kept
-        // current by every insert; the recursive CTE this replaces re-enumerated
-        // the whole inventory through the (query_name, time) index per call.
-        // Match semantics are unchanged: stored names are normalized (lowercase),
-        // the needle is escaped and lowercased by `like_contains`, LIKE is
-        // ASCII-case-insensitive — and the subquery is timeless on purpose; the
-        // outer query alone owns the time window. Names orphaned by retention are
-        // a harmless superset: the outer query filters rows, not names.
-        sql.push_str(
-            " AND query_name IN (
+        if direct {
+            sql.push_str(" AND query_name LIKE ? ESCAPE '\\'");
+            values.push(Value::Text(like_contains(needle)));
+        } else {
+            // The distinct-name inventory lives in `query_log_name` (v17), kept
+            // current by every insert; the recursive CTE this replaces re-enumerated
+            // the whole inventory through the (query_name, time) index per call.
+            // Match semantics are unchanged: stored names are normalized (lowercase),
+            // the needle is escaped and lowercased by `like_contains`, LIKE is
+            // ASCII-case-insensitive — and the subquery is timeless on purpose; the
+            // outer query alone owns the time window. Names orphaned by retention are
+            // a harmless superset: the outer query filters rows, not names.
+            sql.push_str(
+                " AND query_name IN (
                  SELECT name FROM query_log_name WHERE name LIKE ? ESCAPE '\\'
              )",
-        );
-        values.push(Value::Text(like_contains(needle)));
+            );
+            values.push(Value::Text(like_contains(needle)));
+        }
     }
     if let Some(protocol) = &filter.protocol {
+        // ponytail: protocol is unindexed on purpose; the list deadline covers it.
         sql.push_str(" AND protocol = ?");
         values.push(Value::Integer(ProtocolCode::from_str(protocol).as_i64()));
     }
@@ -1739,46 +2113,49 @@ struct PreparedRow {
 /// single commit grows the WAL by the whole window while it ages out. When
 /// nothing is expired the cost is one indexed probe. Returns the number of
 /// deleted `query_log` rows.
-fn delete_expired_chunked(conn: &mut Connection, cutoff: i64) -> Result<usize, ControlApiError> {
-    let mut deleted = 0usize;
-    loop {
-        let pairs: Vec<(String, String)> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT node_id, id FROM query_log WHERE time < ?1
-                     ORDER BY time LIMIT ?2",
-                )
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map(params![cutoff, RETENTION_CHUNK as i64], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(db_err)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
-        };
-        if pairs.is_empty() {
-            return Ok(deleted);
-        }
-        let tx = conn.transaction().map_err(db_err)?;
-        {
-            let mut detail = tx
-                .prepare("DELETE FROM query_log_detail WHERE node_id = ?1 AND id = ?2")
-                .map_err(db_err)?;
-            let mut record = tx
-                .prepare("DELETE FROM query_log_record WHERE node_id = ?1 AND id = ?2")
-                .map_err(db_err)?;
-            let mut parent = tx
-                .prepare("DELETE FROM query_log WHERE node_id = ?1 AND id = ?2")
-                .map_err(db_err)?;
-            for (node_id, id) in &pairs {
-                detail.execute(params![node_id, id]).map_err(db_err)?;
-                record.execute(params![node_id, id]).map_err(db_err)?;
-                parent.execute(params![node_id, id]).map_err(db_err)?;
-            }
-        }
-        tx.commit().map_err(db_err)?;
-        deleted += pairs.len();
+/// Deletes up to `limit` rows older than `cutoff` (oldest first) in one
+/// transaction. Returns how many were deleted; 0 means nothing is left.
+fn delete_expired_batch(
+    conn: &mut Connection,
+    cutoff: i64,
+    limit: usize,
+) -> Result<usize, ControlApiError> {
+    let pairs: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT node_id, id FROM query_log WHERE time < ?1
+                 ORDER BY time LIMIT ?2",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![cutoff, limit as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+    };
+    if pairs.is_empty() {
+        return Ok(0);
     }
+    let tx = conn.transaction().map_err(db_err)?;
+    {
+        let mut detail = tx
+            .prepare("DELETE FROM query_log_detail WHERE node_id = ?1 AND id = ?2")
+            .map_err(db_err)?;
+        let mut record = tx
+            .prepare("DELETE FROM query_log_record WHERE node_id = ?1 AND id = ?2")
+            .map_err(db_err)?;
+        let mut parent = tx
+            .prepare("DELETE FROM query_log WHERE node_id = ?1 AND id = ?2")
+            .map_err(db_err)?;
+        for (node_id, id) in &pairs {
+            detail.execute(params![node_id, id]).map_err(db_err)?;
+            record.execute(params![node_id, id]).map_err(db_err)?;
+            parent.execute(params![node_id, id]).map_err(db_err)?;
+        }
+    }
+    tx.commit().map_err(db_err)?;
+    Ok(pairs.len())
 }
 
 fn prepare_row(
@@ -1787,7 +2164,7 @@ fn prepare_row(
     config: &QueryLogConfig,
     enricher: Option<&dyn ClientEnricher>,
 ) -> Result<PreparedRow, ControlApiError> {
-    let id = new_id()?;
+    let id = new_log_id(system_time_micros(event.time))?;
     let (source_ip, truncated) = truncate_ip(event.source, config.ip_truncate);
     let client_id = event
         .client_id
@@ -1935,15 +2312,35 @@ pub(crate) use crate::query_log_wire::{decision_record_json, resolve_client};
 
 /// Generates an opaque, UUID-shaped record id (16 random bytes, v4 layout).
 pub(crate) fn new_id() -> Result<String, ControlApiError> {
+    let mut bytes = random_bytes()?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format_uuid(&bytes))
+}
+
+/// UUIDv7 id for one query-log row: 48-bit unix milliseconds of the event time
+/// (so ids sort by time), then random bits. Used only for query-log rows.
+fn new_log_id(time_us: i64) -> Result<String, ControlApiError> {
+    let mut bytes = random_bytes()?;
+    let millis = (time_us.max(0) / 1_000) as u64;
+    bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format_uuid(&bytes))
+}
+
+fn random_bytes() -> Result<[u8; 16], ControlApiError> {
     let mut bytes = [0u8; 16];
     SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| ControlApiError::Internal {
             message: "query-log id generation failed".to_owned(),
         })?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Ok(format!(
+    Ok(bytes)
+}
+
+fn format_uuid(bytes: &[u8; 16]) -> String {
+    format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         bytes[0],
         bytes[1],
@@ -1961,7 +2358,7 @@ pub(crate) fn new_id() -> Result<String, ControlApiError> {
         bytes[13],
         bytes[14],
         bytes[15],
-    ))
+    )
 }
 
 /// Maps a storage failure on a query-log read to `control_api.query_log.read`
@@ -2410,7 +2807,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(page.total, 0);
+        assert_eq!(page.total, Some(0));
 
         // The explicit retention pass has no rows left to delete but prunes
         // the orphaned name.
@@ -2423,5 +2820,331 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(orphaned, 0, "apply_retention must prune the name inventory");
+    }
+
+    /// Fills `query_log` with `n` rows: names with a periodic `rare` prefix, times
+    /// in ties of three so the id tie-break matters, and a client name per row.
+    fn fill_rows(conn: &Connection, n: i64) {
+        conn.execute_batch(&format!(
+            "INSERT INTO query_log (id, time, node_id, source_ip, query_name, client_name, status)
+             SELECT 'id-' || x, x / 3, 'node-a', '192.0.2.1',
+                    CASE WHEN x % 500 = 0 THEN 'rare-' || x || '.example.com'
+                         ELSE 'site' || x || '.example.com' END,
+                    'Client ' || (x % 7), 1
+             FROM (WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < {n})
+                   SELECT x FROM s);
+             INSERT OR IGNORE INTO query_log_name (name) SELECT DISTINCT query_name FROM query_log;"
+        ))
+        .unwrap();
+    }
+
+    /// The rowids one `list` page would hydrate, for a given plan.
+    fn key_rowids(
+        conn: &Connection,
+        filter: &QueryLogFilter,
+        walk: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Vec<i64> {
+        let (conditions, mut values) = filter_clause(filter);
+        let sql = key_sql(&conditions, filter, walk);
+        values.push(Value::Integer(limit));
+        values.push(Value::Integer(offset));
+        let mut stmt = conn.prepare(&sql).unwrap();
+        stmt.query_map(params_from_iter(values), |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The plan rows EXPLAIN QUERY PLAN reports for `sql`, joined.
+    fn plan_of(conn: &Connection, sql: &str) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        // NULL for every placeholder: the plan does not depend on the values.
+        let nulls = vec![Value::Null; stmt.parameter_count()];
+        let rows: Vec<String> = stmt
+            .query_map(params_from_iter(nulls), |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        rows.join("\n")
+    }
+
+    #[test]
+    fn broad_and_rare_matches_give_the_same_pages_on_either_plan() {
+        let conn = migrate_to(crate::storage::migrations::MIGRATIONS.len());
+        fill_rows(&conn, 3_000);
+        let broad = QueryLogFilter {
+            domain_substr: Some("site".to_owned()),
+            ..QueryLogFilter::default()
+        };
+        let rare = QueryLogFilter {
+            domain_substr: Some("rare".to_owned()),
+            ..QueryLogFilter::default()
+        };
+        assert_eq!(filter_count(&conn, &rare), 6);
+        for filter in [&broad, &rare] {
+            for (limit, offset) in [(50, 0), (50, 100), (7, 2_990)] {
+                let planner = key_rowids(&conn, filter, false, limit, offset);
+                let walked = key_rowids(&conn, filter, true, limit, offset);
+                assert!(!planner.is_empty() || offset > 0, "{filter:?}");
+                assert_eq!(planner, walked, "limit {limit} offset {offset} {filter:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn forced_time_walk_and_export_plans_have_no_temp_btree() {
+        let conn = migrate_to(crate::storage::migrations::MIGRATIONS.len());
+        let broad = QueryLogFilter {
+            domain_substr: Some("site".to_owned()),
+            ..QueryLogFilter::default()
+        };
+        let (conditions, _) = filter_clause(&broad);
+        let walk = plan_of(&conn, &key_sql(&conditions, &broad, true));
+        assert!(walk.contains("query_log_time_id_idx"), "{walk}");
+        assert!(!walk.contains("TEMP B-TREE"), "{walk}");
+
+        let export = plan_of(&conn, &export_sql(&conditions));
+        assert!(!export.contains("TEMP B-TREE"), "{export}");
+        assert!(
+            export.contains("SEARCH query_log USING INTEGER PRIMARY KEY (rowid>?)"),
+            "export must walk rowids: {export}"
+        );
+    }
+
+    #[test]
+    fn stream_lookup_is_driven_by_the_id_index_for_every_filter() {
+        let conn = migrate_to(crate::storage::migrations::MIGRATIONS.len());
+        let filters = [
+            QueryLogFilter {
+                status: Some("blocked".to_owned()),
+                ..QueryLogFilter::default()
+            },
+            QueryLogFilter {
+                client_id: Some("c1".to_owned()),
+                ..QueryLogFilter::default()
+            },
+            QueryLogFilter {
+                device_id: Some("d1".to_owned()),
+                ..QueryLogFilter::default()
+            },
+            QueryLogFilter {
+                domain: Some("a.example.com".to_owned()),
+                ..QueryLogFilter::default()
+            },
+            QueryLogFilter {
+                domain_substr: Some("exa".to_owned()),
+                ..QueryLogFilter::default()
+            },
+            QueryLogFilter {
+                client_name_substr: Some("cli".to_owned()),
+                ..QueryLogFilter::default()
+            },
+        ];
+        for filter in &filters {
+            let (clause, _) = filter_clause_direct(filter);
+            let plan = plan_of(&conn, &stream_sql(10, &clause));
+            assert!(
+                plan.contains("USING INDEX query_log_id_idx"),
+                "{filter:?}\n{plan}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_name_substr_matches_literal_wildcards_in_any_case() {
+        let conn = migrate_to(crate::storage::migrations::MIGRATIONS.len());
+        conn.execute_batch(
+            "INSERT INTO query_log (id, time, node_id, source_ip, query_name, client_name)
+             VALUES ('a', 1, 'node-a', '192.0.2.1', 'a.example.com', 'Phone_50%'),
+                    ('b', 2, 'node-a', '192.0.2.1', 'b.example.com', 'phone-pro'),
+                    ('c', 3, 'node-a', '192.0.2.1', 'c.example.com', 'PHONE 50 percent'),
+                    ('d', 4, 'node-a', '192.0.2.1', 'd.example.com', 'Laptop'),
+                    ('e', 5, 'node-a', '192.0.2.1', 'e.example.com', NULL);",
+        )
+        .unwrap();
+        let count = |needle: &str| {
+            let filter = QueryLogFilter {
+                client_name_substr: Some(needle.to_owned()),
+                ..QueryLogFilter::default()
+            };
+            let direct = {
+                let (clause, values) = filter_clause_direct(&filter);
+                let sql = format!("SELECT COUNT(*) FROM query_log WHERE 1 = 1{clause}");
+                conn.query_row(&sql, params_from_iter(values), |row| row.get::<_, i64>(0))
+                    .unwrap()
+            };
+            assert_eq!(
+                direct,
+                filter_count(&conn, &filter),
+                "direct and name plans: {needle}"
+            );
+            filter_count(&conn, &filter)
+        };
+        assert_eq!(count("phone"), 3);
+        assert_eq!(count("PHONE"), 3);
+        assert_eq!(count("50%"), 1);
+        assert_eq!(count("_"), 1);
+        assert_eq!(count("%"), 1);
+        assert_eq!(count("50 p"), 1);
+        assert_eq!(count("laptop"), 1);
+        assert_eq!(count("nope"), 0);
+    }
+
+    #[test]
+    fn query_log_ids_are_time_ordered_uuid_v7() {
+        let id = new_log_id(1_700_000_000_123_456).unwrap();
+        assert_eq!(id.len(), 36);
+        assert_eq!(
+            format!("{}{}", &id[..8], &id[9..13]),
+            format!("{:012x}", 1_700_000_000_123u64)
+        );
+        assert_eq!(id.as_bytes()[14], b'7', "{id}");
+        assert!(
+            matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'),
+            "{id}"
+        );
+        assert_ne!(new_id().unwrap().as_bytes()[14], b'7');
+    }
+
+    #[tokio::test]
+    async fn timed_out_search_returns_partial_and_leaves_the_reader_clean() {
+        let clock = Arc::new(ManualClock::new(
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        ));
+        let db = Db::open_in_memory(clock).await.unwrap();
+        let log = QueryLog::new(db.clone(), QueryLogConfig::default(), "node-a");
+        db.with_conn(|conn| {
+            fill_rows(conn, 50_000);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let filter = QueryLogFilter {
+            domain_substr: Some("site".to_owned()),
+            limit: 50,
+            ..QueryLogFilter::default()
+        };
+        let expired = ListBudget {
+            deadline: Duration::ZERO,
+            first_walk: Duration::ZERO,
+            count_after_page: Duration::ZERO,
+            count_probe: Duration::ZERO,
+        };
+        let page = log.list_within(&filter, expired).await.unwrap();
+        assert!(page.timed_out);
+        assert!(!page.has_more);
+        assert_eq!(page.next_offset, None);
+        assert_eq!(page.total, None);
+        assert!(page.records.len() <= 50);
+
+        // No handler may survive the timeout: a full count still completes.
+        let rows = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM query_log", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(db_err)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows, 50_000);
+
+        let page = log
+            .list_within(&filter, ListBudget::default())
+            .await
+            .unwrap();
+        assert!(!page.timed_out);
+        assert_eq!(page.records.len(), 50);
+        assert_eq!(page.total, Some(10_000));
+        assert!(page.has_more);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_list_future_releases_its_permit() {
+        let clock = Arc::new(ManualClock::new(
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        ));
+        let db = Db::open_in_memory(clock).await.unwrap();
+        let log = Arc::new(QueryLog::new(
+            db.clone(),
+            QueryLogConfig::default(),
+            "node-a",
+        ));
+        db.with_conn(|conn| {
+            fill_rows(conn, 50_000);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let filter = QueryLogFilter {
+            subnet: Some("198.51.100.0/24".to_owned()),
+            ..QueryLogFilter::default()
+        };
+        let task = {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move { log.list_within(&filter, ListBudget::default()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        task.abort();
+        let _ = task.await;
+        let mut free = 0;
+        for _ in 0..500 {
+            free = log.list_permits.available_permits();
+            if free == LIST_CONCURRENCY {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(free, LIST_CONCURRENCY);
+    }
+
+    #[tokio::test]
+    async fn insert_deletes_one_bounded_retention_batch_and_apply_retention_finishes() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let db = Db::open_in_memory(Arc::new(ManualClock::new(now)))
+            .await
+            .unwrap();
+        let log = QueryLog::new(
+            db.clone(),
+            QueryLogConfig {
+                retention_days: 1,
+                ..QueryLogConfig::default()
+            },
+            "node-a",
+        );
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO query_log (id, time, node_id, source_ip, query_name)
+                 SELECT 'old-' || x, 1700000000000000 - 2 * 86400000000 + x, 'node-a',
+                        '192.0.2.1', 'old.example.com'
+                 FROM (WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 3000)
+                       SELECT x FROM s);",
+            )
+            .map_err(db_err)
+        })
+        .await
+        .unwrap();
+        let count_old = |db: Db| async move {
+            db.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM query_log WHERE id LIKE 'old-%'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(db_err)
+            })
+            .await
+            .unwrap()
+        };
+        log.insert_batch(vec![event("fresh", now)]).await.unwrap();
+        assert_eq!(
+            count_old(db.clone()).await,
+            2_000,
+            "one insert deletes one 1000-row batch"
+        );
+        assert_eq!(log.apply_retention().await.unwrap(), 2_000);
+        assert_eq!(count_old(db.clone()).await, 0);
     }
 }

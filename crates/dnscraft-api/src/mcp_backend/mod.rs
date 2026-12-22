@@ -502,6 +502,7 @@ impl McpBackend for ControlMcpBackend {
             queries: page.records.iter().map(query_entry).collect(),
             has_more: page.has_more,
             next_offset: page.next_offset.map(|offset| offset as u32),
+            timed_out: page.timed_out,
         })
     }
 

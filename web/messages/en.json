@@ -334,6 +334,8 @@
 	"querylog_export_csv": "Export CSV",
 	"querylog_export_note": "Exports use the current filters and ignore paging.",
 	"querylog_dropped_title": "Log data may be incomplete",
+	"querylog_timeout_title": "Search stopped after 8 seconds.",
+	"querylog_timeout_body": "Only the matches found so far are shown. Narrow the time range or the filters.",
 	"querylog_dropped_body": "Since this node started, {count} query events were dropped under load.",
 	"querylog_ip_note": "Source IPs can be stored shortened for privacy. Shortened values are marked.",
 	"querylog_show_full": "Show full value",

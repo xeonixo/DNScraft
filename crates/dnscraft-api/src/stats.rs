@@ -1213,28 +1213,38 @@ struct RawCounts {
     by_reason: BTreeMap<String, i64>,
 }
 
+/// `with_record` joins the stored JSON for `dnssec` and the filter-hit breakdowns.
+/// Callers that discard those maps pass `false`: the row JSON is then never read.
 async fn raw_counts(
     db: &Db,
     from: i64,
     to: i64,
     scope: &Scope,
+    with_record: bool,
 ) -> Result<RawCounts, ControlApiError> {
     let scope = scope.clone();
     db.with_read_conn(move |conn| {
-        let mut stmt = conn
-            .prepare(
-                "SELECT protocol, view_id, profile_id, answer_source, rcode, status,
-                        json_extract(r.record, '$.dnssec', '$.filter.list_id', '$.filter.reason'),
-                        COUNT(*)
-                 FROM query_log
-                 LEFT JOIN query_log_record r
-                   ON r.node_id = query_log.node_id AND r.id = query_log.id
-                 WHERE time >= ?1 AND time <= ?2
-                   AND (?3 IS NULL OR query_log.node_id = ?3)
-                   AND (?4 IS NULL OR profile_id = ?4)
-                 GROUP BY 1, 2, 3, 4, 5, 6, 7",
-            )
-            .map_err(db_err)?;
+        let sql = if with_record {
+            "SELECT protocol, view_id, profile_id, answer_source, rcode, status,
+                    json_extract(r.record, '$.dnssec', '$.filter.list_id', '$.filter.reason'),
+                    COUNT(*)
+             FROM query_log
+             LEFT JOIN query_log_record r
+               ON r.node_id = query_log.node_id AND r.id = query_log.id
+             WHERE time >= ?1 AND time <= ?2
+               AND (?3 IS NULL OR query_log.node_id = ?3)
+               AND (?4 IS NULL OR profile_id = ?4)
+             GROUP BY 1, 2, 3, 4, 5, 6, 7"
+        } else {
+            "SELECT protocol, view_id, profile_id, answer_source, rcode, status,
+                    NULL, COUNT(*)
+             FROM query_log
+             WHERE time >= ?1 AND time <= ?2
+               AND (?3 IS NULL OR node_id = ?3)
+               AND (?4 IS NULL OR profile_id = ?4)
+             GROUP BY 1, 2, 3, 4, 5, 6, 7"
+        };
+        let mut stmt = conn.prepare(sql).map_err(db_err)?;
         let rows = stmt
             .query_map(params![from, to, scope.node_id, scope.profile_id], |row| {
                 Ok((
@@ -1316,7 +1326,7 @@ async fn overview_from_raw(
     dropped: u64,
     stream_dropped: u64,
 ) -> Result<StatsOverview, ControlApiError> {
-    let counts = raw_counts(db, from, to, scope).await?;
+    let counts = raw_counts(db, from, to, scope, true).await?;
     let RawCounts {
         total,
         allowed,
@@ -1390,7 +1400,7 @@ async fn overview_hourly_with_tail(
     let tail_from = (open_hour.saturating_mul(MICROS_PER_HOUR)).max(from);
     let whole_window_is_open_hour = from_hour == open_hour;
     let (tail, active_clients, hits, response_time_ms, source) = if tail_from <= to {
-        let counts = raw_counts(db, tail_from, to, &scope).await?;
+        let counts = raw_counts(db, tail_from, to, &scope, whole_window_is_open_hour).await?;
         if whole_window_is_open_hour {
             let clients = active_client_count(db, from, to, &scope).await?;
             let hits = filter_hits(

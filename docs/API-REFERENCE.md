@@ -194,8 +194,13 @@ Query-log query parameters: `from`, `to`, `node_id`, `subnet`, `client_id`,
 `dnssec_bogus`/`servfail`/`cache`), `only_blocked`, `only_with_clients`,
 `order_by`, `order`, `limit`, `offset`. Malformed values →
 `control_api.query_log.invalid`. List envelope: `{ queries, has_more,
-next_offset, total, query_log_dropped, query_log_stream_dropped }`. Stored
-records include an explicit `status` field.
+next_offset, total, timed_out, query_log_dropped, query_log_stream_dropped }`.
+`total` is capped at 10,000 and is `null` when its short count
+budget ran out. A search that hits its 8 s deadline returns the rows found so far with
+`timed_out: true`, `has_more: false` and `next_offset: null`; `timed_out` is
+`false` otherwise. At most three list/export reads run at once; a request
+that cannot get a slot in time gets an empty page with `timed_out: true`.
+Stored records include an explicit `status` field.
 
 Record `client` object (`null` when no client applies): `{ "id", "display_name",
 "source", "macs", "vlan_id", "vlan_name", "local_domain" }`, always this field set.

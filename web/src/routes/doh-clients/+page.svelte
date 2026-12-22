@@ -206,19 +206,34 @@
 		};
 	}
 
-	/** Newest query per Client ID. A failed read leaves that card without a last-seen line. */
+	/** Aborts the last-seen reads of an earlier run. */
+	let seenAbort: AbortController | undefined;
+
+	/**
+	 * Newest query per Client ID, one read after another so they do not all hit the database at once.
+	 * Each card fills in as its answer arrives. A newer run or leaving the page stops the loop.
+	 * A failed read leaves that card without a last-seen line. A timed-out read with no row stays
+	 * unknown: the search ran out of time, so it does not prove the device was never seen.
+	 */
 	async function loadSeen(ids: string[]): Promise<void> {
-		await Promise.all(
-			ids.map(async (id) => {
-				try {
-					const page = await listQueryLog(new URLSearchParams({ client_id: id, limit: '1' }));
-					const row = page.queries[0];
-					seen = { ...seen, [id]: row ? toSeen(row) : { kind: 'never' } };
-				} catch {
-					// no last-seen line for this card
-				}
-			}),
-		);
+		seenAbort?.abort();
+		const controller = new AbortController();
+		seenAbort = controller;
+		for (const id of ids) {
+			try {
+				const page = await listQueryLog(
+					new URLSearchParams({ client_id: id, limit: '1' }),
+					controller.signal,
+				);
+				if (controller.signal.aborted) return;
+				const row = page.queries[0];
+				if (row) seen = { ...seen, [id]: toSeen(row) };
+				else if (page.timed_out !== true) seen = { ...seen, [id]: { kind: 'never' } };
+			} catch {
+				if (controller.signal.aborted) return;
+				// no last-seen line for this card
+			}
+		}
 	}
 
 	async function afterChange(): Promise<void> {
@@ -472,6 +487,7 @@
 			void loadSetup();
 			void loadNodeHosts();
 		}
+		return () => seenAbort?.abort();
 	});
 </script>
 

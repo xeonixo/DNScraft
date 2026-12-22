@@ -100,4 +100,22 @@ describe('appendQueryPage', () => {
 		expect(next.has_more).toBe(true);
 		expect(next.next_offset).toBe(4);
 	});
+
+	it('keeps a timeout from either side', () => {
+		const timedOut = appendQueryPage(
+			{ ...page(['a']), timed_out: true },
+			{ queries: [row('b')], has_more: false, next_offset: null },
+		);
+		expect(timedOut.timed_out).toBe(true);
+		const late = appendQueryPage(page(['a']), {
+			queries: [row('b')],
+			has_more: false,
+			next_offset: null,
+			timed_out: true,
+		});
+		expect(late.timed_out).toBe(true);
+		expect(
+			appendQueryPage(page(['a']), { queries: [], has_more: false, next_offset: null }).timed_out,
+		).toBe(false);
+	});
 });

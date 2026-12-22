@@ -450,6 +450,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
               AND json_extract(step.value, '$.stage') = 'resolve'
               AND json_extract(step.value, '$.source') = 'cache'
         ));",
+    // v20: the client-name substring filter resolves its few distinct names
+    // through this index (a skip scan over `client_name`), instead of scanning
+    // every row with `LOWER(client_name) LIKE`.
+    "CREATE INDEX IF NOT EXISTS query_log_client_name_idx ON query_log(client_name, time, id);",
 ];
 
 /// Applies every migration newer than the recorded version, then records it.
@@ -496,7 +500,7 @@ mod tests {
     fn device_id_migration_adds_column_and_index() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 19);
+        assert_eq!(schema_version(&conn).unwrap(), 20);
 
         let columns: Vec<String> = conn
             .prepare("PRAGMA table_info(query_log)")
@@ -533,7 +537,7 @@ mod tests {
     fn dashboard_rollup_migration_adds_cache_columns_and_top_n_tables() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 19);
+        assert_eq!(schema_version(&conn).unwrap(), 20);
 
         let hourly: Vec<String> = conn
             .prepare("PRAGMA table_info(stats_hourly)")
@@ -567,7 +571,7 @@ mod tests {
     fn audit_log_rejects_update_and_delete_after_v2() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 19);
+        assert_eq!(schema_version(&conn).unwrap(), 20);
 
         conn.execute(
             "INSERT INTO audit_log (
@@ -598,7 +602,7 @@ mod tests {
     fn audit_list_query_uses_v16_index() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 19);
+        assert_eq!(schema_version(&conn).unwrap(), 20);
 
         // The v16 index exists on a freshly migrated database.
         let index: i64 = conn

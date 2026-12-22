@@ -541,6 +541,7 @@ impl McpBackend for MockBackend {
             queries,
             has_more,
             next_offset: has_more.then_some(next),
+            timed_out: false,
         })
     }
 

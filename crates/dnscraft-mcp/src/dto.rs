@@ -279,6 +279,8 @@ pub struct QueryLogResult {
     pub has_more: bool,
     /// Offset to request next, when `has_more`.
     pub next_offset: Option<u32>,
+    /// The search hit the server's time limit: `queries` is incomplete.
+    pub timed_out: bool,
 }
 
 /// How the policy view was selected for a query.

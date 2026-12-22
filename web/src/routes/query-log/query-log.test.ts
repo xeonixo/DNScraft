@@ -3,6 +3,7 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen, waitFor, within } from '@testing-library/svelte';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SvelteURL } from 'svelte/reactivity';
 import Page from './+page.svelte';
 import type { QueryRecord } from '$lib/api/query-log';
 import { endSession, setPrincipal } from '$lib/auth/state.svelte';
@@ -90,16 +91,6 @@ let handlers: Record<string, Handler>;
 function serve(overrides: Record<string, Handler> = {}): void {
 	handlers = {
 		'/api/v1/query-log': () => ok({ queries: [], has_more: false, next_offset: null }),
-		'/api/v1/stats/overview': () =>
-			ok({
-				source: 'raw',
-				total: 0,
-				allowed: 0,
-				blocked: 0,
-				allowed_ratio: 0,
-				query_log_dropped: 0,
-				by_answer_source: {},
-			}),
 		...overrides,
 	};
 	fetchMock.mockImplementation(async (input) => {
@@ -565,22 +556,20 @@ describe('infinite scroll and export', () => {
 
 describe('dropped events', () => {
 	it('shows a notice when the node dropped query events', async () => {
-		serve({
-			'/api/v1/stats/overview': () =>
-				ok({
-					source: 'raw',
-					total: 1,
-					allowed: 1,
-					blocked: 0,
-					allowed_ratio: 1,
-					query_log_dropped: 3,
-					by_answer_source: {},
-				}),
-		});
+		serve({ '/api/v1/query-log': () => pageOf([record('a')], { query_log_dropped: 3 }) });
 		render(Page);
 
 		expect(await screen.findByText(m.querylog_dropped_title())).toBeInTheDocument();
 		expect(screen.getByText(m.querylog_dropped_body({ count: '3' }))).toBeInTheDocument();
+	});
+
+	it('reads the count from the list response and does not query the stats overview', async () => {
+		serve({ '/api/v1/query-log': () => pageOf([record('a')], { query_log_dropped: 0 }) });
+		render(Page);
+
+		await waitFor(() => expect(requested('/api/v1/query-log').length).toBeGreaterThan(0));
+		expect(requested('/api/v1/stats/overview')).toHaveLength(0);
+		expect(screen.queryByText(m.querylog_dropped_title())).not.toBeInTheDocument();
 	});
 
 	it('shows no notice when nothing was dropped', async () => {
@@ -623,6 +612,14 @@ describe('always-on live stream', () => {
 		FakeEventSource.instances[0]!.emit('lagged', '{"dropped":2}');
 		expect(await screen.findByText(m.querylog_dropped_title())).toBeInTheDocument();
 		expect(screen.getByText(m.querylog_dropped_body({ count: '2' }))).toBeInTheDocument();
+	});
+
+	it('adds the lagged drops of the live stream to the sink count once', async () => {
+		serve({ '/api/v1/query-log': () => pageOf([record('a')], { query_log_dropped: 3 }) });
+		render(Page);
+		await waitFor(() => expect(FakeEventSource.instances.length).toBe(1));
+		FakeEventSource.instances[0]!.emit('lagged', '{"dropped":2}');
+		expect(await screen.findByText(m.querylog_dropped_body({ count: '5' }))).toBeInTheDocument();
 	});
 });
 
@@ -729,5 +726,144 @@ describe('resolved answers in the rows', () => {
 
 		await screen.findByText('ads.example.com');
 		expect(container.querySelector('.answers')).toBeNull();
+	});
+});
+
+/** Serves query-log requests that wait for their signal or for a release; other paths are 404. */
+function holdQueryLog(): {
+	signals: AbortSignal[];
+	release: (index: number, response: Response) => void;
+} {
+	const signals: AbortSignal[] = [];
+	const replies: ((response: Response) => void)[] = [];
+	fetchMock.mockImplementation((input, init) => {
+		const url = new URL(String(input), 'http://localhost');
+		if (url.pathname !== '/api/v1/query-log')
+			return Promise.resolve(fail(404, 'control_api.not_found'));
+		const signal = init?.signal as AbortSignal;
+		signals.push(signal);
+		return new Promise<Response>((resolve, reject) => {
+			replies.push(resolve);
+			signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+		});
+	});
+	return { signals, release: (index, response) => replies[index]!(response) };
+}
+
+describe('search requests', () => {
+	it('aborts the running search when the filters change', async () => {
+		const held = holdQueryLog();
+		pageState.url = new SvelteURL('http://localhost/query-log?domain_substr=ads');
+		render(Page);
+		await waitFor(() => expect(held.signals).toHaveLength(1));
+
+		pageState.url.search = '?domain_substr=dot';
+		await waitFor(() => expect(held.signals).toHaveLength(2));
+		expect(held.signals[0]!.aborted).toBe(true);
+		expect(held.signals[1]!.aborted).toBe(false);
+	});
+
+	it('aborts the running search when the page is left', async () => {
+		const held = holdQueryLog();
+		render(Page);
+		await waitFor(() => expect(held.signals).toHaveLength(1));
+
+		cleanup();
+		expect(held.signals[0]!.aborted).toBe(true);
+	});
+
+	it('shows no error for an aborted search and renders the newer one', async () => {
+		const held = holdQueryLog();
+		pageState.url = new SvelteURL('http://localhost/query-log?domain_substr=ads');
+		render(Page);
+		await waitFor(() => expect(held.signals).toHaveLength(1));
+
+		pageState.url.search = '?domain_substr=new';
+		await waitFor(() => expect(held.signals).toHaveLength(2));
+		held.release(
+			1,
+			pageOf([record('n', { query: { name: 'new.example.com', type: 'A', class: 'IN' } })]),
+		);
+
+		expect(await screen.findByText('new.example.com')).toBeInTheDocument();
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
+	it('marks the old rows stale and announces the search while it runs', async () => {
+		const held = holdQueryLog();
+		pageState.url = new SvelteURL('http://localhost/query-log?domain_substr=ads');
+		const { container } = render(Page);
+		await waitFor(() => expect(held.signals).toHaveLength(1));
+		held.release(0, pageOf([record('a')]));
+		expect(await screen.findByText('ads.example.com')).toBeInTheDocument();
+
+		pageState.url.search = '?domain_substr=dot';
+		await waitFor(() => expect(held.signals).toHaveLength(2));
+		expect(screen.getByRole('status', { hidden: true })).toHaveTextContent(m.state_loading());
+		expect(screen.getByText('ads.example.com')).toBeInTheDocument();
+		expect(container.querySelector('.results')).toHaveAttribute('aria-busy', 'true');
+		expect(container.querySelector('.results')).toHaveClass('stale');
+
+		held.release(1, pageOf([]));
+		await waitFor(() => expect(screen.queryByRole('status', { hidden: true })).toBeNull());
+		expect(container.querySelector('.results')).toHaveAttribute('aria-busy', 'false');
+		expect(container.querySelector('.results')).not.toHaveClass('stale');
+	});
+
+	it('shows the timeout notice above the rows', async () => {
+		serve({ '/api/v1/query-log': () => pageOf([record('a')], { timed_out: true }) });
+		render(Page);
+
+		expect(await screen.findByText(m.querylog_timeout_title())).toBeInTheDocument();
+		expect(screen.getByText(m.querylog_timeout_body())).toBeInTheDocument();
+		expect(screen.getByText('ads.example.com')).toBeInTheDocument();
+	});
+
+	it('shows the timeout notice instead of the empty text when no rows were found', async () => {
+		serve({ '/api/v1/query-log': () => pageOf([], { timed_out: true }) });
+		render(Page);
+
+		expect(await screen.findByText(m.querylog_timeout_title())).toBeInTheDocument();
+		expect(screen.queryByText(m.querylog_empty())).toBeNull();
+		expect(screen.queryByText(m.querylog_page_end())).toBeNull();
+	});
+
+	it('treats a missing timed_out flag as a complete search', async () => {
+		serve({ '/api/v1/query-log': () => pageOf([record('a')]) });
+		render(Page);
+
+		expect(await screen.findByText('ads.example.com')).toBeInTheDocument();
+		expect(screen.queryByText(m.querylog_timeout_title())).toBeNull();
+	});
+
+	it('shows a failed load more with a retry and does not poll the observer', async () => {
+		let moreCalls = 0;
+		let failing = true;
+		serve({
+			'/api/v1/query-log': (url) => {
+				if (url.searchParams.get('offset') !== '50') {
+					return pageOf([record('a')], { has_more: true, next_offset: 50 });
+				}
+				moreCalls += 1;
+				if (failing) return fail(500, 'control_api.test_failure');
+				return pageOf([
+					record('b', { query: { name: 'next.example.com', type: 'A', class: 'IN' } }),
+				]);
+			},
+		});
+		const user = userEvent.setup();
+		render(Page);
+		expect(await screen.findByText('ads.example.com')).toBeInTheDocument();
+
+		await waitFor(() => expect(FakeIntersectionObserver.instances.length).toBeGreaterThan(0));
+		FakeIntersectionObserver.instances.at(-1)!.trigger(true);
+		expect(await screen.findByRole('alert')).toBeInTheDocument();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(moreCalls).toBe(1);
+
+		failing = false;
+		await user.click(screen.getByRole('button', { name: m.action_retry() }));
+		expect(await screen.findByText('next.example.com')).toBeInTheDocument();
+		expect(screen.queryByRole('alert')).toBeNull();
 	});
 });

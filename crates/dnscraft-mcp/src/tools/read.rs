@@ -794,6 +794,7 @@ fn query_log_json(result: &QueryLogResult) -> Value {
         "queries": result.queries.iter().map(query_entry_json).collect::<Vec<_>>(),
         "has_more": result.has_more,
         "next_offset": result.next_offset,
+        "timed_out": result.timed_out,
     })
 }
 

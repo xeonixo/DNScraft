@@ -15,7 +15,6 @@
 	import { exportHref, listQueryLog, type QueryPage, type QueryRecord } from '$lib/api/query-log';
 	import { openQueryLogStream } from '$lib/api/query-log-stream';
 	import { settle, type Result } from '$lib/api/result';
-	import { getOverview, type StatsOverview } from '$lib/api/stats';
 	import ActiveTags from '$lib/querylog/ActiveTags.svelte';
 	import FilterForm from '$lib/querylog/FilterForm.svelte';
 	import QueryCards from '$lib/querylog/QueryCards.svelte';
@@ -94,7 +93,6 @@
 	const pager = $derived(pageOf(draft));
 
 	let result = $state<Result<QueryPage>>({ kind: 'loading' });
-	let overview = $state<Result<StatsOverview>>({ kind: 'loading' });
 	let wide = $state(mediaMatches(WIDE_QUERY));
 	let density = $state<Density>(readDensity());
 	let technical = $state(readTechnical());
@@ -110,6 +108,11 @@
 	/** Extra drops reported by the live SSE `lagged` event (WX2). */
 	let streamDropped = $state(0);
 	let loadingMore = $state(false);
+	/** A first-page search is running; the rows on screen are the previous search's. */
+	let searching = $state(false);
+	/** A failed "load more", shown with a retry. The observer stays quiet until it is cleared. */
+	let moreError = $state<Result<QueryPage> | null>(null);
+	let moreAbort: AbortController | undefined;
 	let sentinel = $state<HTMLElement | null>(null);
 	/** Cluster display names for node ids in the list and filter tags. */
 	let nodeNames = $state<Record<string, string>>({});
@@ -127,20 +130,32 @@
 	const unmappedError = $derived(
 		result.kind === 'error' && Object.keys(serverErrors).length === 0 ? result : null,
 	);
-	const dropped = $derived(
-		(overview.kind === 'ok' ? overview.data.query_log_dropped : 0) + streamDropped,
-	);
+	/** Sink drops from the list response, plus the `lagged` drops of this page's live stream. */
+	const dropped = $derived((loaded?.query_log_dropped ?? 0) + streamDropped);
 
-	// Loads the first page for the current filters. A newer run makes an older response obsolete.
+	// Loads the first page for the current filters. A newer run makes an older response obsolete;
+	// a filter change or leaving the page aborts the request, so slow searches do not pile up.
 	$effect(() => {
 		const params = query;
 		void attempt;
-		if (invalid) return;
+		if (invalid) {
+			searching = false;
+			return;
+		}
 		const run = ++runs;
+		const controller = new AbortController();
 		loadingMore = false;
-		void settle(listQueryLog(params)).then((next) => {
-			if (run === runs) result = next;
+		moreError = null;
+		searching = true;
+		void settle(listQueryLog(params, controller.signal)).then((next) => {
+			if (run !== runs || controller.signal.aborted) return;
+			searching = false;
+			result = next;
 		});
+		return () => {
+			controller.abort();
+			moreAbort?.abort();
+		};
 	});
 
 	async function loadMore(): Promise<void> {
@@ -148,23 +163,31 @@
 		const current = result.data;
 		if (!current.has_more || current.next_offset == null) return;
 		loadingMore = true;
+		moreError = null;
 		const run = runs;
+		const controller = new AbortController();
+		moreAbort = controller;
 		const params = new URLSearchParams(query);
 		params.set('offset', String(current.next_offset));
-		const next = await settle(listQueryLog(params));
-		if (run !== runs) return;
+		const next = await settle(listQueryLog(params, controller.signal));
+		if (run !== runs || controller.signal.aborted) return;
 		loadingMore = false;
+		if (next.kind === 'error') {
+			moreError = next;
+			return;
+		}
 		if (next.kind !== 'ok' || result.kind !== 'ok') return;
 		result = { kind: 'ok', data: appendQueryPage(result.data, next.data) };
 	}
 
 	// Fetch the next chunk when the bottom sentinel enters the viewport.
 	// Re-binds after each append so a still-visible sentinel keeps loading until the page fills.
+	// A failed chunk stops this until the user retries, so a dead server is not hammered.
 	$effect(() => {
 		const el = sentinel;
 		const more = loaded?.has_more;
 		void loaded?.queries.length;
-		if (!el || !more || loadingMore) return;
+		if (!el || !more || loadingMore || moreError) return;
 		const io = new IntersectionObserver(
 			(entries) => {
 				if (entries.some((entry) => entry.isIntersecting)) void loadMore();
@@ -222,12 +245,7 @@
 	// Remembers the shown filters for the detail page's back link.
 	$effect(() => writeLast(page.url.search.replace(/^\?/, '')));
 
-	async function loadOverview(): Promise<void> {
-		overview = await settle(getOverview('24h'));
-	}
-
 	onMount(() => {
-		void loadOverview();
 		listClusterNodes()
 			.then((nodes) => {
 				nodeNames = Object.fromEntries(
@@ -435,6 +453,10 @@
 
 <ActiveTags {draft} {nodeNames} onremove={removeKeys} onclear={clearAll} />
 
+{#if searching}
+	<p class="searching" role="status" aria-live="polite">{m.state_loading()}</p>
+{/if}
+
 {#if invalid}
 	<GroupedList>
 		<GroupedRow label={m.querylog_fix_filters()} />
@@ -454,31 +476,44 @@
 				{m.state_loading()}
 			{:else if loaded.has_more}
 				{m.querylog_page_more()}
-			{:else}
+			{:else if loaded.timed_out !== true}
 				{m.querylog_page_end()}
 			{/if}
 		</span>
 	</p>
-	{#if loaded.queries.length === 0}
-		<GroupedList>
-			<GroupedRow label={m.querylog_empty()} />
-		</GroupedList>
-	{:else if wide}
-		{@const folded = collapseBursts(loaded.queries)}
-		<QueryTable
-			rows={folded.rows}
-			bursts={folded.bursts}
-			compact={density === 'compact'}
-			{technical}
-			{nodeNames}
-			clientSearch={(filter) => toSearchParams({ ...draft, ...filter, offset: '' }).toString()}
-		/>
-	{:else}
-		{@const folded = collapseBursts(loaded.queries)}
-		<QueryCards rows={folded.rows} bursts={folded.bursts} {technical} {nodeNames} />
+	{#if loaded.timed_out === true}
+		<Banner title={m.querylog_timeout_title()}>
+			<p>{m.querylog_timeout_body()}</p>
+		</Banner>
 	{/if}
+	<div class="results" class:stale={searching} aria-busy={searching}>
+		{#if loaded.queries.length === 0}
+			<!-- A timed-out search found nothing yet; the banner says so instead of "no matches". -->
+			{#if loaded.timed_out !== true}
+				<GroupedList>
+					<GroupedRow label={m.querylog_empty()} />
+				</GroupedList>
+			{/if}
+		{:else if wide}
+			{@const folded = collapseBursts(loaded.queries)}
+			<QueryTable
+				rows={folded.rows}
+				bursts={folded.bursts}
+				compact={density === 'compact'}
+				{technical}
+				{nodeNames}
+				clientSearch={(filter) => toSearchParams({ ...draft, ...filter, offset: '' }).toString()}
+			/>
+		{:else}
+			{@const folded = collapseBursts(loaded.queries)}
+			<QueryCards rows={folded.rows} bursts={folded.bursts} {technical} {nodeNames} />
+		{/if}
+	</div>
 	{#if loaded.has_more}
 		<div class="sentinel" bind:this={sentinel} aria-hidden="true"></div>
+	{/if}
+	{#if moreError}
+		<ResultNotice result={moreError} onretry={() => void loadMore()} />
 	{/if}
 	<p class="note">{m.querylog_ip_note()}</p>
 {:else if unmappedError}
@@ -693,5 +728,30 @@
 
 	.sentinel {
 		height: 1px;
+	}
+
+	/* Hidden for the first 200 ms, so a fast answer never shows the status at all. */
+	.searching {
+		margin: 0;
+		font-size: 0.8125rem;
+		color: var(--label-2);
+		visibility: hidden;
+		animation: reveal 0s linear 200ms forwards;
+	}
+
+	@keyframes reveal {
+		to {
+			visibility: visible;
+		}
+	}
+
+	/* Old rows stay readable while a search runs; they dim only after 200 ms. */
+	.results {
+		transition: opacity 150ms ease;
+	}
+
+	.results.stale {
+		opacity: 0.5;
+		transition-delay: 200ms;
 	}
 </style>

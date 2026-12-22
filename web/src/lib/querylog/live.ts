@@ -62,7 +62,7 @@ export function mergeLivePage(
 	};
 }
 
-/** Appends the next fetched page for infinite scroll; de-duplicates by id. */
+/** Appends the next fetched page for infinite scroll; de-duplicates by id. A timeout on either side sticks. */
 export function appendQueryPage(page: QueryPage, more: QueryPage): QueryPage {
 	const seen = new Set(page.queries.map((row) => row.id));
 	const added = more.queries.filter((row) => !seen.has(row.id));
@@ -70,5 +70,8 @@ export function appendQueryPage(page: QueryPage, more: QueryPage): QueryPage {
 		queries: [...page.queries, ...added],
 		has_more: more.has_more,
 		next_offset: more.next_offset,
+		timed_out: page.timed_out === true || more.timed_out === true,
+		// The counter only grows, so the larger value is the newer one.
+		query_log_dropped: Math.max(page.query_log_dropped ?? 0, more.query_log_dropped ?? 0),
 	};
 }

@@ -199,6 +199,7 @@ pub(crate) async fn list_query_log(
         "has_more": page.has_more,
         "next_offset": page.next_offset,
         "total": page.total,
+        "timed_out": page.timed_out,
         "query_log_dropped": log.sink_dropped(),
         "query_log_stream_dropped": log.stream_dropped(),
     })))
@@ -346,6 +347,8 @@ pub(crate) async fn stream_query_log(
                     }
                 }
                 () = &mut idle => return,
+                // Client gone: free the stream slot now, not at the next ping.
+                () = tx.closed() => return,
             }
         }
     });

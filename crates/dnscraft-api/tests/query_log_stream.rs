@@ -237,9 +237,17 @@ async fn stream_limit_per_principal_returns_429() {
     let json: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(json["error"]["code"], "control_api.query_log.stream_limit");
 
-    // Dropping one stream frees its slot.
-    open.pop();
-    tokio::task::yield_now().await;
+    // Dropping one running stream frees its slot at once, not at the next ping:
+    // changing filters quickly must not run into the limit.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut closing = open.pop().unwrap();
+    assert!(
+        collect_for(&mut closing, Duration::from_millis(50))
+            .await
+            .contains(": open")
+    );
+    drop(closing);
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let (status, _, _) = open_stream(&log, "/api/v1/query-log/stream").await;
     assert_eq!(status, StatusCode::OK);
 }

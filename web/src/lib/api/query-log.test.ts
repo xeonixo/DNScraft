@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { cnameChainOf, exportHref, trackerOf } from './query-log';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from './client';
+import { cnameChainOf, exportHref, listQueryLog, trackerOf } from './query-log';
 
 describe('exportHref', () => {
 	it('carries the current filters and drops paging', () => {
@@ -130,5 +131,31 @@ describe('trackerOf', () => {
 			],
 		});
 		expect(chain.hops[0]?.tracker).toEqual({ name: 'Ad Co', category: 'cdn' });
+	});
+});
+
+describe('listQueryLog', () => {
+	afterEach(() => vi.unstubAllGlobals());
+
+	it('passes the signal to the request and rejects with the raw abort, not an ApiError', async () => {
+		let received: AbortSignal | undefined;
+		vi.stubGlobal(
+			'fetch',
+			vi.fn<typeof fetch>((_input, init) => {
+				received = init?.signal as AbortSignal;
+				return new Promise<Response>((_resolve, reject) => {
+					received!.addEventListener('abort', () =>
+						reject(new DOMException('aborted', 'AbortError')),
+					);
+				});
+			}),
+		);
+		const controller = new AbortController();
+		const pending = listQueryLog(new URLSearchParams('limit=25'), controller.signal);
+		controller.abort();
+
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+		await expect(pending).rejects.not.toBeInstanceOf(ApiError);
+		expect(received).toBe(controller.signal);
 	});
 });

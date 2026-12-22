@@ -187,7 +187,7 @@ async fn query_log_filters_order_and_pagination_over_ten_thousand_rows() {
     // Default page: newest first, one-row probe for `has_more`.
     let page = log.list(&default_filter()).await.unwrap();
     assert_eq!(page.records.len(), 50);
-    assert_eq!(page.total, 10_000);
+    assert_eq!(page.total, Some(10_000));
     assert!(page.has_more);
     assert_eq!(page.next_offset, Some(50));
     assert_eq!(page.records[0]["answer_size"], 100 + 9_999);
@@ -238,7 +238,7 @@ async fn query_log_filters_order_and_pagination_over_ten_thousand_rows() {
             })
             .await
             .unwrap();
-        assert_eq!(page.total, expect, "substring {needle}");
+        assert_eq!(page.total, Some(expect), "substring {needle}");
         assert_eq!(page.records.len() as i64, expect, "substring {needle}");
     }
 
@@ -1100,6 +1100,7 @@ async fn query_log_http_list_applies_filters_and_pagination() {
     let queries = body["data"]["queries"].as_array().unwrap();
     assert_eq!(queries.len(), 2);
     assert_eq!(body["data"]["total"], 3);
+    assert_eq!(body["data"]["timed_out"], false);
     assert_eq!(body["data"]["query_log_dropped"], 0);
     assert_eq!(body["data"]["query_log_stream_dropped"], 0);
     assert_eq!(body["data"]["has_more"], true);

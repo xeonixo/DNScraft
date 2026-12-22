@@ -454,6 +454,14 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // through this index (a skip scan over `client_name`), instead of scanning
     // every row with `LOWER(client_name) LIKE`.
     "CREATE INDEX IF NOT EXISTS query_log_client_name_idx ON query_log(client_name, time, id);",
+    // v21: drop the bare `query_log_time_idx`; it is a strict prefix of the
+    // composite `query_log_time_id_idx` added in v18, so every time-range
+    // reader (retention cleanup, stats range queries) walks the composite
+    // index at equal cost, and the pagination key query already forces it
+    // via `INDEXED BY`. Dropping it removes one B-tree write per query_log
+    // insert and shrinks the database. `DROP INDEX` is instant: no table
+    // rebuild, no deploy downtime.
+    "DROP INDEX IF EXISTS query_log_time_idx;",
 ];
 
 /// Applies every migration newer than the recorded version, then records it.
@@ -500,7 +508,7 @@ mod tests {
     fn device_id_migration_adds_column_and_index() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 20);
+        assert_eq!(schema_version(&conn).unwrap(), 21);
 
         let columns: Vec<String> = conn
             .prepare("PRAGMA table_info(query_log)")
@@ -537,7 +545,7 @@ mod tests {
     fn dashboard_rollup_migration_adds_cache_columns_and_top_n_tables() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 20);
+        assert_eq!(schema_version(&conn).unwrap(), 21);
 
         let hourly: Vec<String> = conn
             .prepare("PRAGMA table_info(stats_hourly)")
@@ -571,7 +579,7 @@ mod tests {
     fn audit_log_rejects_update_and_delete_after_v2() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 20);
+        assert_eq!(schema_version(&conn).unwrap(), 21);
 
         conn.execute(
             "INSERT INTO audit_log (
@@ -602,7 +610,7 @@ mod tests {
     fn audit_list_query_uses_v16_index() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 20);
+        assert_eq!(schema_version(&conn).unwrap(), 21);
 
         // The v16 index exists on a freshly migrated database.
         let index: i64 = conn
@@ -640,6 +648,58 @@ mod tests {
         assert!(
             !plan.contains("TEMP B-TREE"),
             "expected no fallback sort outside the index, got:\n{plan}"
+        );
+    }
+
+    #[test]
+    fn time_prefix_index_dropped_by_v21() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), 21);
+
+        // The redundant bare time index is gone; the v18 composite stays.
+        let dropped: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'query_log_time_idx'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(dropped, 0);
+
+        let composite: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'query_log_time_id_idx'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(composite, 1);
+
+        // A time-range scan must walk the composite index, not the table.
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT COUNT(*) FROM query_log WHERE time >= ?1 AND time <= ?2",
+            )
+            .unwrap()
+            .query_map([100, 200], |row| {
+                let detail: String = row.get(3)?;
+                Ok(detail)
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let plan = plan.join("\n");
+        assert!(
+            plan.contains("INDEX query_log_time_id_idx"),
+            "expected the composite index in the plan, got:\n{plan}"
+        );
+        assert!(
+            !plan.contains("SCAN query_log"),
+            "expected no table scan, got:\n{plan}"
         );
     }
 }

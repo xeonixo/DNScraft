@@ -6,7 +6,9 @@
 //! [`FakeAcmeDirectory`].
 
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -931,10 +933,34 @@ pub struct FakeAcmeDirectory {
     pub fail_at: Option<FakeAcmeFail>,
     /// ARI window returned by [`AcmeOrder::renewal_window`]; `None` = CA without ARI.
     pub ari_window: Option<AriWindow>,
+    /// Optional one-shot gate (see [`FakeAcmeDirectory::with_hold`]).
+    hold: Option<Arc<TestHold>>,
     pending: Mutex<Option<FakePending>>,
     replaces_log: Mutex<Vec<Option<String>>>,
     progress: Mutex<AcmeOrderStatus>,
     revocation_log: Mutex<Vec<RevocationReason>>,
+}
+
+/// Test gate armed by [`FakeAcmeDirectory::with_hold`]: the fake's first
+/// `start_dns01_order` marks itself entered and parks until released, so a
+/// test can abort an in-flight issuance at a deterministic point.
+#[derive(Debug)]
+pub struct TestHold {
+    armed: AtomicBool,
+    entered: AtomicBool,
+    release: tokio::sync::Notify,
+}
+
+impl TestHold {
+    /// True once the parked call has been reached.
+    pub fn entered(&self) -> bool {
+        self.entered.load(Ordering::SeqCst)
+    }
+
+    /// Lets the parked call continue.
+    pub fn release(&self) {
+        self.release.notify_waiters()
+    }
 }
 
 #[derive(Debug)]
@@ -970,6 +996,23 @@ impl FakeAcmeDirectory {
             ari_window: Some(window),
             ..Self::default()
         }
+    }
+
+    /// Fake whose first order parks in `start_dns01_order` until the returned
+    /// [`TestHold`] is released.
+    pub fn with_hold() -> (Self, Arc<TestHold>) {
+        let hold = Arc::new(TestHold {
+            armed: AtomicBool::new(true),
+            entered: AtomicBool::new(false),
+            release: tokio::sync::Notify::new(),
+        });
+        (
+            Self {
+                hold: Some(Arc::clone(&hold)),
+                ..Self::default()
+            },
+            hold,
+        )
     }
 
     /// The `replaces` argument of every `start_dns01_order` call so far, in order.
@@ -1096,6 +1139,13 @@ impl AcmeOrder for FakeAcmeDirectory {
         identifiers: &[String],
         replaces: Option<&str>,
     ) -> Result<Vec<Dns01Txt>, TlsError> {
+        // One-shot test gate: park the first order at a deterministic point.
+        if let Some(hold) = &self.hold
+            && hold.armed.swap(false, Ordering::SeqCst)
+        {
+            hold.entered.store(true, Ordering::SeqCst);
+            hold.release.notified().await;
+        }
         match self
             .start_dns01_order_inner(store, cfg, identifiers, replaces)
             .await

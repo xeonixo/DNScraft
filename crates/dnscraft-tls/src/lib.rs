@@ -36,8 +36,8 @@ mod store;
 
 pub use acme::{
     AcmeAccountStatus, AcmeBackend, AcmeDirectory, AcmeOrder, AcmeOrderStatus, ChallengeProgress,
-    Dns01Txt, FakeAcmeDirectory, FakeAcmeFail, InstantAcme, RevocationReason, account_status,
-    ari_certificate_id, challenge_txt_name, default_identifiers,
+    Dns01Txt, FakeAcmeDirectory, FakeAcmeFail, InstantAcme, RevocationReason, TestHold,
+    account_status, ari_certificate_id, challenge_txt_name, default_identifiers,
 };
 pub use acme_http::ReqwestHttpClient;
 pub use clock::{Clock, ManualClock, SystemClock, wait_until};

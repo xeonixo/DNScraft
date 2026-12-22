@@ -1147,10 +1147,14 @@ impl TlsEngine {
 }
 
 impl EngineInner {
-    async fn do_issue(&self) -> Result<(), TlsError> {
-        // Join an in-flight attempt instead of starting a second order
-        // (InstantAcme holds one pending order; kick-during-renew must not
-        // double-order).
+    /// Runs one issuance/renewal now (single-flight with the scheduler).
+    ///
+    /// The attempt runs on its own task and every caller — including the
+    /// leader — waits on the broadcast: a dropped caller (a browser aborting
+    /// the HTTP request mid-renewal) must not strand the in-flight slot,
+    /// which would wedge every later renewal on a channel nobody sends to.
+    /// The spawned attempt always runs to its cleanup.
+    async fn do_issue(self: &Arc<Self>) -> Result<(), TlsError> {
         let tx = {
             let mut slot = self.issue_flight.lock().await;
             if let Some(tx) = slot.as_ref() {
@@ -1168,6 +1172,32 @@ impl EngineInner {
             tx
         };
 
+        let runner = Arc::downgrade(self);
+        let result_tx = tx.clone();
+        tokio::spawn(async move {
+            let Some(inner) = runner.upgrade() else {
+                // Engine already gone: still answer the waiters.
+                let _ = result_tx.send(Err(TlsError::AcmeOrder {
+                    message: "engine dropped before the renewal ran".into(),
+                }));
+                return;
+            };
+            let result = inner.issue_once().await;
+            let _ = result_tx.send(result);
+            *inner.issue_flight.lock().await = None;
+        });
+
+        let mut rx = tx.subscribe();
+        match rx.recv().await {
+            Ok(r) => r,
+            Err(_) => Err(TlsError::AcmeOrder {
+                message: "in-flight issuance dropped".into(),
+            }),
+        }
+    }
+
+    /// One issuance attempt plus its bookkeeping (rate limit, counters, ARI).
+    async fn issue_once(&self) -> Result<(), TlsError> {
         let cfg = self.config.read().await.clone();
         let result = if !self.acme_allowed.load(Ordering::SeqCst) {
             info!(code = "tls.acme.disabled_on_sub_node", "ACME order skipped");
@@ -1197,9 +1227,6 @@ impl EngineInner {
                 .await
             }
         };
-
-        let _ = tx.send(result.clone());
-        *self.issue_flight.lock().await = None;
 
         if result.is_ok() {
             let hook = self

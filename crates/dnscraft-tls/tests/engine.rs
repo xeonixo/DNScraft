@@ -11,13 +11,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use dnscraft_proto::{Class, Message, RData, Record};
 use dnscraft_tls::{
-    AcmeConfig, AcmeDirectoryKind, CertMeta, CertStore, DnsProviderKind, DynDnsConfig, EchoClient,
-    EngineDeps, FakeAcmeDirectory, KeyType, ManualCertConfig, ManualClock, RevocationReason,
-    Secret, TlsConfig, TlsEngine,
+    AcmeConfig, AcmeDirectoryKind, CertMeta, CertSource, CertStore, DnsProviderKind, DynDnsConfig,
+    EchoClient, EngineDeps, FakeAcmeDirectory, KeyType, ManualCertConfig, ManualClock,
+    RevocationReason, Secret, TlsConfig, TlsEngine,
 };
 use mock_cloudflare::{MockCloudflare, MockZone};
 use mock_echo::{MockEcho, trace_body};
@@ -259,6 +259,81 @@ async fn concurrent_renew_now_is_single_flight() {
         1,
         "concurrent renew_now must coalesce"
     );
+}
+
+#[tokio::test]
+async fn aborted_renew_request_does_not_wedge_later_renewals() {
+    let data = temp_dir("aborted-renew");
+    let (mock, _ns) = mock_cf_with_ns().await;
+
+    let mut cfg = base_cfg();
+    cfg.validate_with_token(|_| Ok(Secret::new(TOKEN))).unwrap();
+
+    let (fake, hold) = FakeAcmeDirectory::with_hold();
+    let acme = Arc::new(fake);
+    // Seed a valid self-signed certificate so the startup scheduler is not
+    // due: the manual request below must be the in-flight LEADER, not a
+    // joiner of a background renewal.
+    let (chain, key) = self_signed();
+    let store = CertStore::open(&data).unwrap();
+    store.save(&chain, &key, &CertMeta::default()).unwrap();
+    drop(store);
+    let engine = Arc::new(
+        TlsEngine::open_with(
+            cfg,
+            &data,
+            clock(),
+            EngineDeps {
+                allow_http_for_tests: true,
+                acme: acme.clone(),
+                cloudflare_base_url: Some(mock.base_url()),
+                echo: EchoClient::unbound().unwrap(),
+                token: Secret::new(TOKEN),
+            },
+        )
+        .unwrap(),
+    );
+
+    // A manual renewal triggered from the browser, aborted while the order is
+    // in flight (here: parked in the fake's deterministic hold).
+    let request = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { engine.renew_now().await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !hold.entered() {
+        assert!(
+            Instant::now() < deadline,
+            "issuance never reached the hold gate"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    request.abort();
+
+    // The aborted request's attempt must still run to its end on its own
+    // task: the certificate is issued even though nobody waits for it.
+    hold.release();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = engine.status_async().await;
+        if status.source == CertSource::Acme {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "aborted attempt never completed (source: {:?})",
+            status.source
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    // And a later renewal must answer instead of waiting forever on the
+    // stranded in-flight slot.
+    let renewed =
+        tokio::time::timeout(Duration::from_secs(10), engine.renew_now()).await;
+    renewed
+        .expect("later renewals wedged after an aborted attempt")
+        .expect("renewal after an aborted attempt");
 }
 
 #[tokio::test]

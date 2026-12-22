@@ -189,6 +189,75 @@ async fn http_404_fails_and_keeps_last_good_body() {
 }
 
 #[tokio::test]
+async fn empty_body_fails_and_keeps_last_good_body() {
+    let e = env();
+    let srv = TestServer::start(vec![
+        ("/l.txt", Route::ok("good\n")),
+        ("/empty", Route::ok("")),
+        ("/blank", Route::ok("   \n\n")),
+    ])
+    .await;
+    e.fetcher
+        .fetch_and_store(&e.store, &id(), &url(&srv, "/l.txt"))
+        .await;
+    e.clock.advance(Duration::from_secs(10));
+    for path in ["/empty", "/blank"] {
+        let out = e
+            .fetcher
+            .fetch_and_store(&e.store, &id(), &url(&srv, path))
+            .await;
+        let (meta, error) = failed(out);
+        assert_eq!(error, FetchError::EmptyBody, "{path}");
+        assert_eq!(error.code(), "filter_fetch.empty_body", "{path}");
+        assert_eq!(meta.http_status, Some(200), "{path}");
+        // The rejected body must not adopt the good list's validators.
+        assert_eq!(meta.etag, None, "{path}");
+        assert_eq!(meta.last_modified, None, "{path}");
+        assert_eq!(e.store.read_body(&id()).unwrap().unwrap(), "good\n", "{path}");
+    }
+    let me = e
+        .store
+        .read_meta(&id())
+        .unwrap()
+        .unwrap()
+        .last_error
+        .unwrap();
+    assert_eq!(me.code, "filter_fetch.empty_body");
+}
+
+#[tokio::test]
+async fn html_body_is_not_a_list_and_keeps_last_good_body() {
+    let e = env();
+    let srv = TestServer::start(vec![
+        ("/l.txt", Route::ok("good\n")),
+        (
+            "/portal",
+            Route::ok(
+                "<!DOCTYPE html>\n<html><head><title>Login</title></head>\
+                 <body>Interception portal</body></html>\n",
+            ),
+        ),
+        ("/xhtml", Route::ok("  <html><body>error page</body></html>")),
+    ])
+    .await;
+    e.fetcher
+        .fetch_and_store(&e.store, &id(), &url(&srv, "/l.txt"))
+        .await;
+    e.clock.advance(Duration::from_secs(10));
+    for path in ["/portal", "/xhtml"] {
+        let out = e
+            .fetcher
+            .fetch_and_store(&e.store, &id(), &url(&srv, path))
+            .await;
+        let (meta, error) = failed(out);
+        assert_eq!(error, FetchError::NotText, "{path}");
+        assert_eq!(meta.http_status, Some(200), "{path}");
+        assert_eq!(meta.etag, None, "{path}");
+        assert_eq!(e.store.read_body(&id()).unwrap().unwrap(), "good\n", "{path}");
+    }
+}
+
+#[tokio::test]
 async fn oversize_content_length_aborts_immediately() {
     let e = env_with(1000, Duration::from_secs(10));
     let srv = TestServer::start(vec![("/big", Route::ok(vec![b'a'; 5000]))]).await;

@@ -117,6 +117,9 @@ pub enum FetchError {
     /// The body is not text (NUL bytes or mostly invalid UTF-8).
     #[error("body is not text")]
     NotText,
+    /// The body is empty or whitespace-only — never a usable list.
+    #[error("body is empty")]
+    EmptyBody,
     /// TLS handshake or certificate problem.
     #[error("TLS error: {0}")]
     Tls(String),
@@ -136,6 +139,7 @@ impl FetchError {
             Self::RedirectRefused { .. } => "filter_fetch.redirect_refused",
             Self::TooManyRedirects => "filter_fetch.too_many_redirects",
             Self::NotText => "filter_fetch.not_text",
+            Self::EmptyBody => "filter_fetch.empty_body",
             Self::Tls(_) => "filter_fetch.tls",
             Self::Io(_) => "filter_fetch.io",
         }
@@ -169,7 +173,7 @@ impl FetchError {
             Self::Connect(d) | Self::Tls(d) | Self::Io(d) => {
                 params.insert("detail".to_owned(), d.clone());
             }
-            Self::Timeout | Self::TooManyRedirects | Self::NotText => {}
+            Self::Timeout | Self::TooManyRedirects | Self::NotText | Self::EmptyBody => {}
         }
         MetaError {
             code: self.list_code().to_owned(),
@@ -514,6 +518,9 @@ impl Fetcher {
         }
         match decode_text(bytes) {
             Ok(body) => {
+                if let Err(e) = check_list_body(&body) {
+                    return failed(meta, e, Some(status));
+                }
                 meta.etag = etag;
                 meta.last_modified = last_modified;
                 meta.last_success = Some(now);
@@ -735,6 +742,29 @@ fn check_text(text: &str) -> Result<(), FetchError> {
     Ok(())
 }
 
+/// Sanity gate for a downloaded list body. An empty body, or an HTML
+/// document (a captive portal or proxy error page answering 200), is not a
+/// usable list; accepting it would replace the last good rules with nothing.
+/// Rejected like any other fetch failure, so the stored body and its
+/// validators survive untouched.
+fn check_list_body(body: &str) -> Result<(), FetchError> {
+    if body.trim().is_empty() {
+        return Err(FetchError::EmptyBody);
+    }
+    check_text(body)?;
+    let head: String = body
+        .trim_start_matches('\u{FEFF}')
+        .trim_start()
+        .chars()
+        .take(14)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if head.starts_with("<!doctype html") || head.starts_with("<html") {
+        return Err(FetchError::NotText);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -750,6 +780,7 @@ mod tests {
             FetchError::RedirectRefused { target: "t".into() },
             FetchError::TooManyRedirects,
             FetchError::NotText,
+            FetchError::EmptyBody,
             FetchError::Tls("t".into()),
             FetchError::Io("i".into()),
         ];

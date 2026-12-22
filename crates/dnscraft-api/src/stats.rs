@@ -1934,9 +1934,10 @@ async fn load_domain_rollups(
     by_blocked: bool,
 ) -> Result<Vec<TopDomain>, ControlApiError> {
     // Fetch more than `limit` so merging hours still yields a stable top-N.
-    let fetch = i64::from(load.limit)
-        .saturating_mul(20)
-        .clamp(i64::from(load.limit), ROLLUP_DOMAIN_TOP_K);
+    // The cap only bounds the *over-fetch*: a `limit` above it still fetches
+    // `limit` rows (`clamp` here would panic for min > max).
+    let cap = ROLLUP_DOMAIN_TOP_K.max(i64::from(load.limit));
+    let fetch = i64::from(load.limit).saturating_mul(20).min(cap);
     let order = if by_blocked {
         "blocked DESC, queries DESC, domain ASC"
     } else {
@@ -1979,7 +1980,7 @@ async fn load_client_rollups(
 ) -> Result<Vec<TopClient>, ControlApiError> {
     let fetch = i64::from(load.limit)
         .saturating_mul(20)
-        .clamp(i64::from(load.limit), ROLLUP_CLIENT_TOP_K);
+        .min(ROLLUP_CLIENT_TOP_K.max(i64::from(load.limit)));
     let order = match by {
         TopBy::Queries => "queries DESC, client_key ASC",
         TopBy::Blocked => "blocked DESC, queries DESC, client_key ASC",
@@ -2032,25 +2033,27 @@ async fn ranked_domains_with_rollups(
     let from_hour = from.div_euclid(MICROS_PER_HOUR);
     let open_hour = to.div_euclid(MICROS_PER_HOUR);
 
-    // Long windows: merge daily buckets, then stitch the open hour from raw.
+    // Long windows: merge daily buckets, then stitch the open day from raw
+    // (the open day's daily rows include the still-open hour, so an
+    // open-hour tail would count that hour twice — same shape as the
+    // day-bucket timeseries).
     let use_daily = (open_hour - from_hour) >= HOURS_PER_DAY * 2;
     if use_daily {
-        let from_day = from.div_euclid(MICROS_PER_DAY);
-        let to_day = to.div_euclid(MICROS_PER_DAY);
+        let open_day = open_hour.div_euclid(HOURS_PER_DAY);
         let closed = load_domain_rollups(
             db,
             RollupLoad {
                 table: "stats_domain_daily",
                 bucket_col: "day",
-                from_bucket: from_day,
-                to_bucket: to_day,
+                from_bucket: from.div_euclid(MICROS_PER_DAY),
+                to_bucket: open_day - 1,
                 node_id: scope.node_id.as_deref(),
                 limit,
             },
             by_blocked,
         )
         .await?;
-        let tail_from = (open_hour.saturating_mul(MICROS_PER_HOUR)).max(from);
+        let tail_from = (open_day.saturating_mul(MICROS_PER_DAY)).max(from);
         let tail = if tail_from <= to {
             ranked_domains_raw(db, tail_from, to, scope, limit, by_blocked).await?
         } else {
@@ -2101,22 +2104,23 @@ async fn ranked_clients_with_rollups(
     let open_hour = to.div_euclid(MICROS_PER_HOUR);
     let use_daily = (open_hour - from_hour) >= HOURS_PER_DAY * 2;
     if use_daily {
-        let from_day = from.div_euclid(MICROS_PER_DAY);
-        let to_day = to.div_euclid(MICROS_PER_DAY);
+        // Same shape as the domain branch: the open day's daily rows include
+        // the still-open hour, so the whole open day comes from raw.
+        let open_day = open_hour.div_euclid(HOURS_PER_DAY);
         let closed = load_client_rollups(
             db,
             RollupLoad {
                 table: "stats_client_daily",
                 bucket_col: "day",
-                from_bucket: from_day,
-                to_bucket: to_day,
+                from_bucket: from.div_euclid(MICROS_PER_DAY),
+                to_bucket: open_day - 1,
                 node_id: scope.node_id.as_deref(),
                 limit,
             },
             by,
         )
         .await?;
-        let tail_from = (open_hour.saturating_mul(MICROS_PER_HOUR)).max(from);
+        let tail_from = (open_day.saturating_mul(MICROS_PER_DAY)).max(from);
         let tail = if tail_from <= to {
             ranked_clients_raw(db, tail_from, to, scope, limit, by).await?
         } else {

@@ -982,6 +982,97 @@ async fn dashboard_tops_and_cache_match_raw_after_rollup() {
 }
 
 #[tokio::test]
+async fn daily_windows_count_the_open_hour_once() {
+    let (log, clock) = harness(QueryLogConfig::default()).await;
+    // A 50-hour window crosses the daily-rollup threshold, so the read merges
+    // daily buckets with a raw open-hour tail; the open hour must be counted by
+    // exactly one of the two, not by both.
+    let mut events = Vec::new();
+    for i in 0..3u64 {
+        let mut spec = Spec::new(at_secs(BASE_SECS - 15 - i), "open.example.com");
+        spec.client = Some("open-client".to_owned());
+        events.push(spec.event());
+    }
+    events.push(Spec::new(at_secs(BASE_SECS - 2 * 3600), "closed.example.com").event());
+    log.insert_batch(events).await.unwrap();
+
+    let (_, _, before_d) = request(
+        &log,
+        "/api/v1/stats/top_domains?limit=10&from=2023-11-12T20:13:20Z&to=2023-11-14T22:13:20Z",
+    )
+    .await;
+    let before_domains = json(&before_d)["data"]["domains"].as_array().unwrap().clone();
+    let (_, _, before_c) = request(
+        &log,
+        "/api/v1/stats/top_clients?limit=10&from=2023-11-12T20:13:20Z&to=2023-11-14T22:13:20Z",
+    )
+    .await;
+    let before_clients = json(&before_c)["data"]["clients"].as_array().unwrap().clone();
+
+    log.run_rollup().await.unwrap();
+    // The memo TTL for this window is 125 s; move past it so the second read
+    // recomputes instead of replaying the cached pre-rollup answer.
+    clock.advance(Duration::from_secs(130));
+
+    let (status, _, after_d) = request(
+        &log,
+        "/api/v1/stats/top_domains?limit=10&from=2023-11-12T20:13:20Z&to=2023-11-14T22:13:20Z",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let after_domains = json(&after_d)["data"]["domains"].as_array().unwrap().clone();
+    assert_eq!(before_domains, after_domains);
+    let queries = |domains: &[Value], name: &str| {
+        domains
+            .iter()
+            .find(|row| row["domain"] == name)
+            .map(|row| row["queries"].as_i64().unwrap())
+            .unwrap_or(0)
+    };
+    assert_eq!(queries(&after_domains, "open.example.com"), 3);
+    assert_eq!(queries(&after_domains, "closed.example.com"), 1);
+
+    let (status, _, after_c) = request(
+        &log,
+        "/api/v1/stats/top_clients?limit=10&from=2023-11-12T20:13:20Z&to=2023-11-14T22:13:20Z",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let after_clients = json(&after_c)["data"]["clients"].as_array().unwrap().clone();
+    assert_eq!(before_clients, after_clients);
+    let open = after_clients
+        .iter()
+        .find(|row| row["client_id"] == "open-client")
+        .unwrap();
+    assert_eq!(open["queries"], 3);
+}
+
+#[tokio::test]
+async fn top_n_limits_above_the_rollup_fetch_cap_do_not_panic() {
+    let (log, _clock) = harness(QueryLogConfig::default()).await;
+    let mut events = Vec::new();
+    for i in 0..3u64 {
+        events.push(Spec::new(at_secs(BASE_SECS - 15 - i), "open.example.com").event());
+    }
+    events.push(Spec::new(at_secs(BASE_SECS - 2 * 3600), "closed.example.com").event());
+    log.insert_batch(events).await.unwrap();
+    log.run_rollup().await.unwrap();
+
+    // A `limit` above the rollup fetch cap (200 domains / 100 clients) must
+    // stay a normal answer, not a clamp panic in the rollup-backed read.
+    for uri in [
+        "/api/v1/stats/top_domains?limit=10000",
+        "/api/v1/stats/top_blocked_domains?limit=10000",
+        "/api/v1/stats/top_clients?limit=10000",
+        "/api/v1/stats/top_domains?limit=10000&from=2023-11-12T20:13:20Z",
+        "/api/v1/stats/top_clients?limit=10000&from=2023-11-12T20:13:20Z",
+    ] {
+        let (status, _, body) = request(&log, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {}", body_text(&body));
+    }
+}
+
+#[tokio::test]
 async fn rollup_pass_makes_closed_hour_tops_available_without_raw_seed_gap() {
     let (log, clock) = harness(QueryLogConfig::default()).await;
     log.insert_batch(vec![

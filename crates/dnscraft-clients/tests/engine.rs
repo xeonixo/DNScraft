@@ -1262,7 +1262,10 @@ async fn non_owner_poll_keeps_the_pushed_directory() {
     )
     .await
     .unwrap();
-    assert_eq!(eng.lookup().reverse(phone_ip).as_deref(), Some("phone.home.arpa"));
+    assert_eq!(
+        eng.lookup().reverse(phone_ip).as_deref(),
+        Some("phone.home.arpa")
+    );
 
     // The next scheduler poll must not drop the pushed name.
     let before = eng.sync_attempts();

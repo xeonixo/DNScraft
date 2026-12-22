@@ -1001,13 +1001,19 @@ async fn daily_windows_count_the_open_hour_once() {
         "/api/v1/stats/top_domains?limit=10&from=2023-11-12T20:13:20Z&to=2023-11-14T22:13:20Z",
     )
     .await;
-    let before_domains = json(&before_d)["data"]["domains"].as_array().unwrap().clone();
+    let before_domains = json(&before_d)["data"]["domains"]
+        .as_array()
+        .unwrap()
+        .clone();
     let (_, _, before_c) = request(
         &log,
         "/api/v1/stats/top_clients?limit=10&from=2023-11-12T20:13:20Z&to=2023-11-14T22:13:20Z",
     )
     .await;
-    let before_clients = json(&before_c)["data"]["clients"].as_array().unwrap().clone();
+    let before_clients = json(&before_c)["data"]["clients"]
+        .as_array()
+        .unwrap()
+        .clone();
 
     log.run_rollup().await.unwrap();
     // The memo TTL for this window is 125 s; move past it so the second read
@@ -1020,7 +1026,10 @@ async fn daily_windows_count_the_open_hour_once() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let after_domains = json(&after_d)["data"]["domains"].as_array().unwrap().clone();
+    let after_domains = json(&after_d)["data"]["domains"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(before_domains, after_domains);
     let queries = |domains: &[Value], name: &str| {
         domains
@@ -1038,7 +1047,10 @@ async fn daily_windows_count_the_open_hour_once() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let after_clients = json(&after_c)["data"]["clients"].as_array().unwrap().clone();
+    let after_clients = json(&after_c)["data"]["clients"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(before_clients, after_clients);
     let open = after_clients
         .iter()

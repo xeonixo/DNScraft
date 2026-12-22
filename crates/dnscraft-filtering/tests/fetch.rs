@@ -213,7 +213,11 @@ async fn empty_body_fails_and_keeps_last_good_body() {
         // The rejected body must not adopt the good list's validators.
         assert_eq!(meta.etag, None, "{path}");
         assert_eq!(meta.last_modified, None, "{path}");
-        assert_eq!(e.store.read_body(&id()).unwrap().unwrap(), "good\n", "{path}");
+        assert_eq!(
+            e.store.read_body(&id()).unwrap().unwrap(),
+            "good\n",
+            "{path}"
+        );
     }
     let me = e
         .store
@@ -237,7 +241,10 @@ async fn html_body_is_not_a_list_and_keeps_last_good_body() {
                  <body>Interception portal</body></html>\n",
             ),
         ),
-        ("/xhtml", Route::ok("  <html><body>error page</body></html>")),
+        (
+            "/xhtml",
+            Route::ok("  <html><body>error page</body></html>"),
+        ),
     ])
     .await;
     e.fetcher
@@ -253,7 +260,11 @@ async fn html_body_is_not_a_list_and_keeps_last_good_body() {
         assert_eq!(error, FetchError::NotText, "{path}");
         assert_eq!(meta.http_status, Some(200), "{path}");
         assert_eq!(meta.etag, None, "{path}");
-        assert_eq!(e.store.read_body(&id()).unwrap().unwrap(), "good\n", "{path}");
+        assert_eq!(
+            e.store.read_body(&id()).unwrap().unwrap(),
+            "good\n",
+            "{path}"
+        );
     }
 }
 

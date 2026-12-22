@@ -329,8 +329,7 @@ async fn aborted_renew_request_does_not_wedge_later_renewals() {
 
     // And a later renewal must answer instead of waiting forever on the
     // stranded in-flight slot.
-    let renewed =
-        tokio::time::timeout(Duration::from_secs(10), engine.renew_now()).await;
+    let renewed = tokio::time::timeout(Duration::from_secs(10), engine.renew_now()).await;
     renewed
         .expect("later renewals wedged after an aborted attempt")
         .expect("renewal after an aborted attempt");

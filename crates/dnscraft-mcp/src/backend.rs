@@ -148,9 +148,12 @@ pub trait McpBackend: Send + Sync {
     /// Attached domain zones (no discovery).
     async fn list_domain_zones(&self) -> Result<ListDomainZonesResult, BackendError>;
 
-    /// Records in one attached zone.
-    async fn list_zone_records(&self, zone_id: &str)
-    -> Result<ListZoneRecordsResult, BackendError>;
+    /// One page (1-based) of records in one attached zone.
+    async fn list_zone_records(
+        &self,
+        zone_id: &str,
+        page: u32,
+    ) -> Result<ListZoneRecordsResult, BackendError>;
 
     /// Listener definitions from config.
     async fn list_listeners(&self) -> Result<ListListenersResult, BackendError>;

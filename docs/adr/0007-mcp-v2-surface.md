@@ -22,7 +22,7 @@ tracker domains.
 2. **Multi-client OAuth.** Keep public-client PKCE DCR. Accept Claude callbacks,
    loopback, and owner `oauth_extra_redirect_uris`. Prefer `public_url` for
    discovery. Issue short-lived access tokens plus refresh tokens; consent
-   selects `mcp:read` / `mcp:write`. Persist DCR when `oauth_clients_path` is set.
+   selects `mcp:read` / `mcp:write`. DCR is stateless (amended 2026-12-22: a stored client list could be flooded and locked clients out after a restart).
    Do not become a general IdP.
 3. **Ads/tracker soft-gate.** `classify_domain` uses `TrackerDb` with the same
    tracking/functional map as the web UI. `allow_temporarily` /

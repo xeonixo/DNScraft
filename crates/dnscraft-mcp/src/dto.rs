@@ -225,8 +225,8 @@ pub struct QueryClient {
 pub struct QueryName {
     /// Canonical domain.
     pub name: String,
-    /// Query type.
-    pub qtype: QType,
+    /// Query type as stored (`A`, `AAAA`, or the real text for other types).
+    pub qtype: String,
 }
 
 /// Filter attribution of one query-log row.
@@ -417,8 +417,8 @@ pub struct TestQueryFilter {
 pub struct AnswerRecord {
     /// Owner name.
     pub name: String,
-    /// Record type.
-    pub qtype: QType,
+    /// Record type as text (the real type, also for types outside [`QType`]).
+    pub qtype: String,
     /// TTL in seconds.
     pub ttl: u32,
     /// Presentation-format record data.
@@ -453,6 +453,10 @@ pub struct TestQueryResult {
     pub dnssec: Option<String>,
     /// Timings.
     pub timings: DecisionTimings,
+    /// Source IP used for view selection.
+    pub source_ip: String,
+    /// True when neither `client_id` nor `source_ip` was given and loopback was used.
+    pub source_assumed: bool,
 }
 
 /// Validated time filters for `get_stats`.
@@ -523,8 +527,8 @@ pub struct StatsResult {
     pub top_clients: Vec<TopClient>,
     /// Fraction of queries answered from cache.
     pub cache_hit_ratio: f64,
-    /// DNSSEC outcome counts.
-    pub dnssec: DnssecCounts,
+    /// DNSSEC outcome counts; `None` when the window came from rollups, which do not keep them.
+    pub dnssec: Option<DnssecCounts>,
 }
 
 /// Validated filters and pagination for `list_clients`.
@@ -893,6 +897,8 @@ pub struct SetBlockedServiceParams {
     pub enabled: bool,
     /// Target filter set; the backend may require clarification when omitted.
     pub filter_set_id: Option<String>,
+    /// MCP token that changed the service; recorded as the audit actor.
+    pub token_id: String,
 }
 
 /// Result of `set_blocked_service`.
@@ -931,6 +937,12 @@ pub struct ListDomainZonesResult {
 pub struct ListZoneRecordsResult {
     pub zone_id: String,
     pub records: Vec<ZoneRecord>,
+    /// The 1-based page that was returned.
+    pub page: u32,
+    /// Records across all pages.
+    pub total_count: u32,
+    /// Pages available for the zone.
+    pub total_pages: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1036,8 +1048,6 @@ pub struct DeletePolicyRecordResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainStatsParams {
     pub domain: String,
-    pub from: Option<String>,
-    pub to: Option<String>,
 }
 
 /// Filters for `get_stats_timeseries`.
@@ -1071,6 +1081,8 @@ pub struct ZoneRecordWriteParams {
 pub struct ZoneRecordWriteResult {
     pub zone_id: String,
     pub record: ZoneRecord,
+    /// The record before an update; `None` for create.
+    pub before: Option<ZoneRecord>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1084,6 +1096,8 @@ pub struct DeleteZoneRecordResult {
     pub deleted: bool,
     pub zone_id: String,
     pub record_id: String,
+    /// The record that was deleted, when it could be read before the delete.
+    pub before: Option<ZoneRecord>,
 }
 
 /// Live MCP exception proposals awaiting owner confirmation.

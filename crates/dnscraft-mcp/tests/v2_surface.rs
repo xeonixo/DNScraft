@@ -393,3 +393,208 @@ async fn zone_record_writes_require_write_scope_and_gate() {
     let body = call(&gated, "flush_cache", json!({})).await;
     assert_eq!(harness::error_code(&body), "mcp.write_tools_disabled");
 }
+
+#[tokio::test]
+async fn flush_cache_rejects_bad_arguments_instead_of_flushing_everything() {
+    let server = spawn_write().await;
+    // A misspelled scope must not turn into a full flush.
+    let body = call(
+        &server,
+        "flush_cache",
+        json!({ "domian": "typo.example.com" }),
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    let body = call(&server, "flush_cache", json!({ "domain": 42 })).await;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    assert_eq!(server.backend.flush_calls(), 0);
+}
+
+#[tokio::test]
+async fn flush_cache_output_says_only_this_node_was_flushed() {
+    let server = spawn_write().await;
+    let body = call(&server, "flush_cache", json!({})).await;
+    let out = harness::tool_output(&body);
+    assert_eq!(out["scope"], "this_node");
+    assert!(out["note"].as_str().unwrap().contains("this node"));
+}
+
+fn zone_record(content: &str, proxied: bool) -> dnscraft_mcp::dto::ZoneRecord {
+    dnscraft_mcp::dto::ZoneRecord {
+        id: "r1".into(),
+        name: "www.example.com".into(),
+        r#type: "A".into(),
+        content: content.into(),
+        proxied,
+        ttl: 300,
+    }
+}
+
+#[tokio::test]
+async fn list_zone_records_keeps_full_content_and_reports_paging() {
+    let server = spawn_read().await;
+    let long = format!("v=spf1 {}-all", "include:mail.example.net ".repeat(8));
+    server
+        .backend
+        .set_zone_records(vec![zone_record(&long, false)], None);
+    let body = call(
+        &server,
+        "list_zone_records",
+        json!({ "zone_id": "z1", "page": 2 }),
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], false, "{body}");
+    let out = harness::tool_output(&body);
+    assert_eq!(out["records"][0]["content"], long.as_str());
+    assert_eq!(out["page"], 2);
+    assert_eq!(out["total_count"], 1);
+    assert_eq!(out["total_pages"], 3);
+
+    let body = call(
+        &server,
+        "list_zone_records",
+        json!({ "zone_id": "z1", "page": 0 }),
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+}
+
+#[tokio::test]
+async fn update_zone_record_audits_the_old_value_and_failures() {
+    let server = spawn_write().await;
+    server
+        .backend
+        .set_zone_records(vec![], Some(zone_record("192.0.2.1", true)));
+    let args = json!({
+        "zone_id": "z1",
+        "record_id": "r1",
+        "name": "www.example.com",
+        "type": "A",
+        "content": "192.0.2.2"
+    });
+    let body = call(&server, "update_zone_record", args.clone()).await;
+    assert_eq!(body["result"]["isError"], false, "{body}");
+    let audit = server.backend.audits().last().cloned().unwrap();
+    assert_eq!(audit.action, "mcp.update_zone_record");
+    let before = audit.before.expect("update audits the old value");
+    assert_eq!(before["content"], "192.0.2.1");
+    assert_eq!(before["proxied"], true);
+
+    server.backend.set_zone_error(BackendError::NotFound {
+        what: "record r1".into(),
+    });
+    let body = call(&server, "update_zone_record", args).await;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    let audit = server.backend.audits().last().cloned().unwrap();
+    assert!(matches!(
+        audit.result,
+        dnscraft_mcp::dto::AuditResult::Error
+    ));
+    assert_eq!(audit.error_code.as_deref(), Some("control_api.not_found"));
+}
+
+#[tokio::test]
+async fn delete_zone_record_audits_the_deleted_value() {
+    let server = spawn_write().await;
+    server
+        .backend
+        .set_zone_records(vec![], Some(zone_record("192.0.2.1", false)));
+    let body = call(
+        &server,
+        "delete_zone_record",
+        json!({ "zone_id": "z1", "record_id": "r1" }),
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], false, "{body}");
+    let audit = server.backend.audits().last().cloned().unwrap();
+    assert_eq!(audit.action, "mcp.delete_zone_record");
+    assert_eq!(
+        audit.before.expect("delete audits the old value")["content"],
+        "192.0.2.1"
+    );
+}
+
+#[tokio::test]
+async fn set_blocked_service_passes_the_token_as_audit_actor() {
+    let server = spawn_write().await;
+    let body = call(
+        &server,
+        "set_blocked_service",
+        json!({ "service_id": "youtube", "enabled": true }),
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], false, "{body}");
+    let params = server.backend.last_blocked_service().unwrap();
+    assert_eq!(params.token_id, support::write_token().token_id);
+}
+
+#[tokio::test]
+async fn get_domain_stats_names_the_fixed_window_and_rejects_range_arguments() {
+    let server = spawn_read().await;
+    server.backend.set_domain_stats(json!({
+        "domain": "ads.example.com",
+        "top_clients": [{ "client": "Kids\u{0007}iPad", "queries": 3 }]
+    }));
+    let body = call(
+        &server,
+        "get_domain_stats",
+        json!({ "domain": "ads.example.com" }),
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], false, "{body}");
+    let out = harness::tool_output(&body);
+    assert_eq!(out["period"], "last 7 days");
+    assert_eq!(out["top_clients"][0]["client"], "Kids\u{FFFD}iPad");
+
+    let body = call(
+        &server,
+        "get_domain_stats",
+        json!({ "domain": "ads.example.com", "from": "2026-01-01T00:00:00Z" }),
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+}
+
+#[tokio::test]
+async fn inventory_outputs_strip_control_characters() {
+    let server = spawn_read().await;
+    server.backend.set_alerts(ListAlertsResult {
+        active_count: 1,
+        items: vec![json!({ "id": "a\u{0001}b" })],
+    });
+    server
+        .backend
+        .set_listeners(vec![json!({ "id": "lan\u{0000}udp" })]);
+    server.backend.set_policy_records(vec![
+        json!({ "name": "host.lan", "rdata": "line1\nline2 é" }),
+    ]);
+    server
+        .backend
+        .set_blocked_services(dnscraft_mcp::dto::ListBlockedServicesResult {
+            available: true,
+            items: vec![json!({ "id": "ins", "name": "Ins\u{0007}ta" })],
+        });
+
+    let out = harness::tool_output(&call(&server, "list_alerts", json!({})).await);
+    assert_eq!(out["items"][0]["id"], "a\u{FFFD}b");
+    let out = harness::tool_output(&call(&server, "list_listeners", json!({})).await);
+    assert_eq!(out["listeners"][0]["id"], "lan\u{FFFD}udp");
+    let out = harness::tool_output(&call(&server, "list_policy_records", json!({})).await);
+    // Policy values may be written back: only control characters change.
+    assert_eq!(out["records"][0]["rdata"], "line1\u{FFFD}line2 é");
+    assert_eq!(out["records"][0]["name"], "host.lan");
+    let out = harness::tool_output(&call(&server, "list_blocked_services", json!({})).await);
+    assert_eq!(out["items"][0]["name"], "Ins\u{FFFD}ta");
+}
+
+#[tokio::test]
+async fn get_stats_reports_null_dnssec_for_rollup_windows() {
+    let server = spawn_read().await;
+    server.backend.set_stats(Ok(dnscraft_mcp::dto::StatsResult {
+        dnssec: None,
+        ..Default::default()
+    }));
+    let body = call(&server, "get_stats", json!({})).await;
+    assert_eq!(body["result"]["isError"], false, "{body}");
+    assert!(harness::tool_output(&body)["dnssec"].is_null());
+}

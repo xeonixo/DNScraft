@@ -14,7 +14,7 @@ use dnscraft_api::{
 use dnscraft_filtering::{BlockMode, ListId, Reason, RuleSource, SetId};
 use dnscraft_listeners::QueryEvent;
 use dnscraft_mcp::backend::McpBackend;
-use dnscraft_mcp::dto::{QType, QueryLogSearch, StatsParams, TopClient, TopDomain};
+use dnscraft_mcp::dto::{QueryLogSearch, StatsParams, TopClient, TopDomain};
 use dnscraft_policy::{
     AnswerOrigin, ClientId, DecisionRecord, DecisionStep, DecisionTimings, DnsProtocol, FilterHit,
     ListenerId, ProfileId, SelectionCause, ViewId,
@@ -193,7 +193,7 @@ async fn search_query_log_maps_records_and_paginates() {
     // Newest first.
     let newest = &first_page.queries[0];
     assert_eq!(newest.query.name, "other.example.com");
-    assert_eq!(newest.query.qtype, QType::Txt);
+    assert_eq!(newest.query.qtype, "TXT");
     assert_eq!(newest.rcode, "NOERROR");
     assert_eq!(newest.profile_id, "default");
     assert_eq!(newest.answer_source, "resolver");
@@ -204,7 +204,7 @@ async fn search_query_log_maps_records_and_paginates() {
 
     let second = &first_page.queries[1];
     assert_eq!(second.query.name, "ok.example.com");
-    assert_eq!(second.query.qtype, QType::Mx);
+    assert_eq!(second.query.qtype, "MX");
     // No client directory is attached; the stored client_id still surfaces as the view.
     assert_eq!(second.client.id, "iphone-k7q2x9");
     assert_eq!(second.client.display_name, "iphone-k7q2x9");
@@ -220,8 +220,8 @@ async fn search_query_log_maps_records_and_paginates() {
     assert_eq!(second_page.queries.len(), 2);
     assert!(!second_page.has_more);
     assert_eq!(second_page.next_offset, None);
-    assert_eq!(second_page.queries[0].query.qtype, QType::Aaaa);
-    assert_eq!(second_page.queries[1].query.qtype, QType::A);
+    assert_eq!(second_page.queries[0].query.qtype, "AAAA");
+    assert_eq!(second_page.queries[1].query.qtype, "A");
 
     // Domain filter.
     let ads = backend
@@ -316,9 +316,10 @@ async fn get_stats_aggregates_the_window() {
     );
     // One cache hit and one recursion among the allowed records.
     assert!((stats.cache_hit_ratio - 0.5).abs() < f64::EPSILON);
-    assert_eq!(stats.dnssec.secure, 2);
-    assert_eq!(stats.dnssec.bogus, 2);
-    assert_eq!(stats.dnssec.insecure, 0);
+    let dnssec = stats.dnssec.expect("raw window keeps DNSSEC counts");
+    assert_eq!(dnssec.secure, 2);
+    assert_eq!(dnssec.bogus, 2);
+    assert_eq!(dnssec.insecure, 0);
     assert!(!stats.period.from.is_empty());
     assert!(!stats.period.to.is_empty());
 }

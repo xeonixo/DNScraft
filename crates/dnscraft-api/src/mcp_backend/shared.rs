@@ -80,18 +80,6 @@ pub(crate) fn filter_qtype(qtype: QType) -> u16 {
     }
 }
 
-pub(crate) fn record_qtype(rt: dnscraft_proto::RecordType) -> QType {
-    match rt.0 {
-        28 => QType::Aaaa,
-        5 => QType::Cname,
-        15 => QType::Mx,
-        16 => QType::Txt,
-        33 => QType::Srv,
-        65 => QType::Https,
-        _ => QType::A,
-    }
-}
-
 pub(crate) fn block_mode_str(m: &BlockMode) -> String {
     match m {
         BlockMode::Refused => "refused".to_owned(),
@@ -181,19 +169,6 @@ pub(crate) fn query_order(raw: &str) -> Order {
     }
 }
 
-/// Maps a stored query-type string (`RecordType`'s display form) to a DTO type.
-pub(crate) fn qtype_from_str(raw: &str) -> QType {
-    match raw {
-        "AAAA" => QType::Aaaa,
-        "CNAME" => QType::Cname,
-        "MX" => QType::Mx,
-        "TXT" => QType::Txt,
-        "SRV" => QType::Srv,
-        "HTTPS" => QType::Https,
-        _ => QType::A,
-    }
-}
-
 pub(crate) fn query_entry(record: &Value) -> QueryLogEntry {
     let client = &record["client"];
     let query = &record["query"];
@@ -207,7 +182,7 @@ pub(crate) fn query_entry(record: &Value) -> QueryLogEntry {
         },
         query: QueryName {
             name: json_str(query, "name"),
-            qtype: qtype_from_str(&json_str(query, "type")),
+            qtype: json_str(query, "type"),
         },
         profile_id: json_str(record, "profile_id"),
         answer_source: json_str(record, "answer_source"),
@@ -334,5 +309,19 @@ pub(crate) fn stored_time(value: &Value) -> Option<SystemTime> {
             .and_then(|time| u64::try_from(time.unix_timestamp()).ok())
             .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_entry_keeps_the_real_type_text_for_unlisted_types() {
+        let record = json!({ "query": { "name": "x.example", "type": "TYPE65280" } });
+        assert_eq!(query_entry(&record).query.qtype, "TYPE65280");
+        let record = json!({ "query": { "name": "x.example", "type": "SVCB" } });
+        assert_eq!(query_entry(&record).query.qtype, "SVCB");
     }
 }

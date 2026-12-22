@@ -24,8 +24,8 @@ use dnscraft_mcp::dto::{
     RemoveRuleParams, RemoveRuleResult, ResolveClientParams, ResumeResult, SetBlockedServiceParams,
     SetBlockedServiceResult, StatsParams, StatsResult, StatsTimeseriesParams, TempAllowInfo,
     TempAllowParams, TempAllowResult, TestQueryParams, TestQueryResult, TokenInfo, TokenScope,
-    UpsertPolicyRecordParams, UpsertPolicyRecordResult, ZoneRecordWriteParams,
-    ZoneRecordWriteResult,
+    UpsertPolicyRecordParams, UpsertPolicyRecordResult, UpstreamStatusItem, ZoneRecord,
+    ZoneRecordWriteParams, ZoneRecordWriteResult,
 };
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -165,6 +165,16 @@ pub struct MockBackend {
     pub last_blocked_service: Mutex<Option<SetBlockedServiceParams>>,
     blocked_services: Mutex<ListBlockedServicesResult>,
     proposals: Mutex<ListMcpProposalsResult>,
+    query_timed_out: Mutex<bool>,
+    zone_records: Mutex<Vec<ZoneRecord>>,
+    /// Record returned as `before` by update/delete.
+    zone_before: Mutex<Option<ZoneRecord>>,
+    /// Error returned by create/update/delete when set.
+    zone_error: Mutex<Option<BackendError>>,
+    domain_stats: Mutex<Value>,
+    listeners: Mutex<Vec<Value>>,
+    policy_records: Mutex<Vec<Value>>,
+    upstreams: Mutex<Vec<UpstreamStatusItem>>,
 }
 
 /// Decrements the active counter even when the tool future is cancelled.
@@ -259,6 +269,38 @@ impl MockBackend {
     }
 
     /// Seed pending MCP proposals.
+    /// Marks the next query-log searches as timed out.
+    pub fn set_query_timed_out(&self, value: bool) {
+        *slot(&self.query_timed_out) = value;
+    }
+
+    /// Records returned by `list_zone_records`, plus the `before` returned by writes.
+    pub fn set_zone_records(&self, rows: Vec<ZoneRecord>, before: Option<ZoneRecord>) {
+        *slot(&self.zone_records) = rows;
+        *slot(&self.zone_before) = before;
+    }
+
+    /// Makes create/update/delete of zone records fail with `error`.
+    pub fn set_zone_error(&self, error: BackendError) {
+        *slot(&self.zone_error) = Some(error);
+    }
+
+    pub fn set_domain_stats(&self, value: Value) {
+        *slot(&self.domain_stats) = value;
+    }
+
+    pub fn set_listeners(&self, rows: Vec<Value>) {
+        *slot(&self.listeners) = rows;
+    }
+
+    pub fn set_upstreams(&self, rows: Vec<UpstreamStatusItem>) {
+        *slot(&self.upstreams) = rows;
+    }
+
+    pub fn set_policy_records(&self, rows: Vec<Value>) {
+        *slot(&self.policy_records) = rows;
+    }
+
     pub fn set_proposals(&self, value: ListMcpProposalsResult) {
         *slot(&self.proposals) = value;
     }
@@ -541,7 +583,7 @@ impl McpBackend for MockBackend {
             queries,
             has_more,
             next_offset: has_more.then_some(next),
-            timed_out: false,
+            timed_out: *slot(&self.query_timed_out),
         })
     }
 
@@ -768,7 +810,9 @@ impl McpBackend for MockBackend {
     }
 
     async fn list_resolver_upstreams(&self) -> Result<ListResolverUpstreamsResult, BackendError> {
-        Ok(ListResolverUpstreamsResult::default())
+        Ok(ListResolverUpstreamsResult {
+            items: slot(&self.upstreams).clone(),
+        })
     }
 
     async fn list_blocked_services(
@@ -789,19 +833,28 @@ impl McpBackend for MockBackend {
     async fn list_zone_records(
         &self,
         zone_id: &str,
+        page: u32,
     ) -> Result<ListZoneRecordsResult, BackendError> {
+        let records = slot(&self.zone_records).clone();
         Ok(ListZoneRecordsResult {
             zone_id: zone_id.to_owned(),
-            ..Default::default()
+            total_count: records.len() as u32,
+            records,
+            page,
+            total_pages: 3,
         })
     }
 
     async fn list_listeners(&self) -> Result<ListListenersResult, BackendError> {
-        Ok(ListListenersResult::default())
+        Ok(ListListenersResult {
+            listeners: slot(&self.listeners).clone(),
+        })
     }
 
     async fn list_policy_records(&self) -> Result<ListPolicyRecordsResult, BackendError> {
-        Ok(ListPolicyRecordsResult::default())
+        Ok(ListPolicyRecordsResult {
+            records: slot(&self.policy_records).clone(),
+        })
     }
 
     async fn upsert_policy_record(
@@ -835,7 +888,7 @@ impl McpBackend for MockBackend {
     }
 
     async fn get_domain_stats(&self, _params: DomainStatsParams) -> Result<Value, BackendError> {
-        Ok(json!({}))
+        Ok(slot(&self.domain_stats).clone())
     }
 
     async fn get_stats_timeseries(
@@ -927,6 +980,9 @@ impl McpBackend for MockBackend {
         &self,
         params: ZoneRecordWriteParams,
     ) -> Result<ZoneRecordWriteResult, BackendError> {
+        if let Some(error) = slot(&self.zone_error).clone() {
+            return Err(error);
+        }
         Ok(ZoneRecordWriteResult {
             zone_id: params.zone_id,
             ..Default::default()
@@ -937,8 +993,12 @@ impl McpBackend for MockBackend {
         &self,
         params: ZoneRecordWriteParams,
     ) -> Result<ZoneRecordWriteResult, BackendError> {
+        if let Some(error) = slot(&self.zone_error).clone() {
+            return Err(error);
+        }
         Ok(ZoneRecordWriteResult {
             zone_id: params.zone_id,
+            before: slot(&self.zone_before).clone(),
             ..Default::default()
         })
     }
@@ -947,10 +1007,14 @@ impl McpBackend for MockBackend {
         &self,
         params: DeleteZoneRecordParams,
     ) -> Result<DeleteZoneRecordResult, BackendError> {
+        if let Some(error) = slot(&self.zone_error).clone() {
+            return Err(error);
+        }
         Ok(DeleteZoneRecordResult {
             deleted: true,
             zone_id: params.zone_id,
             record_id: params.record_id,
+            before: slot(&self.zone_before).clone(),
         })
     }
 

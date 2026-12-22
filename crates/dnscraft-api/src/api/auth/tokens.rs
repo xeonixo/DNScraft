@@ -141,6 +141,9 @@ pub struct TokenStore {
     notifier: Option<watch::Sender<u64>>,
 }
 
+/// Hash prefix that keeps refresh tokens apart from bearer tokens.
+const REFRESH_DOMAIN: &str = "dnscraft-refresh-v1\0";
+
 impl TokenStore {
     /// Creates a store whose issued tokens may live at most `max_ttl`.
     pub fn new(db: Db, max_ttl: Duration) -> Self {
@@ -183,6 +186,36 @@ impl TokenStore {
         scope: Scope,
         ttl: Option<Duration>,
     ) -> Result<CreatedToken, ControlApiError> {
+        self.create_kind(actor_id, name, scope, ttl, "").await
+    }
+
+    /// Issues an OAuth refresh token. [`Self::authenticate`] never accepts it,
+    /// and [`Self::authenticate_refresh`] accepts nothing else.
+    pub(crate) async fn create_refresh(
+        &self,
+        actor_id: String,
+        name: String,
+        scope: Scope,
+        ttl: Duration,
+    ) -> Result<CreatedToken, ControlApiError> {
+        self.create_kind(
+            actor_id,
+            name,
+            scope,
+            Some(ttl.min(self.max_ttl)),
+            REFRESH_DOMAIN,
+        )
+        .await
+    }
+
+    async fn create_kind(
+        &self,
+        actor_id: String,
+        name: String,
+        scope: Scope,
+        ttl: Option<Duration>,
+        domain: &str,
+    ) -> Result<CreatedToken, ControlApiError> {
         let name = name.trim().to_owned();
         if name.is_empty() {
             return Err(ControlApiError::config("token name must not be empty"));
@@ -198,7 +231,7 @@ impl TokenStore {
 
         let plaintext = random_token()?;
         // `ring` hashes are lowercase hex; the hash is the only stored form.
-        let id = sha256_hex(plaintext.expose().as_bytes());
+        let id = sha256_hex(format!("{domain}{}", plaintext.expose()).as_bytes());
         let scope_str = scope.as_str().to_owned();
         let created_at = self.db.now_unix();
         let expires_at = ttl.map(|ttl| created_at.saturating_add(ttl.as_secs() as i64));
@@ -208,6 +241,12 @@ impl TokenStore {
         let actor_for_db = actor_id.clone();
         self.db
             .with_conn(move |conn| {
+                // Clients refresh hourly and never present the old token again.
+                conn.execute(
+                    "DELETE FROM tokens WHERE expires_at <= ?1",
+                    params![created_at],
+                )
+                .map_err(db_err)?;
                 conn.execute(
                     "INSERT INTO tokens (id_hash, name, scope, actor_id, created_at, expires_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -243,7 +282,27 @@ impl TokenStore {
     /// [`ControlApiError::AuthUnauthenticated`]; the lookup runs on a reader
     /// connection and only an expired row touches the writer, to delete it.
     pub async fn authenticate(&self, plaintext: &str) -> Result<TokenPrincipal, ControlApiError> {
-        let id = sha256_hex(plaintext.as_bytes());
+        // A refresh token's hash input holds a NUL; a bearer header cannot, but
+        // other callers could pass one.
+        if plaintext.contains('\0') {
+            return Err(ControlApiError::AuthUnauthenticated);
+        }
+        self.authenticate_hash(sha256_hex(plaintext.as_bytes()))
+            .await
+    }
+
+    /// Validates an OAuth refresh token (see [`Self::create_refresh`]).
+    pub(crate) async fn authenticate_refresh(
+        &self,
+        plaintext: &str,
+    ) -> Result<TokenPrincipal, ControlApiError> {
+        self.authenticate_hash(sha256_hex(
+            format!("{REFRESH_DOMAIN}{plaintext}").as_bytes(),
+        ))
+        .await
+    }
+
+    async fn authenticate_hash(&self, id: String) -> Result<TokenPrincipal, ControlApiError> {
         let now = self.db.now_unix();
         let id_for_read = id.clone();
         let row = self

@@ -338,7 +338,10 @@ pub(crate) fn build_router(state: AppState) -> Router {
     // not_found fallback returns 404 control_api.not_found (no MCP-specific code).
     let mut oauth_enabled = false;
     if let Some(inner) = state.mcp_backend_inner().cloned() {
-        let mcp_config = state.mcp_config().clone();
+        let mut mcp_config = state.mcp_config().clone();
+        // MCP writes are not relayed: on a sub-node they would fork the config
+        // from the master's, so only the master offers write tools.
+        mcp_config.write_tools_enabled &= !state.is_cluster_sub_node();
         if mcp_config.enabled {
             let state_for_alerts = state.clone();
             let inner = inner.with_list_alerts(Arc::new(move || {
@@ -516,11 +519,14 @@ async fn not_found(req: Request) -> Response {
     let path = req.uri().path();
     // Nested `/api/v1` and `/mcp/v1` misses bubble to this fallback; keep those JSON.
     // Exact `/api` and `/mcp` too — avoid serving SPA HTML for truncated/misspelled API paths.
+    // OAuth clients probe discovery paths and need a real 404 to move on.
     // DNS query paths never belong to the control plane, so they stay a JSON 404 as well.
     if path == "/api"
         || path == "/mcp"
         || path.starts_with("/api/")
         || path.starts_with("/mcp/")
+        || path.starts_with("/.well-known/")
+        || path.starts_with("/oauth/")
         || path == "/dns-query"
         || path.starts_with("/dns-query/")
     {

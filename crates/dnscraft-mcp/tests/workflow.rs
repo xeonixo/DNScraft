@@ -7,8 +7,8 @@ mod support;
 use dnscraft_mcp::McpConfig;
 use dnscraft_mcp::dto::{
     ClassifyDomainResult, ClientInfo, ExplainBlockResult, ExplainReason, ListAlertsResult,
-    ListBlockedServicesResult, ListMcpProposalsResult, QueryClient, QueryLogEntry, QueryName,
-    QueryTimings,
+    ListBlockedServicesResult, ListMcpProposalsResult, ListenerStatus, NodeStatus, QueryClient,
+    QueryLogEntry, QueryName, QueryTimings, UpstreamStatusItem,
 };
 use serde_json::{Value, json};
 use support::harness::{self, TestServer};
@@ -85,8 +85,7 @@ async fn diagnose_accepts_url_and_suggests_temp_allow() {
     assert_eq!(structured["explain"]["verdict"], "blocked");
     assert_eq!(structured["suggested_next"]["action"], "allow_temporarily");
     assert_eq!(
-        structured["suggested_next"]["args_hint"]["filter_set_id"],
-        "default",
+        structured["suggested_next"]["args_hint"]["filter_set_id"], "default",
         "diagnose must pass explain's filter_set_id so allow_temporarily does not need clarification"
     );
     assert!(
@@ -231,4 +230,183 @@ async fn diagnose_with_client_resolves_device() {
     .await;
     assert_eq!(body["result"]["isError"], false, "{body}");
     assert_eq!(body["result"]["structuredContent"]["client"]["id"], "ipad");
+}
+
+#[tokio::test]
+async fn diagnose_never_concludes_not_blocked_from_a_timed_out_search() {
+    let server = spawn().await;
+    server.backend.set_explain(Ok(ExplainBlockResult {
+        domain: "news.example.com".into(),
+        profile_id: "default".into(),
+        filter_set_id: "default".into(),
+        verdict: "allowed".into(),
+        reason: None,
+    }));
+    server.backend.set_query_timed_out(true);
+    let body = call(
+        &server,
+        "diagnose",
+        json!({ "query": "https://news.example.com/" }),
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], false, "{body}");
+    let structured = &body["result"]["structuredContent"];
+    assert_eq!(structured["recent_blocks_timed_out"], true);
+    assert_ne!(structured["suggested_next"]["reason"], "not_blocked");
+    assert_eq!(structured["suggested_next"]["action"], "ask_user");
+}
+
+#[tokio::test]
+async fn diagnose_not_blocked_when_the_search_completed() {
+    let server = spawn().await;
+    server.backend.set_explain(Ok(ExplainBlockResult {
+        domain: "news.example.com".into(),
+        profile_id: "default".into(),
+        filter_set_id: "default".into(),
+        verdict: "allowed".into(),
+        reason: None,
+    }));
+    let body = call(
+        &server,
+        "diagnose",
+        json!({ "query": "https://news.example.com/" }),
+    )
+    .await;
+    let structured = &body["result"]["structuredContent"];
+    assert_eq!(structured["recent_blocks_timed_out"], false);
+    assert_eq!(structured["suggested_next"]["reason"], "not_blocked");
+}
+
+#[tokio::test]
+async fn diagnose_searches_the_last_24_hours_and_allows_only_when_blocked_now() {
+    let server = spawn().await;
+    server.backend.set_explain(Ok(ExplainBlockResult {
+        domain: "news.example.com".into(),
+        profile_id: "default".into(),
+        filter_set_id: "default".into(),
+        verdict: "allowed".into(),
+        reason: None,
+    }));
+    // A block seen earlier but not blocked now must not suggest an allow.
+    server.backend.set_query_log(vec![QueryLogEntry {
+        id: "q1".into(),
+        time: "2026-11-24T12:00:00Z".into(),
+        query: QueryName {
+            name: "news.example.com".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }]);
+    let body = call(
+        &server,
+        "diagnose",
+        json!({ "query": "https://news.example.com/" }),
+    )
+    .await;
+    let structured = &body["result"]["structuredContent"];
+    assert_ne!(structured["suggested_next"]["action"], "allow_temporarily");
+
+    let from = server
+        .backend
+        .last_search()
+        .unwrap()
+        .from
+        .expect("window start");
+    let from = time::OffsetDateTime::parse(&from, &time::format_description::well_known::Rfc3339)
+        .expect("RFC 3339 window start");
+    let age = time::OffsetDateTime::now_utc() - from;
+    assert!(
+        (age - time::Duration::hours(24)).abs() < time::Duration::minutes(5),
+        "window starts 24 h ago, got {age}"
+    );
+}
+
+#[tokio::test]
+async fn diagnose_does_not_prefill_tracking_consent() {
+    let server = spawn().await;
+    server.backend.set_classify(ClassifyDomainResult {
+        domain: "ads.example.com".into(),
+        kind: "tracking".into(),
+        category: Some("advertising".into()),
+        source: "trackers_db".into(),
+        ..Default::default()
+    });
+    server.backend.set_explain(Ok(ExplainBlockResult {
+        domain: "ads.example.com".into(),
+        profile_id: "default".into(),
+        filter_set_id: "default".into(),
+        verdict: "blocked".into(),
+        reason: None,
+    }));
+    let body = call(&server, "diagnose", json!({ "query": "ads.example.com" })).await;
+    let next = &body["result"]["structuredContent"]["suggested_next"];
+    assert_eq!(next["action"], "allow_temporarily");
+    assert_eq!(next["reason"], "blocked_tracking_needs_consent");
+    assert!(
+        next["args_hint"].get("acknowledge_tracking").is_none(),
+        "{next}"
+    );
+}
+
+#[tokio::test]
+async fn diagnose_blocked_service_hint_carries_the_filter_set() {
+    let server = spawn().await;
+    server
+        .backend
+        .set_blocked_services(ListBlockedServicesResult {
+            available: true,
+            items: vec![json!({
+                "id": "tiktok",
+                "name": "TikTok",
+                "enabled": { "kids": true, "default": false }
+            })],
+        });
+    let body = call(&server, "diagnose", json!({ "query": "TikTok" })).await;
+    let next = &body["result"]["structuredContent"]["suggested_next"];
+    assert_eq!(next["action"], "set_blocked_service");
+    assert_eq!(next["args_hint"]["filter_set_id"], "kids");
+}
+
+#[tokio::test]
+async fn diagnose_states_the_profile_assumption_for_a_client() {
+    let server = spawn().await;
+    server.backend.set_clients(vec![ClientInfo {
+        id: "ipad".into(),
+        display_name: "Kids iPad".into(),
+        source: "unifi".into(),
+        addresses: vec![],
+        macs: vec![],
+        vlan: None,
+        local_domain: None,
+    }]);
+    let body = call(
+        &server,
+        "diagnose",
+        json!({ "query": "news.example.com", "client": "Kids iPad" }),
+    )
+    .await;
+    let out = &body["result"]["structuredContent"];
+    assert_eq!(out["assumptions"].as_array().unwrap().len(), 1, "{out}");
+}
+
+#[tokio::test]
+async fn network_health_accepts_running_listeners_and_ignores_unknown_upstreams() {
+    let server = spawn().await;
+    server.backend.set_status(Ok(NodeStatus {
+        listeners: vec![ListenerStatus {
+            id: "lan-udp".into(),
+            protocol: "udp53".into(),
+            bind: "0.0.0.0:53".into(),
+            status: "running".into(),
+        }],
+        ..Default::default()
+    }));
+    server.backend.set_upstreams(vec![UpstreamStatusItem {
+        address: "10.0.0.1:53".into(),
+        state: "unknown".into(),
+    }]);
+    let body = call(&server, "network_health", json!({})).await;
+    let structured = &body["result"]["structuredContent"];
+    assert_eq!(structured["summary"]["ok"], true, "{body}");
+    assert_eq!(structured["summary"]["issue_count"], 0);
 }

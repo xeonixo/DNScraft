@@ -545,7 +545,11 @@ pub fn build_with_clock(
     clock: Arc<dyn Clock>,
 ) -> McpTransport {
     let server_config = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(config.legacy_session_mode)
+        // Never keep rmcp sessions: `McpServer` has no session state, and they
+        // would die after five idle minutes and on every restart. Handshake
+        // clients are served statelessly; `config.legacy_session_mode` only
+        // widens the accepted protocol versions.
+        .with_legacy_session_mode(false)
         .with_json_response(true)
         .with_max_request_body_bytes(config.max_request_body_size)
         .with_allowed_hosts(allowed_hosts(&config))
@@ -567,18 +571,16 @@ pub fn build_with_clock(
     McpTransport::new(inner, transport_backend, config, rate_limiter)
 }
 
-/// Host allowlist: loopback plus every origin host.
+/// Host allowlist: loopback, the advertised `public_url` and every origin host.
 ///
-/// `McpConfig` has no separate hostname key; the browser origins the owner
-/// already configures name the public hosts. An empty list leaves rmcp's
-/// loopback defaults in place.
+/// OAuth discovery sends clients to `public_url`, so its host must pass here.
 fn allowed_hosts(config: &McpConfig) -> Vec<String> {
     let mut hosts = vec![
         "localhost".to_owned(),
         "127.0.0.1".to_owned(),
         "::1".to_owned(),
     ];
-    for origin in &config.allowed_origins {
+    for origin in config.allowed_origins.iter().chain(&config.public_url) {
         let authority = origin
             .split_once("://")
             .map_or(origin.as_str(), |(_, rest)| rest)
@@ -624,6 +626,15 @@ mod tests {
             );
         }
         headers
+    }
+
+    #[test]
+    fn the_advertised_public_url_is_an_allowed_host() {
+        let config = McpConfig {
+            public_url: Some("https://mcp.example.com:8443".to_owned()),
+            ..McpConfig::default()
+        };
+        assert!(allowed_hosts(&config).contains(&"mcp.example.com".to_owned()));
     }
 
     #[test]

@@ -114,10 +114,6 @@ pub struct McpConfig {
     /// allowlist and loopback (exact match).
     #[serde(default)]
     pub oauth_extra_redirect_uris: Vec<String>,
-    /// Optional path for persisting dynamic OAuth client registrations as JSON.
-    /// When unset, registrations stay in process memory only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth_clients_path: Option<String>,
 }
 
 impl Default for McpConfig {
@@ -141,7 +137,6 @@ impl Default for McpConfig {
             allowed_origins: Vec::new(),
             public_url: None,
             oauth_extra_redirect_uris: Vec::new(),
-            oauth_clients_path: None,
         }
     }
 }

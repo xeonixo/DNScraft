@@ -165,10 +165,10 @@ DNScraft serves a minimal OAuth 2.1 authorization server (`crates/dnscraft-api/s
 
 - Discovery: `/.well-known/oauth-protected-resource[/mcp/v1]`, `/.well-known/oauth-authorization-server`; a 401 on `/mcp/v1` carries `WWW-Authenticate: Bearer resource_metadata=...`.
 - AS metadata includes `authorization_response_iss_parameter_supported: true`; authorize redirects (success and deny) include `iss` matching the metadata `issuer` (RFC 9207 — required for ChatGPT’s stable redirect).
-- `POST /oauth/register`: DCR (optional JSON persistence via `oauth_clients_path`). Built-in redirect allowlist covers Claude, ChatGPT (stable + `…/connector/oauth/{id}`), Cursor (desktop/agents/custom-scheme), Perplexity (+ Enterprise), VS Code, plus any loopback `http://127.0.0.1|localhost|::1` URI and exact `oauth_extra_redirect_uris`.
+- `POST /oauth/register`: stateless DCR; the server stores no clients and accepts any `client_id`, because consent, PKCE and the redirect allowlist carry the security. Built-in redirect allowlist covers Claude, ChatGPT (stable + `…/connector/oauth/{id}`), Cursor (desktop/agents/custom-scheme), Perplexity (+ Enterprise), VS Code, plus any loopback `http://127.0.0.1|localhost|::1` URI and exact `oauth_extra_redirect_uris`.
 - `/oauth/authorize`: PKCE `S256` mandatory, consent page (owner picks `mcp:read` / `mcp:write` when write tools are enabled) with CSRF token, audited as `oauth.authorize`.
 - `POST /oauth/token`: `authorization_code` and `refresh_token`; issues MCP-scoped access (1 h) plus a refresh token (30 d, not rotated on refresh). Scopes: `mcp:read`, `mcp:write`.
-- Public base URL: `public_url` when set (recommended for remote connectors), else first `allowed_origins` entry, else `Host`. Mounted only when MCP is enabled and the node is not a cluster sub-node.
+- Public base URL: `public_url` when set (recommended for remote connectors), else first `allowed_origins` entry, else `Host`. Mounted only when MCP is enabled and the node is not a cluster sub-node. A sub-node still serves `/mcp/v1`, but without write tools, because MCP writes are not relayed to the master.
 
 Known client notes (still verify live): Claude uses fixed hosted callback + loopback for Claude Code; ChatGPT prefers the stable redirect when `iss` is advertised; Cursor uses `localhost:8787` / agents URL; Perplexity may still prefer a pre-registered confidential client with Client Secret in some UIs even though DNScraft DCR is public-client-only — then use a static MCP bearer or extras as documented.
 
@@ -176,11 +176,11 @@ Known client notes (still verify live): Claude uses fixed hosted callback + loop
 
 Clients implementing the 2025-11-25 or earlier handshake-based protocol expect an `initialize` → SSE session flow. The server can optionally support these legacy clients via:
 
-- Config: `control_api.mcp.legacy_session_mode` (default **false**, mapped to rmcp's `with_legacy_session_mode`).
-- When `true`: `MCP-Protocol-Version` becomes optional (handshake clients omit it on `initialize`); rmcp serves legacy handshake clients alongside 2026-07-28 stateless requests, at the cost of increased attack surface (session state, SSE idle timeouts, `max_sessions_per_token` limits on in-memory session objects).
+- Config: `control_api.mcp.legacy_session_mode` (default **false**). It widens the accepted protocol versions only; rmcp itself always runs with `with_legacy_session_mode(false)`.
+- When `true`: `MCP-Protocol-Version` becomes optional (handshake clients omit it on `initialize`); handshake clients are answered statelessly as JSON, without an `Mcp-Session-Id`, so nothing expires when idle or on a restart.
 - When `false`: only stateless 2026-07-28 requests are accepted; legacy clients receive `UnsupportedProtocolVersionError`.
 
-**Recommendation:** Default to `false`. Legacy session mode reintroduces session-state denial-of-service vectors (idle session accumulation, memory usage per session) and the `max_sessions_per_token`/`session_idle_timeout` configuration that the stateless protocol eliminates. This is the only reason for the default; it does not depend on any claim about client support. **Client compatibility with 2026-07-28 is unverified.** Whether the clients the owner uses (Claude Desktop, Cline, Continue or others) speak 2026-07-28 must be checked by the owner against the specific client versions they deploy; if a client cannot, the owner can enable legacy session mode explicitly. This is an **owner decision** (see Open Questions).
+**Recommendation:** Default to `false`. Since 2026-12-22 handshake clients are served without sessions, so the mode no longer adds session state; `false` merely keeps the accepted versions to the current one. **Client compatibility with 2026-07-28 is unverified.** Whether the clients the owner uses (Claude Desktop, Cline, Continue or others) speak 2026-07-28 must be checked by the owner against the specific client versions they deploy; if a client cannot, the owner can enable legacy session mode explicitly. This is an **owner decision** (see Open Questions).
 
 ### Capabilities
 
@@ -402,8 +402,8 @@ or `{ "verdict": "allowed", "reason": null }` if not blocked.
   "properties": {
     "domain": { "type": "string", "description": "Domain name to query" },
     "qtype": { "type": "string", "enum": ["A", "AAAA", "CNAME", "MX", "TXT", "SRV", "HTTPS"], "default": "A" },
-    "client_id": { "type": "string", "description": "Client ID (optional; uses source_ip if omitted)" },
-    "source_ip": { "type": "string", "format": "ipv4 or ipv6", "description": "Source IP (for view selection if no client_id)" },
+    "client_id": { "type": "string", "description": "Client ID (optional). A directory client without source_ip is tested from its first known IP; if it has none, the call is refused." },
+    "source_ip": { "type": "string", "description": "Source IP (for view selection). Without client_id and source_ip, 127.0.0.1 is assumed and reported as source_assumed." },
     "protocol": { "type": "string", "enum": ["udp53", "tcp53", "dot", "doh", "doq"], "default": "udp53" }
   },
   "required": ["domain"]
@@ -420,7 +420,9 @@ or `{ "verdict": "allowed", "reason": null }` if not blocked.
   "filter": { "rule_text": "||ads.example^", "list_id": "adguard-dns", "block_mode": "nxdomain" },
   "answer": { "rcode": "NXDOMAIN", "records": [] },
   "dnssec": null,
-  "timings": { "select_us": 1, "filter_us": 5, "total_us": 6 }
+  "timings": { "select_us": 1, "filter_us": 5, "total_us": 6 },
+  "source_ip": "127.0.0.1",
+  "source_assumed": true
 }
 ```
 
@@ -468,6 +470,8 @@ or `{ "verdict": "allowed", "reason": null }` if not blocked.
   "dnssec": { "secure": 50000, "insecure": 70000, "bogus": 10 }
 }
 ```
+
+`dnssec` is `null` when the window is answered from hourly/daily rollups, which keep no DNSSEC outcomes; `null` means unknown, not zero.
 
 **Annotations:** `readOnlyHint: true`, `idempotentHint: true`.
 
@@ -1396,7 +1400,7 @@ No separate bind/port; MCP path lives under `/mcp/v1` on the existing `control_a
 
 **Question:** Should `control_api.mcp.legacy_session_mode` default to `false` (stateless only) or `true` (accept legacy handshake clients)?
 
-**Recommendation:** Default to `false`. Legacy session mode reintroduces session-state denial-of-service vectors (idle session accumulation, memory usage per session) and the `max_sessions_per_token`/`session_idle_timeout` configuration that the stateless 2026-07-28 protocol eliminates; that attack surface is the sole reason for the default. **Client compatibility with 2026-07-28 is unverified.** The owner must check the clients and versions they actually use before relying on stateless-only mode; if a client cannot speak 2026-07-28, setting `legacy_session_mode = true` is the documented escape hatch.
+**Recommendation:** Default to `false`. Since 2026-12-22 handshake clients are served without sessions, so the mode no longer adds session state; `false` merely keeps the accepted versions to the current one. **Client compatibility with 2026-07-28 is unverified.** The owner must check the clients and versions they actually use before relying on stateless-only mode; if a client cannot speak 2026-07-28, setting `legacy_session_mode = true` is the documented escape hatch.
 
 ### 2. MCP-created block rule lifetime
 

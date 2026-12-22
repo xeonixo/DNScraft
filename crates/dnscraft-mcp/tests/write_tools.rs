@@ -1349,14 +1349,14 @@ async fn write_tool_matrix_gate_scope_and_backend_isolation() {
                 .collect();
             assert_eq!(
                 listed.len(),
-                if gate { 39 } else { 25 },
+                if gate && write_scope { 39 } else { 25 },
                 "gate={gate} scope={write_scope}"
             );
             for name in WRITE_TOOL_NAMES {
                 assert_eq!(
                     listed.contains(&name),
-                    gate,
-                    "{name} listing with gate={gate}"
+                    gate && write_scope,
+                    "{name} listing with gate={gate} scope={write_scope}"
                 );
             }
 

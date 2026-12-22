@@ -406,8 +406,6 @@ pub(crate) async fn logout(
         && let Some(cookie) = session_cookie_value(&headers)
     {
         auth.sessions().logout(&cookie).await?;
-        // A logout invalidates auth state, so sub-nodes see a new epoch.
-        auth.invalidate_sessions();
         if let Some(Extension(who)) = &authenticated {
             crate::audit::record_auth_event(
                 state.db(),

@@ -42,7 +42,7 @@ const SEARCH_QUERY_LOG_DESCRIPTION: &str = "Search the DNS query log with filter
 const GET_QUERY_DESCRIPTION: &str = "Retrieve a single query-log entry by ID with full decision record (why blocked, which rule, DNSSEC status, timings). Use this after searching to get details.";
 const EXPLAIN_BLOCK_DESCRIPTION: &str = "Explain why a domain is currently blocked for a given profile. Prefer diagnose for app names or pasted links. Accepts full URLs. Does not perform a live DNS query.";
 const TEST_QUERY_DESCRIPTION: &str = "Dry-run a DNS query through the policy engine as if it came from a specific client. Returns what the answer would be and why, without polluting the query log or cache. Use this to verify 'what would device X get for domain Y?'";
-const GET_STATS_DESCRIPTION: &str = "Retrieve DNS statistics: total queries, blocked ratio, top domains, top clients, cache hit ratio, DNSSEC outcomes. Specify a time range or use defaults (last 24 hours).";
+const GET_STATS_DESCRIPTION: &str = "Retrieve DNS statistics: total queries, blocked ratio, top domains, top clients, cache hit ratio, DNSSEC outcomes (null when the window is served from rollups). Specify a time range or use defaults (last 24 hours).";
 const LIST_CLIENTS_DESCRIPTION: &str = "List known clients (devices) with their names, IPs, VLANs, and source (UniFi, manual). Use this to find a client_id for other queries.";
 const LIST_MCP_RULES_DESCRIPTION: &str = "List MCP-managed block rules, active temporary allows, or active pauses for a filter set. Shows domain, subdomain flag, creation and expiry times. Use this to see what assistants changed and when it expires.";
 
@@ -128,8 +128,8 @@ pub fn tool_definitions() -> Vec<Tool> {
                 "properties": {
                     "domain": { "type": "string", "description": "Domain name to query" },
                     "qtype": { "type": "string", "enum": ["A", "AAAA", "CNAME", "MX", "TXT", "SRV", "HTTPS"], "default": "A" },
-                    "client_id": { "type": "string", "description": "Client ID (optional; uses source_ip if omitted)" },
-                    "source_ip": { "type": "string", "format": "ipv4 or ipv6", "description": "Source IP (for view selection if no client_id)" },
+                    "client_id": { "type": "string", "description": "Client ID (optional). A directory client without source_ip is tested from its first known IP; if it has none, the call is refused." },
+                    "source_ip": { "type": "string", "description": "Source IP (for view selection). Without client_id and source_ip, 127.0.0.1 is assumed and reported as source_assumed." },
                     "protocol": { "type": "string", "enum": ["udp53", "tcp53", "dot", "doh", "doq"], "default": "udp53" }
                 },
                 "required": ["domain"]
@@ -924,6 +924,8 @@ fn test_query_json(result: &TestQueryResult) -> Value {
         },
         "dnssec": result.dnssec.as_deref().map(|text| sanitize(text, CAP_CLIENT_NAME)),
         "timings": timings_json(&result.timings),
+        "source_ip": sanitize(&result.source_ip, CAP_LIST_ID),
+        "source_assumed": result.source_assumed,
     })
 }
 
@@ -945,7 +947,8 @@ fn stats_json(result: &StatsResult) -> Value {
         "top_blocked_domains": result.top_blocked_domains.iter().take(TOP_LIST_LIMIT).map(top_domain_json).collect::<Vec<_>>(),
         "top_clients": result.top_clients.iter().take(TOP_LIST_LIMIT).map(top_client_json).collect::<Vec<_>>(),
         "cache_hit_ratio": result.cache_hit_ratio,
-        "dnssec": dnssec_json(&result.dnssec),
+        // Rollup windows do not keep DNSSEC counts: null means unknown, not zero.
+        "dnssec": result.dnssec.as_ref().map(dnssec_json),
     })
 }
 

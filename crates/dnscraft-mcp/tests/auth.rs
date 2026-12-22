@@ -633,19 +633,45 @@ async fn legacy_session_mode_rejects_and_accepts_initialize() {
         .send()
         .await
         .unwrap();
-    let status = response.status();
-    let session = response.headers().get("Mcp-Session-Id").cloned();
-    let text = response.text().await.unwrap();
-    assert_eq!(status, 200, "{text}");
-    // Legacy mode answers the handshake as SSE even with `json_response`.
-    let json: Value = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .filter_map(|data| serde_json::from_str(data).ok())
-        .find(|value: &Value| value.get("result").is_some())
-        .unwrap_or_else(|| panic!("legacy initialize result not found in {text:?}"));
+    assert_eq!(response.status(), 200);
+    // No session that could expire: later requests stand on their own.
+    assert!(response.headers().get("Mcp-Session-Id").is_none());
+    let json: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
     assert_eq!(json["result"]["protocolVersion"], "2025-11-25", "{json}");
-    assert!(session.is_some(), "legacy handshake issues a session id");
+
+    for (method, params) in [
+        ("notifications/initialized", json!({})),
+        ("tools/list", json!({})),
+        (
+            "tools/call",
+            json!({ "name": "get_status", "arguments": {} }),
+        ),
+    ] {
+        let mut body = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        let notification = method.starts_with("notifications/");
+        if !notification {
+            body["id"] = json!(2);
+        }
+        let response = client
+            .post(&legacy.url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        if notification {
+            assert_eq!(status, 202, "{text}");
+        } else {
+            assert_eq!(status, 200, "{method}: {text}");
+            let json: Value = serde_json::from_str(&text).unwrap();
+            assert!(json.get("result").is_some(), "{method}: {json}");
+        }
+    }
 }
 
 #[derive(Clone, Default)]

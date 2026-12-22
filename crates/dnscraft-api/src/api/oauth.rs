@@ -10,8 +10,10 @@
 //!   plus loopback and owner `oauth_extra_redirect_uris`.
 //! - Advertises RFC 9207 issuer identification so ChatGPT can use its stable
 //!   redirect; authorize responses include `iss`.
-//! - Dynamic client registration remembers `client_id` and its redirect URIs
-//!   (bounded). Consent + PKCE + allowlist carry the security.
+//! - Dynamic client registration stores nothing: anyone may register any
+//!   allowlisted redirect, so a stored `client_id` would protect nothing, could
+//!   be flooded, and would lock clients out once lost. Consent, PKCE and the
+//!   redirect allowlist carry the security.
 //! - Authorization codes live in memory for 60 s and are single-use.
 //! - Access tokens live 1 h; refresh tokens live 30 d (not rotated on refresh).
 
@@ -58,78 +60,6 @@ const ALLOWED_REDIRECTS: &[&str] = &[
     "http://127.0.0.1:33418/",
     "https://vscode.dev/redirect/",
 ];
-/// Most registered clients remembered; the oldest is forgotten first.
-const MAX_REGISTERED_CLIENTS: usize = 1000;
-
-/// Clients registered in this process as `(client_id, redirect_uris)`.
-// ponytail: process-global list, oldest-first eviction, linear scan at 1000 entries.
-// Keeps AppState unchanged; a restart forgets clients, which then re-register.
-static REGISTERED_CLIENTS: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
-static CLIENTS_LOADED: Mutex<bool> = Mutex::new(false);
-
-fn ensure_clients_loaded(state: &AppState) {
-    let mut loaded = CLIENTS_LOADED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if *loaded {
-        return;
-    }
-    if let Some(path) = state
-        .mcp_config()
-        .oauth_clients_path
-        .as_deref()
-        .filter(|p| !p.is_empty())
-        && let Ok(data) = std::fs::read_to_string(path)
-        && let Ok(parsed) = serde_json::from_str::<Vec<(String, Vec<String>)>>(&data)
-    {
-        let mut clients = REGISTERED_CLIENTS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *clients = parsed;
-    }
-    *loaded = true;
-}
-
-fn persist_clients(state: &AppState) {
-    let Some(path) = state
-        .mcp_config()
-        .oauth_clients_path
-        .as_deref()
-        .filter(|p| !p.is_empty())
-    else {
-        return;
-    };
-    let clients = REGISTERED_CLIENTS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if let Ok(json) = serde_json::to_string(&*clients) {
-        let _ = std::fs::write(path, json);
-    }
-}
-
-fn remember_client(state: &AppState, client_id: String, redirect_uris: Vec<String>) {
-    ensure_clients_loaded(state);
-    let mut clients = REGISTERED_CLIENTS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if clients.len() >= MAX_REGISTERED_CLIENTS {
-        clients.remove(0);
-    }
-    clients.push((client_id, redirect_uris));
-    drop(clients);
-    persist_clients(state);
-}
-
-/// Whether `client_id` was registered with `redirect_uri`.
-fn client_allows(state: &AppState, client_id: &str, redirect_uri: &str) -> bool {
-    ensure_clients_loaded(state);
-    REGISTERED_CLIENTS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .any(|(id, uris)| id == client_id && uris.iter().any(|uri| uri == redirect_uri))
-}
-
 /// One issued, not yet redeemed authorization code.
 pub(crate) struct PendingCode {
     challenge: String,
@@ -293,11 +223,6 @@ pub(crate) async fn register(State(state): State<AppState>, Json(body): Json<Val
     let Some(client_id) = random_hex(16) else {
         return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
     };
-    remember_client(
-        &state,
-        client_id.clone(),
-        uris.iter().map(|uri| (*uri).to_owned()).collect(),
-    );
     (
         StatusCode::CREATED,
         Json(json!({
@@ -329,20 +254,16 @@ pub(crate) struct AuthorizeParams {
 }
 
 impl AuthorizeParams {
-    /// With a `client_id` it must be a registered client with this redirect URI.
-    /// Without one, only a loopback redirect is accepted.
-    fn client_ok(&self, state: &AppState) -> bool {
-        if self.client_id.is_empty() {
-            is_loopback(&self.redirect_uri)
-        } else {
-            client_allows(state, &self.client_id, &self.redirect_uri)
-        }
+    /// Any `client_id` is fine (see the module docs). Without one, only a
+    /// loopback redirect is accepted.
+    fn client_ok(&self) -> bool {
+        !self.client_id.is_empty() || is_loopback(&self.redirect_uri)
     }
 
     fn valid(&self, state: &AppState) -> bool {
         self.response_type == "code"
             && redirect_allowed(&self.redirect_uri, state)
-            && self.client_ok(state)
+            && self.client_ok()
             && self.code_challenge_method == "S256"
             && !self.code_challenge.is_empty()
     }
@@ -440,7 +361,8 @@ pub(crate) async fn authorize_page(
         "<p><label><input type=\"checkbox\" name=\"scope_read\" value=\"1\" checked> \
          MCP lesen (<code>mcp:read</code>)</label></p>\
          <p><label><input type=\"checkbox\" name=\"scope_write\" value=\"1\" checked> \
-         MCP schreiben (<code>mcp:write</code>)</label></p>"
+         MCP schreiben (<code>mcp:write</code>): Filterregeln, lokale DNS-Einträge \
+         und öffentliche DNS-Zonen ändern</label></p>"
     } else {
         "<p><label><input type=\"checkbox\" name=\"scope_read\" value=\"1\" checked> \
          MCP lesen (<code>mcp:read</code>)</label></p>"
@@ -452,10 +374,9 @@ pub(crate) async fn authorize_page(
              <p>Eine KI-Anwendung (Claude, ChatGPT, Cursor, Perplexity, …) möchte über MCP \
              auf diesen DNScraft-Knoten zugreifen. Zugriffstoken laufen nach 1 Stunde ab; \
              ein Refresh-Token gilt 30 Tage und lässt sich in den API-Tokens widerrufen.</p>\
-             {scope_fields}\
              <p style=\"font-size:1.2rem\">Rückgabe an Host: <strong><code>{}</code></strong></p>\
              <p>Vollständige Weiterleitung: <code>{}</code></p>\
-             <form method=\"post\" action=\"/oauth/authorize\">{}{}{}{}{}{}\
+             <form method=\"post\" action=\"/oauth/authorize\">{scope_fields}{}{}{}{}{}{}\
              <button name=\"decision\" value=\"allow\">Erlauben</button> \
              <button name=\"decision\" value=\"deny\">Ablehnen</button></form>",
             escape(&host),
@@ -515,11 +436,20 @@ pub(crate) async fn authorize_decision(
     if !params.valid(&state) || !csrf_matches(&cookie, get("csrf")) {
         return page(StatusCode::BAD_REQUEST, "<h1>Ungültige Anfrage</h1>");
     }
-    let result = if get("decision") == "allow" {
-        "ok"
+    // `None` means denied. The audit entry must not claim a grant that fails below.
+    let granted = if get("decision") == "allow" {
+        let Some(scope) = scope_from_consent(&f, state.mcp_config().write_tools_enabled) else {
+            return page(
+                StatusCode::BAD_REQUEST,
+                "<h1>Keine Berechtigung gewählt</h1><p>Gehe zurück und wähle mindestens \
+                 eine Berechtigung aus.</p>",
+            );
+        };
+        Some(scope)
     } else {
-        "denied"
+        None
     };
+    let result = if granted.is_some() { "ok" } else { "denied" };
     crate::audit::record_auth_event(
         state.db(),
         &actor_id,
@@ -531,7 +461,7 @@ pub(crate) async fn authorize_decision(
     )
     .await;
     let iss = public_base(&state, &headers);
-    if result == "denied" {
+    let Some(scope) = granted else {
         return redirect(
             &params.redirect_uri,
             &[
@@ -540,9 +470,6 @@ pub(crate) async fn authorize_decision(
                 ("iss", &iss),
             ],
         );
-    }
-    let Some(scope) = scope_from_consent(&f, state.mcp_config().write_tools_enabled) else {
-        return page(StatusCode::BAD_REQUEST, "<h1>Ungültige Anfrage</h1>");
     };
     let Some(code) = random_hex(32) else {
         return page(StatusCode::INTERNAL_SERVER_ERROR, "<h1>Fehler</h1>");
@@ -606,11 +533,11 @@ pub(crate) async fn token(State(state): State<AppState>, body: Bytes) -> Respons
             return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
         };
         let Ok(refresh) = tokens
-            .create(
+            .create_refresh(
                 pending.actor_id,
                 "OAuth refresh (MCP)".to_owned(),
                 scope,
-                Some(REFRESH_TTL),
+                REFRESH_TTL,
             )
             .await
         else {
@@ -628,7 +555,7 @@ pub(crate) async fn token(State(state): State<AppState>, body: Bytes) -> Respons
         if refresh.is_empty() {
             return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
         }
-        let Ok(principal) = tokens.authenticate(refresh).await else {
+        let Ok(principal) = tokens.authenticate_refresh(refresh).await else {
             return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
         };
         if !matches!(principal.scope(), Scope::McpRead | Scope::McpWrite) {
@@ -826,6 +753,51 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "code is single-use");
     }
 
+    /// Submits exactly the fields the browser would: the inputs inside the
+    /// rendered `<form>`. Hand-built bodies hid that the scopes were outside it.
+    #[tokio::test]
+    async fn the_rendered_consent_form_can_be_submitted() {
+        let (app, cookie) = app().await;
+        let client_id = register_client(&app).await;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &client_id)
+            .append_pair("redirect_uri", REDIRECT)
+            .append_pair("state", "xyz")
+            .append_pair("code_challenge", &challenge())
+            .append_pair("code_challenge_method", "S256")
+            .finish();
+        let req = Request::get(format!("/oauth/authorize?{query}"))
+            .header(header::COOKIE, format!("dnscraft_session={cookie}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, html) = send(&app, req).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+
+        let form = html.split("<form").nth(1).unwrap();
+        let form = form.split("</form>").next().unwrap();
+        let attr = |tag: &str, name: &str| {
+            let rest = tag.split(&format!("{name}=\"")).nth(1)?;
+            Some(rest.split('"').next()?.to_owned())
+        };
+        let mut body = url::form_urlencoded::Serializer::new(String::new());
+        for tag in form.split("<input").skip(1) {
+            let tag = tag.split('>').next().unwrap();
+            body.append_pair(&attr(tag, "name").unwrap(), &attr(tag, "value").unwrap());
+        }
+        body.append_pair("decision", "allow");
+        let (status, headers, html) = send(
+            &app,
+            post_form("/oauth/authorize", Some(&cookie), body.finish()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+        let code = code_from(&headers);
+        let (status, _, body) =
+            send(&app, post_form("/oauth/token", None, token_form(&code))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
     #[tokio::test]
     async fn refresh_token_extends_access_without_rotation() {
         let (app, cookie) = app().await;
@@ -854,6 +826,14 @@ mod tests {
         let json: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(json["refresh_token"], refresh);
         assert_ne!(json["access_token"].as_str().unwrap(), access1);
+
+        // An access token must not renew itself.
+        let access_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "refresh_token")
+            .append_pair("refresh_token", &access1)
+            .finish();
+        let (status, _, _) = send(&app, post_form("/oauth/token", None, access_body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -892,30 +872,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unregistered_or_mismatched_clients_are_refused() {
+    async fn client_ids_survive_restarts_but_redirects_stay_restricted() {
         let (app, cookie) = app().await;
-        let client_id = register_client(&app).await;
 
-        // An unknown client_id is refused even for an allowed redirect.
+        // A client_id issued before a restart still works.
         let (status, _, _) = send(
             &app,
             post_form(
                 "/oauth/authorize",
                 Some(&cookie),
-                consent_form(&cookie, "not-registered", "allow"),
+                consent_form(&cookie, "issued-before-a-restart", "allow"),
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::SEE_OTHER);
 
-        // A registered client may not redirect to a URI it did not register.
-        let other = "https://claude.com/api/mcp/auth_callback";
+        // No client_id opens a redirect outside the allowlist.
+        let evil = "https://evil.example/callback";
         let (status, _, _) = send(
             &app,
             post_form(
                 "/oauth/authorize",
                 Some(&cookie),
-                consent_form_for(&cookie, &client_id, other, "allow"),
+                consent_form_for(&cookie, "any", evil, "allow"),
             ),
         )
         .await;

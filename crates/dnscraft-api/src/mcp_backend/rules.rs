@@ -16,7 +16,7 @@ use crate::error::ControlApiError;
 
 use super::shared::{
     block_mode_str, dnssec_status_str, filter_qtype, policy_protocol, rdata_str, reason_source_str,
-    record_qtype, rfc3339, selection_cause_json, stored_time,
+    rfc3339, selection_cause_json, stored_time,
 };
 use super::snapshot::{mcp_error, parse_set, unknown_set};
 
@@ -290,6 +290,7 @@ pub(crate) async fn run_test_query(
     params: &dnscraft_mcp::dto::TestQueryParams,
     node_id: Option<&str>,
 ) -> Result<(TestQueryResult, Value), ControlApiError> {
+    let source_assumed = params.source_ip.is_none();
     let source_ip: IpAddr = match params.source_ip.as_deref() {
         Some(raw) => raw.parse().map_err(|_| {
             mcp_error(
@@ -373,7 +374,7 @@ pub(crate) async fn run_test_query(
         .iter()
         .map(|r| AnswerRecord {
             name: r.name.to_string(),
-            qtype: record_qtype(r.rtype()),
+            qtype: r.rtype().to_string(),
             ttl: r.ttl,
             data: rdata_str(&r.rdata),
         })
@@ -407,6 +408,8 @@ pub(crate) async fn run_test_query(
                 + record.timings.filter_us
                 + record.timings.resolve_us,
         },
+        source_ip: source_ip.to_string(),
+        source_assumed,
     };
     Ok((result, decision))
 }

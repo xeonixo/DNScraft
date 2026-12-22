@@ -820,10 +820,21 @@ async fn flow3_protected_domains_from_node_config() {
 async fn flow4_scope_matrix_across_families() {
     let h = Harness::new(gate_on(), snapshot(None, ""), None).await;
 
-    // mcp:read may use both MCP tool classes that are reads.
-    let (status, body) = h.mcp_method(Some(h.read_token()), "tools/list").await;
+    // Each token sees exactly the tools it may call.
+    let (status, body) = h.mcp_method(Some(h.write_token()), "tools/list").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["result"]["tools"].as_array().map(Vec::len), Some(39));
+    let (status, body) = h.mcp_method(Some(h.read_token()), "tools/list").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let names: Vec<_> = body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"search_query_log"), "{names:?}");
+    assert!(!names.contains(&"add_rule"), "{names:?}");
+    assert!(!names.contains(&"flush_cache"), "{names:?}");
     assert!(h.rules(h.read_token()).await.is_empty());
 
     // mcp:read may not call a write tool.

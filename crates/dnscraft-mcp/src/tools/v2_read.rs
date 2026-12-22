@@ -93,11 +93,12 @@ pub fn tool_definitions() -> Vec<Tool> {
         ),
         tool(
             "list_zone_records",
-            "List DNS records in one attached zone.",
+            "List DNS records in one attached zone, 100 per page. Use page (1-based) and total_pages to read the rest.",
             json!({
                 "type": "object",
                 "properties": {
-                    "zone_id": { "type": "string" }
+                    "zone_id": { "type": "string" },
+                    "page": { "type": "integer", "minimum": 1, "default": 1 }
                 },
                 "required": ["zone_id"]
             }),
@@ -114,13 +115,11 @@ pub fn tool_definitions() -> Vec<Tool> {
         ),
         tool(
             "get_domain_stats",
-            "Per-domain query statistics from the query log.",
+            "Per-domain query statistics from the query log for the last 7 days (fixed window; output names the period).",
             json!({
                 "type": "object",
                 "properties": {
                     "domain": { "type": "string" },
-                    "from": { "type": "string", "format": "date-time" },
-                    "to": { "type": "string", "format": "date-time" }
                 },
                 "required": ["domain"]
             }),
@@ -166,7 +165,7 @@ pub(crate) fn validate_arguments(name: &str, arguments: Option<JsonObject>) -> b
             .and_then(DomainArgs::domain)
             .is_ok(),
         "list_zone_records" => parse_arguments::<ZoneArgs>(arguments)
-            .and_then(ZoneArgs::zone_id)
+            .and_then(ZoneArgs::into_params)
             .is_ok(),
         "get_domain_stats" => parse_arguments::<DomainStatsArgs>(arguments)
             .and_then(DomainStatsArgs::into_params)
@@ -357,7 +356,7 @@ async fn list_blocked_services(
     {
         Ok(result) => tool_ok(json!({
             "available": result.available,
-            "items": result.items,
+            "items": strip_controls(Value::Array(result.items)),
         })),
         Err(error) => error,
     }
@@ -367,14 +366,19 @@ async fn list_blocked_services(
 #[serde(deny_unknown_fields)]
 struct ZoneArgs {
     zone_id: String,
+    page: Option<u32>,
 }
 
 impl ZoneArgs {
-    fn zone_id(self) -> Result<String, CallToolResult> {
+    fn into_params(self) -> Result<(String, u32), CallToolResult> {
         if self.zone_id.trim().is_empty() {
             return Err(invalid_input("zone_id is required"));
         }
-        Ok(self.zone_id)
+        let page = self.page.unwrap_or(1);
+        if page == 0 {
+            return Err(invalid_input("page starts at 1"));
+        }
+        Ok((self.zone_id, page))
     }
 }
 
@@ -383,14 +387,15 @@ async fn list_zone_records(
     server: &McpServer,
     context: RequestContext<RoleServer>,
 ) -> CallToolResult {
-    let zone_id = match parse_arguments::<ZoneArgs>(arguments).and_then(ZoneArgs::zone_id) {
-        Ok(id) => id,
-        Err(error) => return error,
-    };
+    let (zone_id, page) =
+        match parse_arguments::<ZoneArgs>(arguments).and_then(ZoneArgs::into_params) {
+            Ok(params) => params,
+            Err(error) => return error,
+        };
     match backend_call(
         "list_zone_records",
         &context,
-        server.backend.list_zone_records(&zone_id),
+        server.backend.list_zone_records(&zone_id, page),
     )
     .await
     {
@@ -403,19 +408,13 @@ async fn list_zone_records(
 #[serde(deny_unknown_fields)]
 struct DomainStatsArgs {
     domain: String,
-    from: Option<String>,
-    to: Option<String>,
 }
 
 impl DomainStatsArgs {
     fn into_params(self) -> Result<DomainStatsParams, CallToolResult> {
         let domain = crate::input::canonicalize_user_domain(&self.domain)
             .map_err(|_| invalid_input("domain is not valid"))?;
-        Ok(DomainStatsParams {
-            domain,
-            from: self.from,
-            to: self.to,
-        })
+        Ok(DomainStatsParams { domain })
     }
 }
 
@@ -437,9 +436,25 @@ async fn get_domain_stats(
     )
     .await
     {
-        Ok(value) => tool_ok(value),
+        Ok(value) => tool_ok(domain_stats_json(value)),
         Err(error) => error,
     }
+}
+
+/// Names the fixed 7-day window and sanitizes the client names in `top_clients`.
+fn domain_stats_json(mut value: Value) -> Value {
+    if let Some(clients) = value.get_mut("top_clients").and_then(Value::as_array_mut) {
+        for client in clients {
+            if let Some(name) = client.get("client").and_then(Value::as_str) {
+                let cleaned = sanitize(name, CAP_CLIENT_NAME);
+                client["client"] = json!(cleaned);
+            }
+        }
+    }
+    if let Value::Object(map) = &mut value {
+        map.insert("period".into(), json!("last 7 days"));
+    }
+    value
 }
 
 #[derive(Default, Deserialize)]
@@ -545,10 +560,25 @@ pub(crate) fn classify_json(result: &ClassifyDomainResult) -> Value {
     })
 }
 
+/// Removes control characters from every string in an untrusted JSON value.
+/// Nothing is truncated, so values stay usable if the assistant writes them back.
+pub(crate) fn strip_controls(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(sanitize(&text, usize::MAX)),
+        Value::Array(items) => Value::Array(items.into_iter().map(strip_controls).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, item)| (sanitize(&key, usize::MAX), strip_controls(item)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 pub(crate) fn alerts_json(result: ListAlertsResult) -> Value {
     json!({
         "active_count": result.active_count,
-        "items": result.items,
+        "items": strip_controls(Value::Array(result.items)),
     })
 }
 
@@ -606,19 +636,24 @@ fn zones_records_json(result: &crate::dto::ListZoneRecordsResult) -> Value {
             "id": sanitize(&r.id, CAP_LIST_ID),
             "name": sanitize(&r.name, CAP_DOMAIN),
             "type": sanitize(&r.r#type, CAP_LIST_ID),
-            "content": sanitize(&r.content, CAP_CLIENT_NAME),
+            // Full content (no cap): the assistant may write it back with update_zone_record.
+            "content": sanitize(&r.content, usize::MAX),
             "proxied": r.proxied,
             "ttl": r.ttl,
         })).collect::<Vec<_>>(),
+        "page": result.page,
+        "total_count": result.total_count,
+        "total_pages": result.total_pages,
     })
 }
 
 fn listeners_json(result: crate::dto::ListListenersResult) -> Value {
-    json!({ "listeners": result.listeners })
+    json!({ "listeners": strip_controls(Value::Array(result.listeners)) })
 }
 
 fn policy_records_json(result: crate::dto::ListPolicyRecordsResult) -> Value {
-    json!({ "records": result.records })
+    // Lossless apart from control characters: these values may be written back.
+    json!({ "records": strip_controls(Value::Array(result.records)) })
 }
 
 #[cfg(test)]

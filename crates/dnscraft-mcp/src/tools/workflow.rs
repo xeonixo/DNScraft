@@ -4,6 +4,8 @@
 //! single structured answer with a `suggested_next` action. `network_health`
 //! and `list_mcp_proposals` collapse the usual multi-tool inventory paths.
 
+use std::time::{Duration, SystemTime};
+
 use rmcp::RoleServer;
 use rmcp::model::{CallToolResult, JsonObject, Tool, ToolAnnotations};
 use rmcp::service::RequestContext;
@@ -20,6 +22,9 @@ use crate::error::McpError;
 use crate::input::{canonicalize_user_domain, looks_like_domain_or_url};
 use crate::result::{tool_error, tool_ok};
 use crate::sanitize::{CAP_CLIENT_NAME, CAP_DOMAIN, CAP_LIST_ID, sanitize};
+
+/// Window for `diagnose` recent blocks (24 h).
+const RECENT_WINDOW_SECS: u64 = 24 * 60 * 60;
 
 pub const WORKFLOW_TOOL_NAMES: [&str; 3] = ["diagnose", "list_mcp_proposals", "network_health"];
 
@@ -277,13 +282,17 @@ async fn diagnose(
         None
     };
 
-    let recent = match backend_call(
+    // Recent blocks cover the last 24 h only; "blocked now" comes from explain.
+    let since = SystemTime::now()
+        .checked_sub(Duration::from_secs(RECENT_WINDOW_SECS))
+        .map(dnscraft_common::time_fmt::rfc3339);
+    let recent_result = match backend_call(
         "search_query_log",
         &context,
         server.backend.search_query_log(QueryLogSearch {
             limit: 10,
             offset: 0,
-            from: None,
+            from: since,
             to: None,
             client_id: client_info
                 .as_ref()
@@ -304,13 +313,15 @@ async fn diagnose(
     )
     .await
     {
-        Ok(result) => result
-            .queries
-            .iter()
-            .map(query_entry_json)
-            .collect::<Vec<_>>(),
+        Ok(result) => result,
         Err(error) => return error,
     };
+    let recent_timed_out = recent_result.timed_out;
+    let recent = recent_result
+        .queries
+        .iter()
+        .map(query_entry_json)
+        .collect::<Vec<_>>();
 
     // If we only matched a service, pick a concrete domain from recent blocks for next steps.
     let domain = domain.or_else(|| {
@@ -361,7 +372,15 @@ async fn diagnose(
         classification.as_ref(),
         domain.as_deref(),
         !recent.is_empty(),
+        recent_timed_out,
     );
+
+    // The profile is not stored on the client, so a client without profile_id
+    // gets the default profile; say so rather than imply the client's profile.
+    let mut assumptions = Vec::new();
+    if client_info.is_some() && args.profile_id.is_none() {
+        assumptions.push("profile_id not given: explain and recent blocks use the default profile, not the client's own profile");
+    }
 
     tool_ok(json!({
         "input": {
@@ -373,7 +392,10 @@ async fn diagnose(
         "classification": classification,
         "explain": explain,
         "recent_blocks": recent,
+        "recent_blocks_window": "last 24h",
+        "recent_blocks_timed_out": recent_timed_out,
         "client": client_info,
+        "assumptions": assumptions,
         "suggested_next": suggested_next,
     }))
 }
@@ -449,16 +471,26 @@ fn suggested_next(
     classification: Option<&Value>,
     domain: Option<&str>,
     has_recent_blocks: bool,
+    recent_timed_out: bool,
 ) -> Value {
     if let Some(service) = service
         && service.enabled_in_any
     {
+        let mut args = json!({
+            "service_id": sanitize(&service.id, CAP_LIST_ID),
+            "enabled": false,
+        });
+        if let Some(set) = service
+            .enabled
+            .as_object()
+            .and_then(|sets| sets.iter().find(|(_, on)| on.as_bool() == Some(true)))
+            .map(|(id, _)| id)
+        {
+            args["filter_set_id"] = json!(sanitize(set, CAP_LIST_ID));
+        }
         return json!({
             "action": "set_blocked_service",
-            "args_hint": {
-                "service_id": sanitize(&service.id, CAP_LIST_ID),
-                "enabled": false,
-            },
+            "args_hint": args,
             "reason": "blocked_service_enabled",
         });
     }
@@ -472,7 +504,8 @@ fn suggested_next(
         .and_then(Value::as_str)
         .unwrap_or("unknown");
 
-    if (verdict == "blocked" || has_recent_blocks)
+    // Only a domain that is blocked now gets an allow suggestion.
+    if verdict == "blocked"
         && let Some(domain) = domain
     {
         let mut args = json!({
@@ -488,9 +521,7 @@ fn suggested_next(
         {
             args["filter_set_id"] = json!(sanitize(set, CAP_LIST_ID));
         }
-        if kind == "tracking" {
-            args["acknowledge_tracking"] = json!(true);
-        }
+        // acknowledge_tracking is never pre-filled: the user must consent.
         return json!({
             "action": "allow_temporarily",
             "args_hint": args,
@@ -502,7 +533,8 @@ fn suggested_next(
         });
     }
 
-    if verdict == "allowed" && !has_recent_blocks {
+    // An incomplete search cannot prove that nothing was blocked.
+    if verdict == "allowed" && !has_recent_blocks && !recent_timed_out {
         return json!({
             "action": "none",
             "args_hint": {},
@@ -542,7 +574,7 @@ async fn network_health(server: &McpServer, context: RequestContext<RoleServer>)
     let unhealthy_upstreams: Vec<Value> = upstreams
         .items
         .iter()
-        .filter(|u| u.state != "ok" && u.state != "healthy" && u.state != "up")
+        .filter(|u| !matches!(u.state.as_str(), "ok" | "healthy" | "up" | "unknown"))
         .map(|u| {
             json!({
                 "address": sanitize(&u.address, CAP_DOMAIN),
@@ -564,7 +596,7 @@ async fn network_health(server: &McpServer, context: RequestContext<RoleServer>)
             }));
         }
         for listener in &status.listeners {
-            if listener.status != "up" && listener.status != "listening" {
+            if !matches!(listener.status.as_str(), "up" | "listening" | "running") {
                 issues.push(json!({
                     "kind": "listener",
                     "id": sanitize(&listener.id, CAP_LIST_ID),

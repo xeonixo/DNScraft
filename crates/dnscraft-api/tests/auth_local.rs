@@ -308,7 +308,9 @@ async fn logout_revokes_the_session_and_clears_the_cookie() {
 
 #[tokio::test]
 async fn logout_with_stale_cookie_clears_it() {
-    let (router, _, _, _) = setup(clock()).await;
+    let (router, _, sessions, _) = setup(clock()).await;
+    let (_, login_headers, _) = login(&router, "admin", PASSWORD).await;
+    let other = session_cookie(&login_headers);
     let req = Request::builder()
         .method("POST")
         .uri("/api/v1/auth/logout")
@@ -319,6 +321,8 @@ async fn logout_with_stale_cookie_clears_it() {
     assert_eq!(status, StatusCode::OK);
     let set_cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
     assert!(set_cookie.contains("Max-Age=0"), "{set_cookie}");
+    // Anyone can send this request, so it must not end other sessions.
+    assert!(sessions.validate(&other).await.is_ok());
 }
 
 #[tokio::test]

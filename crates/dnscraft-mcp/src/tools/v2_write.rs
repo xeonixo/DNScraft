@@ -10,11 +10,11 @@ use super::{McpServer, invalid_input, parse_arguments, schema, token_from};
 use crate::dto::{
     AuditResult, CancelTempAllowParams, DeletePolicyRecordParams, DeleteZoneRecordParams,
     FlushCacheParams, SetBlockedServiceParams, TokenInfo, TokenScope, UpsertPolicyRecordParams,
-    ZoneRecordWriteParams,
+    ZoneRecord, ZoneRecordWriteParams,
 };
 use crate::error::McpError;
 use crate::result::{tool_error, tool_ok};
-use crate::sanitize::{CAP_CLIENT_NAME, CAP_DOMAIN, CAP_LIST_ID, sanitize};
+use crate::sanitize::{CAP_DOMAIN, CAP_LIST_ID, sanitize};
 
 use super::write::{audit_failed, record, validate_domain};
 
@@ -270,7 +270,10 @@ async fn flush_cache(
     server: &McpServer,
     token: &TokenInfo,
 ) -> CallToolResult {
-    let args = parse_arguments::<FlushArgs>(arguments).unwrap_or_default();
+    let args = match parse_arguments::<FlushArgs>(arguments) {
+        Ok(args) => args,
+        Err(error) => return error,
+    };
     let domain = if let Some(raw) = args.domain {
         match validate_domain(&raw) {
             Ok(domain) => Some(domain),
@@ -287,6 +290,8 @@ async fn flush_cache(
             let after = json!({
                 "flushed": result.flushed,
                 "domain": result.domain.as_ref().map(|d| sanitize(d, CAP_DOMAIN)),
+                "scope": "this_node",
+                "note": "Only this node's resolver cache was flushed; other cluster nodes keep theirs.",
             });
             if record(
                 server,
@@ -319,7 +324,7 @@ struct ServiceArgs {
 async fn set_blocked_service(
     arguments: Option<JsonObject>,
     server: &McpServer,
-    _token: &TokenInfo,
+    token: &TokenInfo,
 ) -> CallToolResult {
     let args = match parse_arguments::<ServiceArgs>(arguments) {
         Ok(args) => args,
@@ -332,6 +337,7 @@ async fn set_blocked_service(
         service_id: args.service_id.clone(),
         enabled: args.enabled,
         filter_set_id: args.filter_set_id.clone(),
+        token_id: token.token_id.clone(),
     };
     match server.backend.set_blocked_service(params).await {
         Ok(result) => tool_ok(json!({
@@ -407,18 +413,14 @@ async fn write_zone_record(
         Ok(result) => {
             let after = json!({
                 "zone_id": sanitize(&result.zone_id, CAP_LIST_ID),
-                "record": {
-                    "id": sanitize(&result.record.id, CAP_LIST_ID),
-                    "name": sanitize(&result.record.name, CAP_DOMAIN),
-                    "type": sanitize(&result.record.r#type, CAP_LIST_ID),
-                    "content": sanitize(&result.record.content, CAP_CLIENT_NAME),
-                },
+                "record": zone_record_json(&result.record),
             });
+            let before = result.before.as_ref().map(zone_record_json);
             if record(
                 server,
                 token,
                 action,
-                None,
+                before,
                 Some(after.clone()),
                 AuditResult::Success,
                 None,
@@ -430,8 +432,35 @@ async fn write_zone_record(
             }
             tool_ok(after)
         }
-        Err(error) => tool_error(error.code(), error.params().unwrap_or_else(|| json!({}))),
+        Err(error) => {
+            let code = error.code().to_owned();
+            let target = json!({ "zone_id": sanitize(&params.zone_id, CAP_LIST_ID) });
+            let _ = record(
+                server,
+                token,
+                action,
+                None,
+                Some(target),
+                AuditResult::Error,
+                Some(&code),
+            )
+            .await;
+            tool_error(error.code(), error.params().unwrap_or_else(|| json!({})))
+        }
     }
+}
+
+/// Record fields for tool output and audit. Content is not truncated so the
+/// audit keeps the exact old value.
+fn zone_record_json(record: &ZoneRecord) -> Value {
+    json!({
+        "id": sanitize(&record.id, CAP_LIST_ID),
+        "name": sanitize(&record.name, CAP_DOMAIN),
+        "type": sanitize(&record.r#type, CAP_LIST_ID),
+        "content": sanitize(&record.content, usize::MAX),
+        "ttl": record.ttl,
+        "proxied": record.proxied,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -450,6 +479,10 @@ async fn delete_zone_record(
         Ok(args) => args,
         Err(error) => return error,
     };
+    let target = json!({
+        "zone_id": sanitize(&args.zone_id, CAP_LIST_ID),
+        "record_id": sanitize(&args.record_id, CAP_LIST_ID),
+    });
     let params = DeleteZoneRecordParams {
         zone_id: args.zone_id,
         record_id: args.record_id,
@@ -461,11 +494,12 @@ async fn delete_zone_record(
                 "zone_id": sanitize(&result.zone_id, CAP_LIST_ID),
                 "record_id": sanitize(&result.record_id, CAP_LIST_ID),
             });
+            let before = result.before.as_ref().map(zone_record_json);
             if record(
                 server,
                 token,
                 "mcp.delete_zone_record",
-                None,
+                before,
                 Some(after.clone()),
                 AuditResult::Success,
                 None,
@@ -477,7 +511,20 @@ async fn delete_zone_record(
             }
             tool_ok(after)
         }
-        Err(error) => tool_error(error.code(), error.params().unwrap_or_else(|| json!({}))),
+        Err(error) => {
+            let code = error.code().to_owned();
+            let _ = record(
+                server,
+                token,
+                "mcp.delete_zone_record",
+                None,
+                Some(target),
+                AuditResult::Error,
+                Some(&code),
+            )
+            .await;
+            tool_error(error.code(), error.params().unwrap_or_else(|| json!({})))
+        }
     }
 }
 

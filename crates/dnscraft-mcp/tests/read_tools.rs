@@ -47,7 +47,7 @@ fn entry(index: usize) -> QueryLogEntry {
         },
         query: QueryName {
             name: format!("host{index}.example.com"),
-            qtype: QType::A,
+            qtype: "A".into(),
         },
         profile_id: "default".into(),
         answer_source: "resolver".into(),
@@ -616,7 +616,7 @@ async fn test_query_forwards_defaults_and_shapes_output() {
             rcode: "NXDOMAIN".into(),
             records: vec![AnswerRecord {
                 name: "ads.example".into(),
-                qtype: QType::A,
+                qtype: "A".into(),
                 ttl: 60,
                 data: "192.0.2.1".into(),
             }],
@@ -627,6 +627,8 @@ async fn test_query_forwards_defaults_and_shapes_output() {
             filter_us: 5,
             total_us: 6,
         },
+        source_ip: "127.0.0.1".into(),
+        source_assumed: true,
     }));
 
     let (status, body) = harness::tool_call(
@@ -664,7 +666,9 @@ async fn test_query_forwards_defaults_and_shapes_output() {
             "filter",
             "answer",
             "dnssec",
-            "timings"
+            "timings",
+            "source_ip",
+            "source_assumed"
         ])
     );
     assert_eq!(keys(&output["answer"]), sorted(&["rcode", "records"]));
@@ -729,7 +733,7 @@ async fn test_query_sanitizes_filter_and_answer_strings() {
             rcode: "NX\u{0007}DOMAIN".into(),
             records: vec![AnswerRecord {
                 name: "ans\u{0000}wer.example".into(),
-                qtype: QType::Aaaa,
+                qtype: "AAAA".into(),
                 ttl: 60,
                 data: "192.0.2.1\u{0009}".into(),
             }],
@@ -740,6 +744,8 @@ async fn test_query_sanitizes_filter_and_answer_strings() {
             filter_us: 2,
             total_us: 3,
         },
+        source_ip: "127.0.0.1".into(),
+        source_assumed: true,
     }));
     let client = reqwest::Client::new();
 
@@ -852,10 +858,8 @@ async fn explain_and_test_query_definitions_are_static_and_match_spec() {
         test_query["inputSchema"]["properties"]["protocol"]["default"],
         "udp53"
     );
-    assert_eq!(
-        test_query["inputSchema"]["properties"]["source_ip"]["format"],
-        "ipv4 or ipv6"
-    );
+    // "ipv4 or ipv6" is no JSON Schema format; strict clients may reject it.
+    assert!(test_query["inputSchema"]["properties"]["source_ip"]["format"].is_null());
 }
 
 #[tokio::test]
@@ -899,11 +903,11 @@ async fn get_stats_shapes_and_caps_top_lists() {
             })
             .collect(),
         cache_hit_ratio: 0.85,
-        dnssec: DnssecCounts {
+        dnssec: Some(DnssecCounts {
             secure: 50_000,
             insecure: 70_000,
             bogus: 10,
-        },
+        }),
     };
     server.backend.set_stats(Ok(result));
 
@@ -990,11 +994,11 @@ async fn get_stats_sanitizes_strings_only() {
             queries: 6,
         }],
         cache_hit_ratio: 0.5,
-        dnssec: DnssecCounts {
+        dnssec: Some(DnssecCounts {
             secure: 1,
             insecure: 2,
             bogus: 3,
-        },
+        }),
     }));
     let client = reqwest::Client::new();
 
@@ -1188,7 +1192,7 @@ async fn stats_and_clients_definitions_are_static_and_match_spec() {
     let stats = find("get_stats");
     assert_eq!(
         stats["description"],
-        "Retrieve DNS statistics: total queries, blocked ratio, top domains, top clients, cache hit ratio, DNSSEC outcomes. Specify a time range or use defaults (last 24 hours)."
+        "Retrieve DNS statistics: total queries, blocked ratio, top domains, top clients, cache hit ratio, DNSSEC outcomes (null when the window is served from rollups). Specify a time range or use defaults (last 24 hours)."
     );
     assert_eq!(stats["annotations"]["readOnlyHint"], true);
     assert_eq!(stats["annotations"]["idempotentHint"], true);

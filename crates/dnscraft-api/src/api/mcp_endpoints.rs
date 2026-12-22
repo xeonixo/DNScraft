@@ -17,15 +17,18 @@ use axum::body::Bytes;
 use axum::extract::Extension;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::auth::Authenticated;
-use crate::api::config_routes::{actor, json_body, service, stored_snapshot};
+use crate::api::config_routes::{
+    actor, json_body, relay_config_family_write, service, stored_snapshot,
+};
 use crate::api::pagination::Pagination;
 use crate::api::response::success;
-use crate::config_apply::MutationAudit;
+use crate::config_apply::{ConfigActor, MutationAudit};
 use crate::error::ControlApiError;
 use crate::mcp_backend::{
     self, add_rule_to_snapshot, append_custom_rule, canonical_allow_domain, canonical_block_rule,
@@ -199,27 +202,57 @@ pub(crate) async fn list_mcp_proposals(
 pub(crate) async fn confirm_mcp_proposal(
     State(state): State<AppState>,
     auth: Option<Extension<Authenticated>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ControlApiError> {
-    Ok(success(
-        decide_proposal(&state, actor(auth), id, true).await?,
-    ))
+    if let Some(response) = relay_config_family_write(
+        &state,
+        "POST",
+        &format!("/api/v1/filtering/mcp-proposals/{id}/confirm"),
+        json!({}),
+        auth.clone(),
+        &headers,
+    )
+    .await?
+    {
+        return Ok(response.into_response());
+    }
+    let data = decide_proposal(&state, &actor(auth), None, id, true).await?;
+    Ok(success(data).into_response())
 }
 
 /// `POST /api/v1/filtering/mcp-proposals/{id}/reject`: the owner declines.
 pub(crate) async fn reject_mcp_proposal(
     State(state): State<AppState>,
     auth: Option<Extension<Authenticated>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ControlApiError> {
-    Ok(success(
-        decide_proposal(&state, actor(auth), id, false).await?,
-    ))
+    if let Some(response) = relay_config_family_write(
+        &state,
+        "POST",
+        &format!("/api/v1/filtering/mcp-proposals/{id}/reject"),
+        json!({}),
+        auth.clone(),
+        &headers,
+    )
+    .await?
+    {
+        return Ok(response.into_response());
+    }
+    let data = decide_proposal(&state, &actor(auth), None, id, false).await?;
+    Ok(success(data).into_response())
 }
 
-async fn decide_proposal(
+/// Accepts or declines a proposal.
+///
+/// `if_match` is set only for a relayed write, which may have been queued
+/// offline and must then conflict; the direct route never read `If-Match`. The
+/// custom-rule writes below do the same.
+pub(crate) async fn decide_proposal(
     state: &AppState,
-    actor: crate::config_apply::ConfigActor,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
     id: String,
     confirm: bool,
 ) -> Result<Value, ControlApiError> {
@@ -233,7 +266,7 @@ async fn decide_proposal(
     let slot = std::sync::Arc::clone(&decided);
     let proposal_id = id.clone();
     let version = service(state)?
-        .mutate_audited(&actor, action, None, move |snapshot| {
+        .mutate_audited(actor, action, if_match, None, move |snapshot| {
             let (set_id, proposal) = take_proposal(snapshot, &proposal_id, now)?;
             let domain = proposal
                 .get("domain")
@@ -275,7 +308,7 @@ async fn decide_proposal(
 // ---------------------------------------------------------------------------
 
 /// Body of `POST /api/v1/filtering/custom-rules`.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CustomRuleBody {
     domain: String,
@@ -289,7 +322,7 @@ pub(crate) struct CustomRuleBody {
 }
 
 /// Body of `DELETE /api/v1/filtering/custom-rules`.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemoveRuleBody {
     domain: String,
@@ -695,15 +728,38 @@ pub(crate) async fn resume_filter_set(
 pub(crate) async fn add_custom_rule(
     State(state): State<AppState>,
     auth: Option<Extension<Authenticated>>,
+    headers: HeaderMap,
     body: Result<Json<CustomRuleBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
     let body = json_body(body, "mcp.invalid_input")?;
-    let actor = actor(auth);
+    if let Some(response) = relay_config_family_write(
+        &state,
+        "POST",
+        "/api/v1/filtering/custom-rules",
+        json!(body),
+        auth.clone(),
+        &headers,
+    )
+    .await?
+    {
+        return Ok(response.into_response());
+    }
+    let data = add_rule(&state, &actor(auth), None, body).await?;
+    Ok(success(data).into_response())
+}
+
+/// Adds a custom block rule.
+pub(crate) async fn add_rule(
+    state: &AppState,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    body: CustomRuleBody,
+) -> Result<Value, ControlApiError> {
     let (domain, rule_text) = canonical_block_rule(&body.domain, body.include_subdomains)?;
-    let service = service(&state)?;
+    let service = service(state)?;
     let snapshot = stored_snapshot(service).await?;
     reject_protected(
-        &protected_for(&state, &snapshot)?,
+        &protected_for(state, &snapshot)?,
         domain.as_str(),
         body.include_subdomains,
     )?;
@@ -746,7 +802,7 @@ pub(crate) async fn add_custom_rule(
     let domain_for_mutation = domain.clone();
     let rule_id_for_mutation = rule_id.clone();
     let version = service
-        .mutate_audited(&actor, "mcp.add_rule", None, move |snapshot| {
+        .mutate_audited(actor, "mcp.add_rule", if_match, None, move |snapshot| {
             add_rule_to_snapshot(
                 snapshot,
                 &set_for_mutation,
@@ -768,7 +824,7 @@ pub(crate) async fn add_custom_rule(
         .ok_or_else(|| ControlApiError::Internal {
             message: "custom-rule mutation made no change".to_owned(),
         })?;
-    Ok(success(json!({
+    Ok(json!({
         "rule_text": rule_text,
         "domain": domain.as_str(),
         "include_subdomains": include,
@@ -776,36 +832,59 @@ pub(crate) async fn add_custom_rule(
         "expires_at": rfc3339(expires_at),
         "filter_set_id": set_str,
         "config_version": version,
-    })))
+    }))
 }
 
 /// `DELETE /api/v1/filtering/custom-rules`.
 pub(crate) async fn remove_custom_rule(
     State(state): State<AppState>,
     auth: Option<Extension<Authenticated>>,
+    headers: HeaderMap,
     body: Result<Json<RemoveRuleBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
     let body = json_body(body, "mcp.invalid_input")?;
-    let actor = actor(auth);
+    if let Some(response) = relay_config_family_write(
+        &state,
+        "DELETE",
+        "/api/v1/filtering/custom-rules",
+        json!(body),
+        auth.clone(),
+        &headers,
+    )
+    .await?
+    {
+        return Ok(response.into_response());
+    }
+    let data = remove_rule(&state, &actor(auth), None, body).await?;
+    Ok(success(data).into_response())
+}
+
+/// Removes the custom block rule of a domain.
+pub(crate) async fn remove_rule(
+    state: &AppState,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    body: RemoveRuleBody,
+) -> Result<Value, ControlApiError> {
     let domain = DomainName::parse(&body.domain).map_err(|_| {
         mcp_backend::mcp_error("filter_name.invalid_char", json!({ "domain": body.domain }))
     })?;
     let set = parse_set(body.filter_set_id.as_deref())?;
     let set_str = set.as_str().to_owned();
-    let service = service(&state)?;
+    let service = service(state)?;
     let snapshot = stored_snapshot(service).await?;
-    let protected = protected_for(&state, &snapshot)?;
+    let protected = protected_for(state, &snapshot)?;
     let version = service
-        .mutate(&actor, "mcp.remove_rule", |snapshot| {
+        .mutate(actor, "mcp.remove_rule", if_match, |snapshot| {
             remove_rule_from_snapshot(snapshot, &set, &domain, &protected)
         })
         .await?;
     let removed = version.is_some();
 
-    Ok(success(json!({
+    Ok(json!({
         "removed": removed,
         "domain": domain.as_str(),
         "filter_set_id": set_str,
         "config_version": version,
-    })))
+    }))
 }

@@ -4,7 +4,8 @@
 //! in the fixed order `filtering → resolver → clients → policy → listeners → tls`, and
 //! only stores a new `config_versions` row after every apply succeeded. A
 //! failure re-applies the previously active snapshot for the modules that were
-//! already touched, then returns the failing module's stable code unchanged.
+//! already touched, then returns the failing module's stable code unchanged. A
+//! list refresh or store that fails after the apply does the same for all of it.
 //!
 //! Persisting after apply (rather than persisting first and marking the row
 //! failed) means a version that failed to apply can never become the current
@@ -16,16 +17,19 @@
 //! empty array deletes them; any unknown field is rejected instead of being
 //! silently dropped.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::{Map, Value, json};
 
-use crate::audit::{Audit, ConfigChangeRecord};
+use crate::audit::{Audit, ConfigChangeRecord, redact};
 use crate::config::IpTruncate;
 use crate::config_validate::{
     check_if_match, diff_snapshots, empty_snapshot, merge_mcp_rules, validate_cross_module,
 };
 pub(crate) use crate::config_validate::{list_source_path_is_safe, list_source_url_is_safe};
 use crate::error::ControlApiError;
-use crate::filter_apply::refresh_filter_lists_after_config;
+use crate::filter_apply::{LIST_TOO_LARGE, refresh_filter_lists_after_config};
 use crate::modules::ModuleAppliers;
 use crate::storage::ConfigStore;
 
@@ -119,18 +123,32 @@ pub(crate) struct Validation {
 enum ApplyStoreMode {
     /// Auto-increment; optionally refresh remote lists before store.
     Bump { refresh_lists: bool },
+    /// Auto-increment and commit this audit row in the same transaction.
+    Audited(MutationAudit),
     /// Adopt the master's version; refresh is deferred to the filtering scheduler.
     Adopt(i64),
 }
 
+/// The stored version and snapshot, read under the apply lock this holds.
+pub(crate) struct Locked {
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    pub(crate) version: Option<i64>,
+    snapshot: Option<Value>,
+}
+
 /// The atomic config service shared by every config route.
+///
+/// Clones share the store, the engines and the apply lock.
+#[derive(Clone)]
 pub struct ConfigService {
     store: ConfigStore,
     audit: Audit,
     modules: ModuleAppliers,
     node_id: String,
-    apply_lock: tokio::sync::Mutex<()>,
+    apply_lock: Arc<tokio::sync::Mutex<()>>,
     changes: tokio::sync::watch::Sender<Option<i64>>,
+    /// Set on a cluster sub-node: only the master's snapshots may be stored.
+    sub_node: Arc<AtomicBool>,
 }
 
 impl ConfigService {
@@ -146,9 +164,26 @@ impl ConfigService {
             audit,
             modules,
             node_id: node_id.into(),
-            apply_lock: tokio::sync::Mutex::new(()),
+            apply_lock: Arc::default(),
             changes: tokio::sync::watch::channel(None).0,
+            sub_node: Arc::default(),
         }
+    }
+
+    /// Rejects every local write from now on when this process is a sub-node.
+    pub(crate) fn set_sub_node(&self, sub_node: bool) {
+        self.sub_node.store(sub_node, Ordering::Relaxed);
+    }
+
+    /// Takes the apply lock and reads the stored version it protects.
+    pub(crate) async fn lock(&self) -> Result<Locked, ControlApiError> {
+        let guard = Arc::clone(&self.apply_lock).lock_owned().await;
+        let (version, snapshot) = self.current().await?;
+        Ok(Locked {
+            guard,
+            version,
+            snapshot,
+        })
     }
 
     /// Subscribes to successful config-version changes.
@@ -221,20 +256,18 @@ impl ConfigService {
     /// (bootstrap seed, GA28). Returns the new version, or `None` when a config
     /// already exists and the bootstrap values are ignored.
     ///
-    /// Called once at startup, before the listeners serve, so the check and the
-    /// first write need no lock against a concurrent writer.
+    /// Called once at startup, never on a sub-node.
     pub async fn seed_if_empty(&self, snapshot: Value) -> Result<Option<i64>, ControlApiError> {
-        if self.store.current().await?.is_some() {
+        let locked = self.lock().await?;
+        if locked.version.is_some() {
             return Ok(None);
         }
-        let _guard = self.apply_lock.lock().await;
         let snapshot = merge_mcp_rules(snapshot, None)?;
         self.commit(
             &ConfigActor::local(),
             "config.write",
-            None,
-            None,
-            &snapshot,
+            locked,
+            snapshot,
             ApplyStoreMode::Bump {
                 refresh_lists: false,
             },
@@ -276,22 +309,49 @@ impl ConfigService {
         actor: &ConfigActor,
         if_match: Option<&str>,
     ) -> Result<i64, ControlApiError> {
-        let _guard = self.apply_lock.lock().await;
-        let previous_version = self.store.current().await?;
-        check_if_match(if_match, previous_version)?;
-        let previous = match previous_version {
-            Some(version) => self.store.load(version).await?,
-            None => None,
-        };
+        self.edit(actor, if_match, |snapshot| {
+            *snapshot = body;
+            Ok(())
+        })
+        .await
+        .map(|(version, ())| version)
+    }
 
-        let snapshot = match merge_mcp_rules(body, previous.as_ref()) {
+    /// Edits the stored snapshot (the empty sections on a fresh install) and
+    /// writes it like [`Self::replace`], all under the apply lock, so
+    /// concurrent edits cannot erase one another.
+    ///
+    /// Returns the new version and what `edit` returned. An error from `edit`
+    /// is returned as is: nothing changed, so nothing is audited.
+    pub(crate) async fn edit<T>(
+        &self,
+        actor: &ConfigActor,
+        if_match: Option<&str>,
+        edit: impl FnOnce(&mut Value) -> Result<T, ControlApiError>,
+    ) -> Result<(i64, T), ControlApiError> {
+        self.edit_locked(self.lock().await?, actor, if_match, edit)
+            .await
+    }
+
+    /// [`Self::edit`] for a caller that already holds the lock.
+    pub(crate) async fn edit_locked<T>(
+        &self,
+        locked: Locked,
+        actor: &ConfigActor,
+        if_match: Option<&str>,
+        edit: impl FnOnce(&mut Value) -> Result<T, ControlApiError>,
+    ) -> Result<(i64, T), ControlApiError> {
+        let mut body = locked.snapshot.clone().unwrap_or_else(empty_snapshot);
+        let edited = edit(&mut body)?;
+        check_if_match(if_match, locked.version)?;
+        let snapshot = match merge_mcp_rules(body, locked.snapshot.as_ref()) {
             Ok(snapshot) => snapshot,
             Err(err) => {
                 self.record(
                     actor,
                     "config.write",
-                    previous_version,
-                    previous.as_ref(),
+                    locked.version,
+                    locked.snapshot.as_ref(),
                     None,
                     "error",
                     Some(err.code()),
@@ -303,21 +363,23 @@ impl ConfigService {
         // Remote list refresh is only needed when list sources/enablement change
         // (GF2). Custom-rule / set edits reuse cached bodies; the scheduler and
         // explicit "update now" cover freshness.
-        self.commit(
-            actor,
-            "config.write",
-            previous_version,
-            previous.as_ref(),
-            &snapshot,
-            ApplyStoreMode::Bump {
-                refresh_lists: remote_lists_need_refresh(previous.as_ref(), &snapshot),
-            },
-        )
-        .await
+        let refresh_lists = remote_lists_need_refresh(locked.snapshot.as_ref(), &snapshot);
+        let version = self
+            .commit(
+                actor,
+                "config.write",
+                locked,
+                snapshot,
+                ApplyStoreMode::Bump { refresh_lists },
+            )
+            .await?;
+        Ok((version, edited))
     }
 
     /// Applies a full snapshot pushed by the cluster master and adopts its
     /// `config_version` verbatim (no local bump).
+    ///
+    /// The master wins: local versions at or above the pushed one are replaced.
     ///
     /// Takes the same validate → apply → store path as [`Self::replace`] under
     /// the same serial apply lock, including re-applying the previous snapshot
@@ -330,26 +392,20 @@ impl ConfigService {
         snapshot: Value,
         version: i64,
     ) -> Result<i64, ControlApiError> {
-        let _guard = self.apply_lock.lock().await;
-        let previous_version = self.store.current().await?;
-        // A lost ack makes the master redeliver the same version after the
-        // sub-node has already stored it. Re-inserting would hit the
-        // `config_versions` primary key; the snapshot is already applied, so
-        // the redelivery is a successful no-op.
-        if previous_version == Some(version) {
+        let locked = self.lock().await?;
+        // A lost ack or a reconnect makes the master redeliver what the
+        // sub-node already stored: a successful no-op. The version number alone
+        // does not prove that, because a node that once stored its own write
+        // holds different content under the master's number.
+        if locked.version == Some(version) && locked.snapshot.as_ref() == Some(&redact(&snapshot)) {
             return Ok(version);
         }
-        let previous = match previous_version {
-            Some(previous) => self.store.load(previous).await?,
-            None => None,
-        };
         let applied = self
             .commit(
                 &ConfigActor::local(),
                 "cluster.config.apply",
-                previous_version,
-                previous.as_ref(),
-                &snapshot,
+                locked,
+                snapshot,
                 ApplyStoreMode::Adopt(version),
             )
             .await?;
@@ -376,23 +432,21 @@ impl ConfigService {
     ///
     /// `mutate` must return `Ok(false)` when it made no change; that stores no
     /// version and writes no audit entry. `Ok(true)` takes the same validate →
-    /// apply → store → audit path as [`Self::replace`].
+    /// apply → store → audit path as [`Self::replace`]. `if_match` is the raw
+    /// `If-Match` header value.
     pub async fn mutate<F>(
         &self,
         actor: &ConfigActor,
         action: &str,
+        if_match: Option<&str>,
         mutate: F,
     ) -> Result<Option<i64>, ControlApiError>
     where
         F: FnOnce(&mut Value) -> Result<bool, ControlApiError>,
     {
-        let _guard = self.apply_lock.lock().await;
-        let current_version = self.store.current().await?;
-        let previous = match current_version {
-            Some(version) => self.store.load(version).await?,
-            None => None,
-        };
-        let mut snapshot = previous.clone().unwrap_or_else(empty_snapshot);
+        let locked = self.lock().await?;
+        check_if_match(if_match, locked.version)?;
+        let mut snapshot = locked.snapshot.clone().unwrap_or_else(empty_snapshot);
         match mutate(&mut snapshot) {
             Ok(true) => {}
             Ok(false) => return Ok(None),
@@ -400,8 +454,8 @@ impl ConfigService {
                 self.record(
                     actor,
                     action,
-                    current_version,
-                    previous.as_ref(),
+                    locked.version,
+                    locked.snapshot.as_ref(),
                     None,
                     "error",
                     Some(err.code()),
@@ -413,9 +467,8 @@ impl ConfigService {
         self.commit(
             actor,
             action,
-            current_version,
-            previous.as_ref(),
-            &snapshot,
+            locked,
+            snapshot,
             ApplyStoreMode::Bump {
                 refresh_lists: false,
             },
@@ -438,26 +491,23 @@ impl ConfigService {
         &self,
         actor: &ConfigActor,
         action: &str,
+        if_match: Option<&str>,
         fallback_after: Option<Value>,
         mutate: F,
     ) -> Result<Option<i64>, ControlApiError>
     where
         F: FnOnce(&mut Value) -> Result<Option<MutationAudit>, ControlApiError>,
     {
-        let _guard = self.apply_lock.lock().await;
-        let current_version = self.store.current().await?;
-        let previous = match current_version {
-            Some(version) => self.store.load(version).await?,
-            None => None,
-        };
-        let mut snapshot = previous.clone().unwrap_or_else(empty_snapshot);
+        let locked = self.lock().await?;
+        check_if_match(if_match, locked.version)?;
+        let mut snapshot = locked.snapshot.clone().unwrap_or_else(empty_snapshot);
         let audit = match mutate(&mut snapshot) {
             Ok(Some(audit)) => audit,
             Ok(None) => {
                 self.record(
                     actor,
                     action,
-                    current_version,
+                    locked.version,
                     None,
                     fallback_after.as_ref(),
                     "ok",
@@ -470,7 +520,7 @@ impl ConfigService {
                 self.record(
                     actor,
                     action,
-                    current_version,
+                    locked.version,
                     None,
                     fallback_after.as_ref(),
                     "error",
@@ -480,127 +530,180 @@ impl ConfigService {
                 return Err(err);
             }
         };
-        let change = ConfigChangeRecord {
-            node_id: actor.audit_node_id(&self.node_id).to_owned(),
-            actor_id: actor.actor_id.clone(),
-            actor_type: actor.actor_type.clone(),
-            action: action.to_owned(),
-            config_version: None,
-            before: audit.before.clone(),
-            after: Some(audit.after.clone()),
-            result: "ok".to_owned(),
-            error_code: None,
-        };
-        if let Err(err) = self.validate_and_apply(&snapshot, previous.as_ref()).await {
-            self.record(
-                actor,
-                action,
-                current_version,
-                change.before.as_ref(),
-                change.after.as_ref(),
-                "error",
-                Some(err.code()),
-            )
-            .await;
-            return Err(err);
-        }
         // No remote-list refresh: these mutations (rules, pause, allows) leave
         // the list config untouched, so a refetch would only add latency.
-        match self.store.store_with_audit(&snapshot, change.clone()).await {
-            Ok(version) => {
-                self.notify_change(version);
-                Ok(Some(version))
-            }
-            Err(err) => {
-                self.record(
-                    actor,
-                    action,
-                    current_version,
-                    change.before.as_ref(),
-                    change.after.as_ref(),
-                    "error",
-                    Some(err.code()),
-                )
-                .await;
-                Err(err)
-            }
-        }
+        self.commit(
+            actor,
+            action,
+            locked,
+            snapshot,
+            ApplyStoreMode::Audited(audit),
+        )
+        .await
+        .map(Some)
     }
 
-    /// Shared validate → apply → store → audit path used by [`Self::replace`],
-    /// [`Self::mutate`] and [`Self::apply_synced_config`].
+    /// Shared validate → apply → store → audit path of every write.
     ///
+    /// Runs in its own task, which owns the apply lock: a caller that goes away
+    /// (a disconnected HTTP client) cannot leave the engines changed without a
+    /// stored version and audit row.
     async fn commit(
         &self,
         actor: &ConfigActor,
         action: &str,
-        previous_version: Option<i64>,
-        previous: Option<&Value>,
+        locked: Locked,
+        snapshot: Value,
+        mode: ApplyStoreMode,
+    ) -> Result<i64, ControlApiError> {
+        let (service, actor, action) = (self.clone(), actor.clone(), action.to_owned());
+        tokio::spawn(async move {
+            service
+                .commit_locked(&actor, &action, locked, &snapshot, mode)
+                .await
+        })
+        .await
+        .map_err(task_error)?
+    }
+
+    async fn commit_locked(
+        &self,
+        actor: &ConfigActor,
+        action: &str,
+        locked: Locked,
         snapshot: &Value,
         mode: ApplyStoreMode,
     ) -> Result<i64, ControlApiError> {
-        match self.validate_apply_store(snapshot, previous, mode).await {
+        let Locked {
+            guard: _guard,
+            version: previous_version,
+            snapshot: previous,
+        } = locked;
+        let audit = match &mode {
+            ApplyStoreMode::Audited(audit) => Some(audit.clone()),
+            _ => None,
+        };
+        let (before, after) = match &audit {
+            Some(audit) => (audit.before.as_ref(), &audit.after),
+            None => (previous.as_ref(), snapshot),
+        };
+        let stored = self
+            .validate_apply_store(actor, action, snapshot, previous.as_ref(), mode)
+            .await;
+        match &stored {
             Ok(version) => {
-                self.record(
-                    actor,
-                    action,
-                    Some(version),
-                    previous,
-                    Some(snapshot),
-                    "ok",
-                    None,
-                )
-                .await;
+                // An audited mutation stored its row with the version.
+                if audit.is_none() {
+                    self.record(
+                        actor,
+                        action,
+                        Some(*version),
+                        before,
+                        Some(after),
+                        "ok",
+                        None,
+                    )
+                    .await;
+                }
                 tracing::info!(
                     version,
                     action,
                     actor_type = %actor.actor_type,
                     "config version applied"
                 );
-                Ok(version)
             }
             Err(err) => {
                 self.record(
                     actor,
                     action,
                     previous_version,
-                    previous,
-                    Some(snapshot),
+                    before,
+                    Some(after),
                     "error",
                     Some(err.code()),
                 )
                 .await;
-                Err(err)
             }
         }
+        stored
     }
 
     /// Validates and applies `snapshot`, then stores it as a new version.
     ///
-    /// Apply failures replay `previous` for the modules already touched; the
-    /// failing module's error is returned unchanged. An explicit `version`
-    /// stores under that version instead of auto-incrementing.
+    /// Any failure after the first module was touched puts `previous` back and
+    /// is returned unchanged.
     async fn validate_apply_store(
         &self,
+        actor: &ConfigActor,
+        action: &str,
         snapshot: &Value,
         previous: Option<&Value>,
         mode: ApplyStoreMode,
     ) -> Result<i64, ControlApiError> {
+        if self.sub_node.load(Ordering::Relaxed) && !matches!(mode, ApplyStoreMode::Adopt(_)) {
+            tracing::error!(action, "config write on a sub-node was not relayed");
+            return Err(ControlApiError::Internal {
+                message: "a sub-node must relay config writes to the master".to_owned(),
+            });
+        }
         self.validate_and_apply(snapshot, previous).await?;
-        if matches!(
+        let refresh_lists = matches!(
             mode,
             ApplyStoreMode::Bump {
                 refresh_lists: true
             }
-        ) {
-            self.refresh_filtering_lists(snapshot).await?;
+        );
+        match self
+            .refresh_and_store(actor, action, snapshot, previous, mode, refresh_lists)
+            .await
+        {
+            Ok(version) => {
+                self.notify_change(version);
+                Ok(version)
+            }
+            Err(error) => {
+                self.restore(previous, usize::MAX).await;
+                if refresh_lists {
+                    // Cached bodies are keyed by list id, so a list whose source
+                    // changed now holds the rejected one.
+                    self.spawn_list_refresh();
+                }
+                Err(error)
+            }
         }
-        let version = match mode {
-            ApplyStoreMode::Bump { .. } => self.store.store(snapshot).await?,
-            ApplyStoreMode::Adopt(version) => self.store.store_at(snapshot, version).await?,
-        };
-        self.notify_change(version);
-        Ok(version)
+    }
+
+    /// The fallible steps after a successful apply.
+    async fn refresh_and_store(
+        &self,
+        actor: &ConfigActor,
+        action: &str,
+        snapshot: &Value,
+        previous: Option<&Value>,
+        mode: ApplyStoreMode,
+        refresh_lists: bool,
+    ) -> Result<i64, ControlApiError> {
+        if refresh_lists {
+            self.refresh_filtering_lists(previous, snapshot).await?;
+        }
+        match mode {
+            ApplyStoreMode::Bump { .. } => self.store.store(snapshot).await,
+            ApplyStoreMode::Adopt(version) => self.store.store_at(snapshot, version).await,
+            ApplyStoreMode::Audited(audit) => {
+                let change = ConfigChangeRecord {
+                    node_id: actor.audit_node_id(&self.node_id).to_owned(),
+                    actor_id: actor.actor_id.clone(),
+                    actor_type: actor.actor_type.clone(),
+                    action: action.to_owned(),
+                    config_version: None,
+                    before: audit.before,
+                    after: Some(audit.after),
+                    result: "ok".to_owned(),
+                    error_code: None,
+                };
+                self.store.store_with_audit(snapshot, change).await
+            }
+        }
     }
 
     /// Validates `snapshot` and applies it to every configured module.
@@ -670,94 +773,24 @@ impl ConfigService {
         actor: &ConfigActor,
         if_match: Option<&str>,
     ) -> Result<RollbackOutcome, ControlApiError> {
-        let _guard = self.apply_lock.lock().await;
-        let current_version = self.store.current().await?;
-        check_if_match(if_match, current_version)?;
-        let previous = match current_version {
-            Some(version) => self.store.load(version).await?,
-            None => None,
-        };
-
+        let locked = self.lock().await?;
+        check_if_match(if_match, locked.version)?;
         let Some(target_version) = i64::try_from(target).ok().filter(|v| *v > 0) else {
             return Err(ControlApiError::ConfigUnknownVersion { version: target });
         };
         let Some(snapshot) = self.store.load(target_version).await? else {
             return Err(ControlApiError::ConfigUnknownVersion { version: target });
         };
-
-        if let Err(err) = validate_cross_module(&snapshot) {
-            self.record(
+        let refresh_lists = remote_lists_need_refresh(locked.snapshot.as_ref(), &snapshot);
+        let version = self
+            .commit(
                 actor,
                 "config.rollback",
-                current_version,
-                previous.as_ref(),
-                Some(&snapshot),
-                "error",
-                Some(err.code()),
+                locked,
+                snapshot,
+                ApplyStoreMode::Bump { refresh_lists },
             )
-            .await;
-            return Err(err);
-        }
-        if let Err(err) = self.validate_modules(&snapshot) {
-            self.record(
-                actor,
-                "config.rollback",
-                current_version,
-                previous.as_ref(),
-                Some(&snapshot),
-                "error",
-                Some(err.code()),
-            )
-            .await;
-            return Err(err);
-        }
-        if let Err(err) = self.apply_with_replay(&snapshot, previous.as_ref()).await {
-            self.record(
-                actor,
-                "config.rollback",
-                current_version,
-                previous.as_ref(),
-                Some(&snapshot),
-                "error",
-                Some(err.code()),
-            )
-            .await;
-            return Err(err);
-        }
-        if remote_lists_need_refresh(previous.as_ref(), &snapshot)
-            && let Err(err) = self.refresh_filtering_lists(&snapshot).await
-        {
-            self.record(
-                actor,
-                "config.rollback",
-                current_version,
-                previous.as_ref(),
-                Some(&snapshot),
-                "error",
-                Some(err.code()),
-            )
-            .await;
-            return Err(err);
-        }
-
-        let version = self.store.store(&snapshot).await?;
-        self.notify_change(version);
-        self.record(
-            actor,
-            "config.rollback",
-            Some(version),
-            previous.as_ref(),
-            Some(&snapshot),
-            "ok",
-            None,
-        )
-        .await;
-        tracing::info!(
-            version,
-            restored_from = target_version,
-            actor_type = %actor.actor_type,
-            "config version applied (rollback)"
-        );
+            .await?;
         Ok(RollbackOutcome {
             version,
             restored_from: target_version,
@@ -791,14 +824,27 @@ impl ConfigService {
     /// [`Self::seed_if_empty`], boot reconcile [`Self::apply_stored_current`],
     /// and [`Self::apply_synced_config`] skip this so startup and cluster sync
     /// stay offline-first.
-    async fn refresh_filtering_lists(&self, _snapshot: &Value) -> Result<(), ControlApiError> {
+    ///
+    /// Only an error this write caused is returned: an unchanged list whose
+    /// server is down keeps its last good body and must not block other edits.
+    async fn refresh_filtering_lists(
+        &self,
+        previous: Option<&Value>,
+        snapshot: &Value,
+    ) -> Result<(), ControlApiError> {
         let Some(engine) = self.modules.filtering_engine.as_ref() else {
             return Ok(());
         };
         let Some(config) = engine.installed_config() else {
             return Ok(());
         };
-        refresh_filter_lists_after_config(engine, &config).await
+        let max_changed = previous.and_then(|p| p.pointer("/filtering/max_list_size_mb"))
+            != snapshot.pointer("/filtering/max_list_size_mb");
+        refresh_filter_lists_after_config(engine, &config, |id, code| {
+            (max_changed && code == LIST_TOO_LARGE)
+                || filter_list_entry(previous, id) != filter_list_entry(Some(snapshot), id)
+        })
+        .await
     }
 
     /// Applies the snapshot; on failure replays `previous` up to the failed
@@ -818,9 +864,7 @@ impl ConfigService {
         }
         let (failed, mut error) = match self.apply_all(snapshot, usize::MAX).await {
             Ok(()) => {
-                self.apply_query_log_settings(snapshot);
-                self.apply_oidc_settings(snapshot).await;
-                self.apply_web_access_settings(snapshot);
+                self.apply_settings(snapshot).await;
                 return Ok(());
             }
             Err(failure) => failure,
@@ -835,15 +879,41 @@ impl ConfigService {
                 message: format!("module `{}` failed: {}", APPLY_ORDER[failed], error.code()),
             };
         }
-        if let Some(previous) = previous
-            && let Err((_, replay)) = self.apply_all(previous, failed).await
-        {
+        self.restore(previous, failed).await;
+        Err(error)
+    }
+
+    /// Re-applies the stored snapshot after a caller changed an engine and then
+    /// failed to store the change.
+    pub(crate) async fn restore_stored(&self) {
+        match self.lock().await {
+            Ok(locked) => self.restore(locked.snapshot.as_ref(), usize::MAX).await,
+            Err(error) => tracing::error!(%error, "reading the stored config snapshot failed"),
+        }
+    }
+
+    /// Puts `previous` back after a failed write: modules `0..=last`, plus the
+    /// settings outside the modules when the whole version had applied.
+    async fn restore(&self, previous: Option<&Value>, last: usize) {
+        let Some(previous) = previous else {
+            return;
+        };
+        if let Err((_, error)) = self.apply_all(previous, last).await {
             tracing::error!(
-                error = %replay,
+                %error,
                 "re-applying the previous config snapshot failed"
             );
         }
-        Err(error)
+        if last == usize::MAX {
+            self.apply_settings(previous).await;
+        }
+    }
+
+    /// Pushes the `control_api_settings` that no module owns.
+    async fn apply_settings(&self, snapshot: &Value) {
+        self.apply_query_log_settings(snapshot);
+        self.apply_oidc_settings(snapshot).await;
+        self.apply_web_access_settings(snapshot);
     }
 
     /// Pushes `control_api_settings.query_log` into the live query log and the
@@ -983,6 +1053,13 @@ impl ConfigService {
     }
 }
 
+/// A spawned write that ended without an answer (it panicked).
+pub(crate) fn task_error(error: tokio::task::JoinError) -> ControlApiError {
+    ControlApiError::Internal {
+        message: format!("config write task: {error}"),
+    }
+}
+
 /// Whether a versioned write must refresh remote filter lists (GF2).
 ///
 /// True on the first stored version (populate caches) and whenever
@@ -1000,6 +1077,15 @@ fn remote_lists_need_refresh(previous: Option<&Value>, snapshot: &Value) -> bool
     let prev_max = prev_filtering.and_then(|section| section.get("max_list_size_mb"));
     let next_max = next_filtering.and_then(|section| section.get("max_list_size_mb"));
     prev_lists != next_lists || prev_max != next_max
+}
+
+/// The `filtering.lists` entry with `id`.
+fn filter_list_entry<'a>(snapshot: Option<&'a Value>, id: &str) -> Option<&'a Value> {
+    snapshot?
+        .pointer("/filtering/lists")?
+        .as_array()?
+        .iter()
+        .find(|list| list.get("id").and_then(Value::as_str) == Some(id))
 }
 
 fn tls_changed_sub_blocks(previous: Option<&Value>, next: &Value) -> Vec<&'static str> {
@@ -1095,6 +1181,7 @@ mod tests {
             .mutate_audited(
                 &actor,
                 "mcp.add_rule",
+                None,
                 Some(json!({ "domain": "x.example.com" })),
                 |snapshot| {
                     snapshot["filtering"]["marker"] = json!(true);
@@ -1138,7 +1225,7 @@ mod tests {
         let actor = ConfigActor::new("tok", "token");
 
         let version = service
-            .mutate_audited(&actor, "mcp.add_rule", None, |snapshot| {
+            .mutate_audited(&actor, "mcp.add_rule", None, None, |snapshot| {
                 snapshot["filtering"]["marker"] = json!(true);
                 Ok(Some(MutationAudit {
                     before: None,
@@ -1409,5 +1496,191 @@ mod tests {
             Some("filtering.config.invalid")
         );
         assert_eq!(rows[0].config_version, Some(5));
+    }
+
+    /// A service whose filtering applier records what it applied.
+    async fn recording_service() -> (ConfigService, Db, Arc<Mutex<Vec<Value>>>) {
+        let clock = Arc::new(ManualClock::new(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        ));
+        let db = Db::open_in_memory(clock).await.unwrap();
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let service = ConfigService::new(
+            ConfigStore::new(db.clone()),
+            Audit::new(db.clone()),
+            ModuleAppliers {
+                filtering: Some(Arc::new(RecordingFiltering {
+                    applied: Arc::clone(&applied),
+                })),
+                web: Some(Arc::default()),
+                ..ModuleAppliers::default()
+            },
+            "node-b",
+        );
+        (service, db, applied)
+    }
+
+    #[tokio::test]
+    async fn a_failed_store_puts_the_previous_config_back() {
+        let (service, db, applied) = recording_service().await;
+        let actor = ConfigActor::local();
+        let web = service.modules.web.clone().unwrap();
+        let with_web = |marker: &str, public: bool| {
+            let mut snapshot = synced_snapshot(marker, false);
+            snapshot["control_api_settings"] =
+                json!({ "web_access": { "public_enabled": public, "allowed_cidrs": [] } });
+            snapshot
+        };
+        service
+            .replace(with_web("public", true), &actor, None)
+            .await
+            .unwrap();
+        service
+            .replace(with_web("current", false), &actor, None)
+            .await
+            .unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_config BEFORE INSERT ON config_versions
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .map_err(crate::storage::db_err)
+        })
+        .await
+        .unwrap();
+
+        for action in ["replace", "rollback", "mutate", "mutate_audited", "synced"] {
+            applied.lock().unwrap().clear();
+            let edit = |snapshot: &mut Value| *snapshot = with_web("new", true);
+            let result = match action {
+                "replace" => service
+                    .replace(with_web("new", true), &actor, None)
+                    .await
+                    .map(drop),
+                "rollback" => service.rollback(1, &actor, None).await.map(drop),
+                "mutate" => service
+                    .mutate(&actor, action, None, |snapshot| {
+                        edit(snapshot);
+                        Ok(true)
+                    })
+                    .await
+                    .map(drop),
+                "mutate_audited" => service
+                    .mutate_audited(&actor, action, None, None, |snapshot| {
+                        edit(snapshot);
+                        Ok(Some(MutationAudit {
+                            before: None,
+                            after: json!({}),
+                        }))
+                    })
+                    .await
+                    .map(drop),
+                _ => service
+                    .apply_synced_config(with_web("new", true), 9)
+                    .await
+                    .map(drop),
+            };
+            let error = result.expect_err(action);
+            assert_eq!(error.code(), "control_api.internal", "{action}");
+            {
+                let applied = applied.lock().unwrap();
+                assert_eq!(applied.len(), 2, "{action}: applied, then put back");
+                assert_eq!(applied[1]["marker"], "current", "{action}");
+            }
+            assert!(!web.public(), "{action}: web access was put back");
+            assert_eq!(service.current().await.unwrap().0, Some(2), "{action}");
+            let rows = db.audit_list(1, 0).await.unwrap();
+            assert_eq!(rows[0].result, "error", "{action} is audited");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_master_push_replaces_what_a_forked_node_stored() {
+        // The node stored versions 1 to 3 itself, then the master pushes an
+        // older number, and the same number with other content.
+        for pushed in [2, 3] {
+            let (service, _db, applied) = recording_service().await;
+            for marker in ["one", "two", "three"] {
+                service
+                    .replace(synced_snapshot(marker, false), &ConfigActor::local(), None)
+                    .await
+                    .unwrap();
+            }
+            let master = synced_snapshot("master", false);
+            service
+                .apply_synced_config(master.clone(), pushed)
+                .await
+                .unwrap();
+            assert_eq!(
+                service.current().await.unwrap(),
+                (Some(pushed), Some(master.clone()))
+            );
+            assert_eq!(
+                applied.lock().unwrap().last().unwrap()["marker"],
+                "master",
+                "the engines follow"
+            );
+            let before = applied.lock().unwrap().len();
+            service.apply_synced_config(master, pushed).await.unwrap();
+            assert_eq!(applied.lock().unwrap().len(), before, "a redelivery");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_adoption_keeps_the_local_versions() {
+        let (service, db, _) = recording_service().await;
+        for marker in ["one", "two"] {
+            service
+                .replace(synced_snapshot(marker, false), &ConfigActor::local(), None)
+                .await
+                .unwrap();
+        }
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_config BEFORE INSERT ON config_versions
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .map_err(crate::storage::db_err)
+        })
+        .await
+        .unwrap();
+        service
+            .apply_synced_config(synced_snapshot("master", false), 1)
+            .await
+            .unwrap_err();
+        let (version, snapshot) = service.current().await.unwrap();
+        assert_eq!(version, Some(2));
+        assert_eq!(snapshot.unwrap()["filtering"]["marker"], "two");
+    }
+
+    #[tokio::test]
+    async fn a_sub_node_stores_only_what_the_master_pushes() {
+        let (service, _db, applied) = recording_service().await;
+        let state = crate::AppState::new()
+            .with_config_service(Arc::new(service.clone()))
+            .with_cluster_role(dnscraft_cluster::Role::SubNode);
+        let actor = ConfigActor::local();
+        service
+            .apply_synced_config(synced_snapshot("master", false), 1)
+            .await
+            .unwrap();
+
+        let service = state.config_service().unwrap();
+        let edit = |snapshot: &mut Value| {
+            *snapshot = synced_snapshot("local", false);
+            Ok(true)
+        };
+        for result in [
+            service
+                .replace(synced_snapshot("local", false), &actor, None)
+                .await
+                .map(drop),
+            service.rollback(1, &actor, None).await.map(drop),
+            service.mutate(&actor, "test", None, edit).await.map(drop),
+        ] {
+            assert_eq!(result.unwrap_err().code(), "control_api.internal");
+        }
+        assert_eq!(service.current().await.unwrap().0, Some(1));
+        assert_eq!(applied.lock().unwrap().len(), 1, "no engine was touched");
     }
 }

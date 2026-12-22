@@ -19,7 +19,7 @@ use axum::http::header::IF_MATCH;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::api::auth::Authenticated;
 use crate::api::pagination::{Pagination, RawPagination};
@@ -119,17 +119,24 @@ pub(crate) fn json_body<T: DeserializeOwned>(
         .map_err(|rejection| module_error(code, &rejection.body_text()))
 }
 
+/// A mutable top-level section.
+pub(crate) fn section_mut<'a>(
+    snapshot: &'a mut Value,
+    section: &str,
+) -> Result<&'a mut Map<String, Value>, ControlApiError> {
+    snapshot
+        .get_mut(section)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(malformed_snapshot)
+}
+
 /// Mutable section array, creating it when absent.
 pub(crate) fn array_mut<'a>(
     snapshot: &'a mut Value,
     section: &str,
     key: &str,
 ) -> Result<&'a mut Vec<Value>, ControlApiError> {
-    let section = snapshot
-        .get_mut(section)
-        .and_then(Value::as_object_mut)
-        .ok_or_else(malformed_snapshot)?;
-    let entry = section
+    let entry = section_mut(snapshot, section)?
         .entry(key.to_owned())
         .or_insert_with(|| Value::Array(Vec::new()));
     entry.as_array_mut().ok_or_else(malformed_snapshot)
@@ -165,6 +172,28 @@ pub(crate) fn remove_by_id(items: &mut Vec<Value>, id: &str) -> Option<Value> {
         .iter()
         .position(|item| item.get("id").and_then(Value::as_str) == Some(id))?;
     Some(items.remove(index))
+}
+
+/// Deletes the entry `id` of the section array `(section, key)` and stores the
+/// result; `what` names the entry kind in the `404`.
+pub(crate) async fn delete_by_id(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    (section, key): (&str, &str),
+    what: &str,
+    id: &str,
+) -> Result<Value, ControlApiError> {
+    let (version, ()) = service
+        .edit(actor, if_match, |snapshot| {
+            remove_by_id(array_mut(snapshot, section, key)?, id)
+                .map(drop)
+                .ok_or_else(|| ControlApiError::NotFound {
+                    what: format!("{what} {id}"),
+                })
+        })
+        .await?;
+    Ok(json!({ "version": version, "deleted": true, "id": id }))
 }
 
 /// Whether `id` matches the module id charset `[a-z0-9-]{1,64}`.
@@ -451,17 +480,35 @@ pub(crate) async fn put_view(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    upsert_by_id(
-        array_mut(&mut snapshot, "policy", "views")?,
+    let data = save_view(
+        service(&state)?,
+        &actor(auth),
+        if_match(&headers),
         &id,
-        view.clone(),
-    );
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+        view,
+    )
+    .await?;
+    Ok(success(data).into_response())
+}
+
+/// Stores a validated view under `id`.
+pub(crate) async fn save_view(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    id: &str,
+    view: Value,
+) -> Result<Value, ControlApiError> {
+    let (version, _) = service
+        .edit(actor, if_match, |snapshot| {
+            Ok(upsert_by_id(
+                array_mut(snapshot, "policy", "views")?,
+                id,
+                view.clone(),
+            ))
+        })
         .await?;
-    Ok(success(json!({ "version": version, "view": view })).into_response())
+    Ok(json!({ "version": version, "view": view }))
 }
 
 /// `DELETE /api/v1/policy/views/{id}`.
@@ -478,18 +525,28 @@ pub(crate) async fn delete_view(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    check_view_unpinned(&snapshot, &id)?;
-    remove_by_id(array_mut(&mut snapshot, "policy", "views")?, &id).ok_or_else(|| {
-        ControlApiError::NotFound {
-            what: format!("view {id}"),
-        }
-    })?;
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let data = remove_view(service(&state)?, &actor(auth), if_match(&headers), &id).await?;
+    Ok(success(data).into_response())
+}
+
+/// Deletes a view that no Client ID is pinned to.
+pub(crate) async fn remove_view(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    id: &str,
+) -> Result<Value, ControlApiError> {
+    let (version, ()) = service
+        .edit(actor, if_match, |snapshot| {
+            check_view_unpinned(snapshot, id)?;
+            remove_by_id(array_mut(snapshot, "policy", "views")?, id)
+                .map(drop)
+                .ok_or_else(|| ControlApiError::NotFound {
+                    what: format!("view {id}"),
+                })
+        })
         .await?;
-    Ok(success(json!({ "version": version, "deleted": true, "id": id })).into_response())
+    Ok(json!({ "version": version, "deleted": true, "id": id }))
 }
 
 // ---------------------------------------------------------------------------
@@ -609,17 +666,35 @@ pub(crate) async fn put_profile(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    upsert_by_id(
-        array_mut(&mut snapshot, "policy", "profiles")?,
+    let data = save_profile(
+        service(&state)?,
+        &actor(auth),
+        if_match(&headers),
         &id,
-        profile.clone(),
-    );
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+        profile,
+    )
+    .await?;
+    Ok(success(data).into_response())
+}
+
+/// Stores a validated profile under `id`.
+pub(crate) async fn save_profile(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    id: &str,
+    profile: Value,
+) -> Result<Value, ControlApiError> {
+    let (version, _) = service
+        .edit(actor, if_match, |snapshot| {
+            Ok(upsert_by_id(
+                array_mut(snapshot, "policy", "profiles")?,
+                id,
+                profile.clone(),
+            ))
+        })
         .await?;
-    Ok(success(json!({ "version": version, "profile": profile })).into_response())
+    Ok(json!({ "version": version, "profile": profile }))
 }
 
 /// `DELETE /api/v1/policy/profiles/{id}`.
@@ -636,17 +711,16 @@ pub(crate) async fn delete_profile(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    remove_by_id(array_mut(&mut snapshot, "policy", "profiles")?, &id).ok_or_else(|| {
-        ControlApiError::NotFound {
-            what: format!("profile {id}"),
-        }
-    })?;
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
-        .await?;
-    Ok(success(json!({ "version": version, "deleted": true, "id": id })).into_response())
+    let data = delete_by_id(
+        service(&state)?,
+        &actor(auth),
+        if_match(&headers),
+        ("policy", "profiles"),
+        "profile",
+        &id,
+    )
+    .await?;
+    Ok(success(data).into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -673,23 +747,41 @@ pub(crate) async fn put_pause(
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
     let pause = json_body(body, "policy.config.invalid")?;
+    if let Some(response) = relay_config_family_write(
+        &state,
+        "PUT",
+        "/api/v1/policy/pause",
+        pause.clone(),
+        auth.clone(),
+        &headers,
+    )
+    .await?
+    {
+        return Ok(response.into_response());
+    }
+    let data = save_pause(service(&state)?, &actor(auth), if_match(&headers), pause).await?;
+    Ok(success(data).into_response())
+}
+
+/// Stores the pause state object.
+pub(crate) async fn save_pause(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    pause: Value,
+) -> Result<Value, ControlApiError> {
     if !pause.is_object() {
         return Err(module_error(
             "policy.config.invalid",
             "pause state must be a JSON object",
         ));
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    let policy = snapshot
-        .get_mut("policy")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(malformed_snapshot)?;
-    policy.insert("pause".to_owned(), pause.clone());
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let (version, _) = service
+        .edit(actor, if_match, |snapshot| {
+            Ok(section_mut(snapshot, "policy")?.insert("pause".to_owned(), pause.clone()))
+        })
         .await?;
-    Ok(success(json!({ "version": version, "pause": pause })))
+    Ok(json!({ "version": version, "pause": pause }))
 }
 
 /// `DELETE /api/v1/policy/pause`.
@@ -698,17 +790,34 @@ pub(crate) async fn delete_pause(
     auth: Option<Extension<Authenticated>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ControlApiError> {
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    let policy = snapshot
-        .get_mut("policy")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(malformed_snapshot)?;
-    let removed = policy.remove("pause").is_some();
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    if let Some(response) = relay_config_family_write(
+        &state,
+        "DELETE",
+        "/api/v1/policy/pause",
+        json!({}),
+        auth.clone(),
+        &headers,
+    )
+    .await?
+    {
+        return Ok(response.into_response());
+    }
+    let data = clear_pause(service(&state)?, &actor(auth), if_match(&headers)).await?;
+    Ok(success(data).into_response())
+}
+
+/// Removes the pause state.
+pub(crate) async fn clear_pause(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+) -> Result<Value, ControlApiError> {
+    let (version, removed) = service
+        .edit(actor, if_match, |snapshot| {
+            Ok(section_mut(snapshot, "policy")?.remove("pause").is_some())
+        })
         .await?;
-    Ok(success(json!({ "version": version, "deleted": removed })))
+    Ok(json!({ "version": version, "deleted": removed }))
 }
 
 /// Finds an entry by `id`, returning `404` when absent.

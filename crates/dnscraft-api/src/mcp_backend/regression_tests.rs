@@ -392,10 +392,15 @@ async fn config_backend() -> (Arc<dyn McpBackend>, Db) {
         "node-a",
     ));
     service
-        .mutate(&ConfigActor::new("seed", "system"), "test.seed", |value| {
-            *value = json!({ "filtering": { "sets": [{ "id": "default", "services": [] }] } });
-            Ok(true)
-        })
+        .mutate(
+            &ConfigActor::new("seed", "system"),
+            "test.seed",
+            None,
+            |value| {
+                *value = json!({ "filtering": { "sets": [{ "id": "default", "services": [] }] } });
+                Ok(true)
+            },
+        )
         .await
         .expect("seed config");
     let catalog = dnscraft_filtering::ServiceCatalog::parse(

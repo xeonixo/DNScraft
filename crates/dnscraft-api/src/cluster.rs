@@ -51,18 +51,29 @@ use dnscraft_common::secret::Secret;
 use dnscraft_tls::TlsEngine;
 
 use crate::api::auth::{AuthSnapshot, AuthState, Scope, authorize, requirement};
-use crate::api::clients_routes::{ManualEntryBody, name as manual_name, reject_conflict};
+use crate::api::clients_routes::{ManualEntryBody, add_manual, remove_manual, save_manual};
 use crate::api::config_routes::{
-    ProfileBody, ViewBody, array_mut, module_error, remove_by_id, stored_snapshot, upsert_by_id,
+    ProfileBody, ViewBody, clear_pause, delete_by_id, module_error, remove_view, save_pause,
+    save_profile, save_view,
 };
-use crate::api::filter_routes::{FilterListBody, FilterSetBody};
-use crate::api::listener_routes::ListenerBody;
+use crate::api::domain_zones_routes::{ZoneChange, change_zones};
+use crate::api::filter_routes::{
+    FilterListBody, FilterSetBody, ServiceToggleBody, save_filter_list, save_filter_set,
+    set_service,
+};
+use crate::api::listener_routes::{ListenerBody, save_listener};
+use crate::api::mcp_endpoints::{
+    CustomRuleBody, RemoveRuleBody, add_rule, decide_proposal, remove_rule,
+};
+use crate::api::notifications_routes::save_notifications;
 use crate::api::policy_routes::{
-    ClientIdBody, RecordBody, RecordKey, check_view_unpinned, delete_policy_record,
-    parse_client_patch, register_client_id, revoke_client_id, update_client_id,
-    upsert_policy_record,
+    ClientIdBody, RecordBody, RecordKey, add_client_id, parse_client_patch, patch_client_id,
+    remove_client_id, remove_record, save_record,
 };
-use crate::api::tls_routes::validate_tls;
+use crate::api::system_routes::{
+    BackupSettingsBody, WebAccessBody, save_backup_settings, save_web_access,
+};
+use crate::api::tls_routes::{clear_tls, save_tls};
 use crate::cluster_status::{ClusterStatus, ClusterStatusHandle};
 use crate::config_apply::{ConfigActor, ConfigService};
 use crate::error::ControlApiError;
@@ -396,25 +407,41 @@ impl AuthSnapshotSource for StateAuthSnapshotSource {
 /// by SPEC-cluster § Security considerations and contained by revocation. The
 /// executor still enforces the claimed scope and audits the write with the
 /// originating `node_id`.
+#[derive(Clone)]
 pub struct ConfigWriteExecutor {
     service: Arc<ConfigService>,
+    /// What the canonical handlers need besides the config service.
+    state: AppState,
     clock: Arc<dyn Clock>,
     /// Durable answers (`relay_responses`), so a retry that spans a master
     /// restart returns the stored answer instead of applying again.
     store: Option<ClusterStore>,
     // In-memory fallback when no store is given (tests and standalone helpers).
-    idempotency: Mutex<HashMap<String, (RelayResponse, SystemTime)>>,
+    idempotency: Arc<Mutex<HashMap<String, (RelayResponse, SystemTime)>>>,
+    /// Held across check, run and remember, so a redelivery that overlaps the
+    /// first delivery waits for its answer.
+    // ponytail: one lock for all nodes; config writes are serialized anyway.
+    running: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ConfigWriteExecutor {
     /// Wraps the master's config service with an in-memory answer cache.
     pub fn new(service: Arc<ConfigService>, clock: Arc<dyn Clock>) -> Self {
         Self {
+            state: AppState::new().with_config_service(Arc::clone(&service)),
             service,
             clock,
             store: None,
-            idempotency: Mutex::new(HashMap::new()),
+            idempotency: Arc::default(),
+            running: Arc::default(),
         }
+    }
+
+    /// Runs relayed writes against the master's full state (service catalog,
+    /// TLS engine, auth, database) instead of the config service alone.
+    pub(crate) fn with_state(mut self, state: AppState) -> Self {
+        self.state = state;
+        self
     }
 
     /// Wraps the master's config service and keeps answers in `store`, so
@@ -506,7 +533,7 @@ impl ConfigWriteExecutor {
                 .service
                 .replace(body, &config_actor, if_match)
                 .await
-                .map(|version| json!({ "data": { "version": version } })),
+                .map(|version| json!({ "version": version })),
             ("POST", _) if rollback_version(path).is_some() => {
                 let target = rollback_version(path).unwrap_or(0);
                 self.service
@@ -514,10 +541,8 @@ impl ConfigWriteExecutor {
                     .await
                     .map(|outcome| {
                         json!({
-                            "data": {
-                                "version": outcome.version,
-                                "restored_from": outcome.restored_from,
-                            }
+                            "version": outcome.version,
+                            "restored_from": outcome.restored_from,
                         })
                     })
             }
@@ -527,18 +552,20 @@ impl ConfigWriteExecutor {
             }
         };
         match result {
-            Ok(body) => RelayResponse { status: 200, body },
+            Ok(data) => RelayResponse {
+                status: 200,
+                body: json!({ "data": data }),
+            },
             Err(error) => error_response(error),
         }
     }
 
     /// Dispatches a config-family write other than the full replace/rollback.
     ///
-    /// Mirrors the canonical route handler: load the stored snapshot, apply the
-    /// same validated mutation, then run the shared atomic replace path
-    /// (validate → apply → store → audit). Routes that are not config writes
-    /// (auth, TLS engine actions, runtime commands, reads) remain unmapped and
-    /// return `control_api.not_found`.
+    /// Every arm runs the function behind the canonical route handler, so both
+    /// answer alike. Routes that are not config writes (auth, TLS engine
+    /// actions, runtime commands, reads) remain unmapped and return
+    /// `control_api.not_found`.
     async fn module_write(
         &self,
         method: &str,
@@ -547,238 +574,120 @@ impl ConfigWriteExecutor {
         actor: &ConfigActor,
         if_match: Option<&str>,
     ) -> Result<Value, ControlApiError> {
-        if path == "/api/v1/filter-sets" {
-            return match method {
-                "POST" | "PUT" => {
-                    let set = parse_body::<FilterSetBody>(body, "filtering.config.invalid")?
-                        .into_json()?;
-                    let id = required_str(&set, "id", "filtering.config.invalid")?;
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    let replaced = upsert_by_id(
-                        array_mut(&mut snapshot, "filtering", "sets")?,
-                        &id,
-                        set.clone(),
-                    );
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({
-                        "data": {
-                            "version": version,
-                            "filter_set": set,
-                            "created": !replaced,
-                        }
-                    }))
-                }
-                "DELETE" => {
-                    let id = required_str(&body, "id", "filtering.config.invalid")?;
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    remove_by_id(array_mut(&mut snapshot, "filtering", "sets")?, &id).ok_or_else(
-                        || ControlApiError::NotFound {
-                            what: format!("filter set {id}"),
-                        },
-                    )?;
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({
-                        "data": { "version": version, "deleted": true, "id": id }
-                    }))
-                }
-                _ => Err(method_not_allowed(method, path)),
-            };
+        let service = self.service.as_ref();
+        let state = &self.state;
+        match (method, path) {
+            ("POST" | "PUT", "/api/v1/filter-sets") => {
+                let set =
+                    parse_body::<FilterSetBody>(body, "filtering.config.invalid")?.into_json()?;
+                save_filter_set(service, actor, if_match, set).await
+            }
+            ("DELETE", "/api/v1/filter-sets") => {
+                let id = required_str(&body, "id", "filtering.config.invalid")?;
+                let entry = ("filtering", "sets");
+                delete_by_id(service, actor, if_match, entry, "filter set", &id).await
+            }
+            ("POST" | "PUT", "/api/v1/filter-lists") => {
+                let list =
+                    parse_body::<FilterListBody>(body, "filtering.config.invalid")?.into_json()?;
+                save_filter_list(service, actor, if_match, list).await
+            }
+            ("DELETE", "/api/v1/filter-lists") => {
+                let id = required_str(&body, "id", "filtering.config.invalid")?;
+                let entry = ("filtering", "lists");
+                delete_by_id(service, actor, if_match, entry, "filter list", &id).await
+            }
+            ("POST" | "PUT", "/api/v1/listeners") => {
+                let listener =
+                    parse_body::<ListenerBody>(body, "listeners.config.invalid")?.into_json()?;
+                save_listener(service, actor, if_match, listener).await
+            }
+            ("DELETE", "/api/v1/listeners") => {
+                let id = required_str(&body, "id", "listeners.config.invalid")?;
+                let entry = ("listeners", "listeners");
+                delete_by_id(service, actor, if_match, entry, "listener", &id).await
+            }
+            ("POST" | "PUT", "/api/v1/tls") => save_tls(service, actor, if_match, body).await,
+            ("DELETE", "/api/v1/tls") => clear_tls(service, actor, if_match).await,
+            ("POST", "/api/v1/clients/manual") => {
+                let entry =
+                    parse_body::<ManualEntryBody>(body, "clients.config.invalid")?.into_json()?;
+                add_manual(service, actor, if_match, entry).await
+            }
+            ("PUT", "/api/v1/clients/manual") => {
+                let entry =
+                    parse_body::<ManualEntryBody>(body, "clients.config.invalid")?.into_json()?;
+                save_manual(service, actor, if_match, entry).await
+            }
+            ("DELETE", "/api/v1/clients/manual") => {
+                let name = required_str(&body, "name", "clients.config.invalid")?;
+                remove_manual(service, actor, if_match, &name).await
+            }
+            ("POST" | "PUT", "/api/v1/policy/records") => {
+                let body = parse_body::<RecordBody>(body, "policy.config.invalid")?;
+                save_record(service, actor, if_match, body).await
+            }
+            ("DELETE", "/api/v1/policy/records") => {
+                let key = parse_body::<RecordKey>(body, "policy.config.invalid")?;
+                remove_record(service, actor, if_match, key).await
+            }
+            ("POST", "/api/v1/policy/client-ids") => {
+                let body = parse_body::<ClientIdBody>(body, "policy.config.invalid")?;
+                add_client_id(service, actor, if_match, body).await
+            }
+            ("POST" | "PUT", "/api/v1/policy/pause") => {
+                save_pause(service, actor, if_match, body).await
+            }
+            ("DELETE", "/api/v1/policy/pause") => clear_pause(service, actor, if_match).await,
+            ("PUT", "/api/v1/notifications") => {
+                save_notifications(state, actor, if_match, body).await
+            }
+            ("PUT", "/api/v1/web-access") => {
+                let body = parse_body::<WebAccessBody>(body, "control_api.web_access.invalid")?;
+                save_web_access(state, actor, if_match, body).await
+            }
+            ("PUT", "/api/v1/backups/settings") => {
+                let body = parse_body::<BackupSettingsBody>(body, "control_api.backups.invalid")?;
+                save_backup_settings(state, actor, if_match, body).await
+            }
+            ("POST", "/api/v1/filtering/custom-rules") => {
+                let body = parse_body::<CustomRuleBody>(body, "mcp.invalid_input")?;
+                add_rule(state, actor, if_match, body).await
+            }
+            ("DELETE", "/api/v1/filtering/custom-rules") => {
+                let body = parse_body::<RemoveRuleBody>(body, "mcp.invalid_input")?;
+                remove_rule(state, actor, if_match, body).await
+            }
+            ("POST", "/api/v1/domain-zones/attach") => {
+                let change = ZoneChange::Attach {
+                    name: required_str(&body, "name", "tls.config.invalid")?,
+                    zone_id: body["zone_id"].as_str().map(str::to_owned),
+                };
+                change_zones(state, actor, if_match, change).await
+            }
+            _ => self.entry_write(method, path, body, actor, if_match).await,
         }
-        if path == "/api/v1/filter-lists" {
-            return match method {
-                "POST" | "PUT" => {
-                    let list = parse_body::<FilterListBody>(body, "filtering.config.invalid")?
-                        .into_json()?;
-                    let id = required_str(&list, "id", "filtering.config.invalid")?;
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    let replaced = upsert_by_id(
-                        array_mut(&mut snapshot, "filtering", "lists")?,
-                        &id,
-                        list.clone(),
-                    );
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({
-                        "data": {
-                            "version": version,
-                            "filter_list": list,
-                            "created": !replaced,
-                        }
-                    }))
-                }
-                "DELETE" => {
-                    let id = required_str(&body, "id", "filtering.config.invalid")?;
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    remove_by_id(array_mut(&mut snapshot, "filtering", "lists")?, &id).ok_or_else(
-                        || ControlApiError::NotFound {
-                            what: format!("filter list {id}"),
-                        },
-                    )?;
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({
-                        "data": { "version": version, "deleted": true, "id": id }
-                    }))
-                }
-                _ => Err(method_not_allowed(method, path)),
-            };
-        }
-        if path == "/api/v1/listeners" {
-            return match method {
-                "POST" | "PUT" => {
-                    let listener = parse_body::<ListenerBody>(body, "listeners.config.invalid")?
-                        .into_json()?;
-                    let id = required_str(&listener, "id", "listeners.config.invalid")?;
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    let replaced = upsert_by_id(
-                        array_mut(&mut snapshot, "listeners", "listeners")?,
-                        &id,
-                        listener.clone(),
-                    );
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({
-                        "data": {
-                            "version": version,
-                            "listener": listener,
-                            "created": !replaced,
-                        }
-                    }))
-                }
-                "DELETE" => {
-                    let id = required_str(&body, "id", "listeners.config.invalid")?;
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    remove_by_id(array_mut(&mut snapshot, "listeners", "listeners")?, &id)
-                        .ok_or_else(|| ControlApiError::NotFound {
-                            what: format!("listener {id}"),
-                        })?;
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({
-                        "data": { "version": version, "deleted": true, "id": id }
-                    }))
-                }
-                _ => Err(method_not_allowed(method, path)),
-            };
-        }
-        if path == "/api/v1/tls" {
-            return match method {
-                "POST" | "PUT" => {
-                    let tls = body;
-                    validate_tls(&tls)?;
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    let section = snapshot
-                        .get_mut("tls")
-                        .and_then(Value::as_object_mut)
-                        .ok_or_else(malformed_snapshot)?;
-                    *section = tls.as_object().cloned().unwrap_or_default();
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({ "data": { "version": version, "tls": tls } }))
-                }
-                "DELETE" => {
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    let section = snapshot
-                        .get_mut("tls")
-                        .and_then(Value::as_object_mut)
-                        .ok_or_else(malformed_snapshot)?;
-                    let removed = !section.is_empty();
-                    section.clear();
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({ "data": { "version": version, "deleted": removed } }))
-                }
-                _ => Err(method_not_allowed(method, path)),
-            };
-        }
-        if path == "/api/v1/clients/manual" {
-            return match method {
-                "POST" => {
-                    let entry = parse_body::<ManualEntryBody>(body, "clients.config.invalid")?
-                        .into_json()?;
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    let entries = array_mut(&mut snapshot, "clients", "manual")?;
-                    let entry_name = manual_name(&entry).unwrap_or_default();
-                    if entries
-                        .iter()
-                        .any(|existing| manual_name(existing) == Some(entry_name))
-                    {
-                        return Err(module_error(
-                            "clients.name.collision",
-                            "a manual entry with that name already exists",
-                        ));
-                    }
-                    reject_conflict(entries, &entry, None)?;
-                    entries.push(entry.clone());
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({ "data": { "version": version, "entry": entry } }))
-                }
-                "PUT" => {
-                    let entry = parse_body::<ManualEntryBody>(body, "clients.config.invalid")?
-                        .into_json()?;
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    let entries = array_mut(&mut snapshot, "clients", "manual")?;
-                    let entry_name = manual_name(&entry).unwrap_or_default();
-                    reject_conflict(entries, &entry, Some(entry_name))?;
-                    let replaced = if let Some(existing) = entries
-                        .iter_mut()
-                        .find(|existing| manual_name(existing) == Some(entry_name))
-                    {
-                        *existing = entry.clone();
-                        true
-                    } else {
-                        entries.push(entry.clone());
-                        false
-                    };
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({
-                        "data": {
-                            "version": version,
-                            "entry": entry,
-                            "created": !replaced,
-                        }
-                    }))
-                }
-                "DELETE" => {
-                    let name = required_str(&body, "name", "clients.config.invalid")?;
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    let entries = array_mut(&mut snapshot, "clients", "manual")?;
-                    let index = entries
-                        .iter()
-                        .position(|entry| manual_name(entry) == Some(name.as_str()))
-                        .ok_or_else(|| ControlApiError::NotFound {
-                            what: format!("manual entry {name}"),
-                        })?;
-                    entries.remove(index);
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({
-                        "data": { "version": version, "deleted": true, "name": name }
-                    }))
-                }
-                _ => Err(method_not_allowed(method, path)),
-            };
-        }
+    }
+
+    /// The part of [`Self::module_write`] whose paths end in an entry id.
+    async fn entry_write(
+        &self,
+        method: &str,
+        path: &str,
+        body: Value,
+        actor: &ConfigActor,
+        if_match: Option<&str>,
+    ) -> Result<Value, ControlApiError> {
+        let service = self.service.as_ref();
+        let state = &self.state;
         if let Some(id) = sub_path(path, "/api/v1/policy/views/") {
             return match method {
                 "POST" | "PUT" => {
                     let view =
                         parse_body::<ViewBody>(body, "policy.config.invalid")?.into_json(&id)?;
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    upsert_by_id(
-                        array_mut(&mut snapshot, "policy", "views")?,
-                        &id,
-                        view.clone(),
-                    );
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({ "data": { "version": version, "view": view } }))
+                    save_view(service, actor, if_match, &id, view).await
                 }
-                "DELETE" => {
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    check_view_unpinned(&snapshot, &id)?;
-                    remove_by_id(array_mut(&mut snapshot, "policy", "views")?, &id).ok_or_else(
-                        || ControlApiError::NotFound {
-                            what: format!("view {id}"),
-                        },
-                    )?;
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({
-                        "data": { "version": version, "deleted": true, "id": id }
-                    }))
-                }
+                "DELETE" => remove_view(service, actor, if_match, &id).await,
                 _ => Err(method_not_allowed(method, path)),
             };
         }
@@ -787,69 +696,11 @@ impl ConfigWriteExecutor {
                 "POST" | "PUT" => {
                     let profile =
                         parse_body::<ProfileBody>(body, "policy.config.invalid")?.into_json(&id)?;
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    upsert_by_id(
-                        array_mut(&mut snapshot, "policy", "profiles")?,
-                        &id,
-                        profile.clone(),
-                    );
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({ "data": { "version": version, "profile": profile } }))
+                    save_profile(service, actor, if_match, &id, profile).await
                 }
                 "DELETE" => {
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    remove_by_id(array_mut(&mut snapshot, "policy", "profiles")?, &id).ok_or_else(
-                        || ControlApiError::NotFound {
-                            what: format!("profile {id}"),
-                        },
-                    )?;
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({
-                        "data": { "version": version, "deleted": true, "id": id }
-                    }))
-                }
-                _ => Err(method_not_allowed(method, path)),
-            };
-        }
-        if path == "/api/v1/policy/records" {
-            return match method {
-                "POST" | "PUT" => {
-                    let body = parse_body::<RecordBody>(body, "policy.config.invalid")?;
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    let record = upsert_policy_record(&mut snapshot, body)?;
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({ "data": { "version": version, "record": record } }))
-                }
-                "DELETE" => {
-                    let key = parse_body::<RecordKey>(body, "policy.config.invalid")?;
-                    let name = key.name.clone();
-                    let rtype = key.rtype.clone();
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    delete_policy_record(&mut snapshot, key)?;
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({
-                        "data": {
-                            "version": version,
-                            "deleted": true,
-                            "name": name,
-                            "type": rtype,
-                        }
-                    }))
-                }
-                _ => Err(method_not_allowed(method, path)),
-            };
-        }
-        if path == "/api/v1/policy/client-ids" {
-            return match method {
-                "POST" => {
-                    let body = parse_body::<ClientIdBody>(body, "policy.config.invalid")?;
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    let id = body.id.clone();
-                    register_client_id(&mut snapshot, body)?;
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({
-                        "data": { "version": version, "client_id": id }
-                    }))
+                    let entry = ("policy", "profiles");
+                    delete_by_id(service, actor, if_match, entry, "profile", &id).await
                 }
                 _ => Err(method_not_allowed(method, path)),
             };
@@ -858,56 +709,40 @@ impl ConfigWriteExecutor {
             return match method {
                 "PUT" => {
                     let patch = parse_client_patch(&body)?;
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    let client_id = update_client_id(&mut snapshot, &id, patch)?;
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({
-                        "data": { "version": version, "client_id": client_id }
-                    }))
+                    patch_client_id(service, actor, if_match, &id, patch).await
                 }
-                "DELETE" => {
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    revoke_client_id(&mut snapshot, &id)?;
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({
-                        "data": { "version": version, "deleted": true, "id": id }
-                    }))
-                }
+                "DELETE" => remove_client_id(service, actor, if_match, &id).await,
                 _ => Err(method_not_allowed(method, path)),
             };
         }
-        if path == "/api/v1/policy/pause" {
-            return match method {
-                "POST" | "PUT" => {
-                    let pause = body;
-                    if !pause.is_object() {
-                        return Err(module_error(
-                            "policy.config.invalid",
-                            "pause state must be a JSON object",
-                        ));
-                    }
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    snapshot
-                        .get_mut("policy")
-                        .and_then(Value::as_object_mut)
-                        .ok_or_else(malformed_snapshot)?
-                        .insert("pause".to_owned(), pause.clone());
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({ "data": { "version": version, "pause": pause } }))
-                }
-                "DELETE" => {
-                    let mut snapshot = stored_snapshot(&self.service).await?;
-                    let removed = snapshot
-                        .get_mut("policy")
-                        .and_then(Value::as_object_mut)
-                        .ok_or_else(malformed_snapshot)?
-                        .remove("pause")
-                        .is_some();
-                    let version = self.service.replace(snapshot, actor, if_match).await?;
-                    Ok(json!({ "data": { "version": version, "deleted": removed } }))
-                }
-                _ => Err(method_not_allowed(method, path)),
-            };
+        if let ("PUT", Some(id)) = (method, sub_path(path, "/api/v1/filtering/services/")) {
+            let body = parse_body::<ServiceToggleBody>(body, "filtering.service.invalid")?;
+            return set_service(state, actor, if_match, &id, body).await;
+        }
+        if let ("DELETE", Some(apex)) = (method, sub_path(path, "/api/v1/domain-zones/attach/")) {
+            return change_zones(state, actor, if_match, ZoneChange::Detach { apex }).await;
+        }
+        if let ("POST", Some((id, decision))) = (
+            method,
+            path.strip_prefix("/api/v1/filtering/mcp-proposals/")
+                .and_then(|rest| rest.split_once('/')),
+        ) && matches!(decision, "confirm" | "reject")
+        {
+            let confirm = decision == "confirm";
+            return decide_proposal(state, actor, if_match, id.to_owned(), confirm).await;
+        }
+        const COLLECTIONS: [&str; 8] = [
+            "/api/v1/filter-sets",
+            "/api/v1/filter-lists",
+            "/api/v1/listeners",
+            "/api/v1/tls",
+            "/api/v1/clients/manual",
+            "/api/v1/policy/records",
+            "/api/v1/policy/client-ids",
+            "/api/v1/policy/pause",
+        ];
+        if COLLECTIONS.contains(&path) {
+            return Err(method_not_allowed(method, path));
         }
         Err(ControlApiError::NotFound {
             what: path.to_owned(),
@@ -941,12 +776,6 @@ fn method_not_allowed(method: &str, path: &str) -> ControlApiError {
     }
 }
 
-fn malformed_snapshot() -> ControlApiError {
-    ControlApiError::Internal {
-        message: "stored config snapshot is malformed".to_owned(),
-    }
-}
-
 #[async_trait]
 impl WriteExecutor for ConfigWriteExecutor {
     async fn execute(
@@ -960,33 +789,45 @@ impl WriteExecutor for ConfigWriteExecutor {
         if_match: Option<String>,
         idempotency_key: Option<String>,
     ) -> Result<RelayResponse, ClusterError> {
-        // `request_id` is always present and stable across retries (including
-        // keyless ones), so it is the primary dedupe key; the optional
-        // `Idempotency-Key` is kept for callers that reuse it across requests.
-        // Both are scoped to the authenticated node (a DNS label, so `/` ends
-        // it unambiguously) and kept in separate namespaces.
-        let request_key = format!("{node_id}/request/{request_id}");
-        let idempotency_key = idempotency_key.map(|key| format!("{node_id}/idempotency/{key}"));
-        if let Some(response) = self.cached(&request_key).await? {
-            return Ok(response);
-        }
-        if let Some(key) = idempotency_key.as_deref()
-            && let Some(response) = self.cached(key).await?
-        {
-            return Ok(response);
-        }
-        let response = self
-            .run(node_id, actor, &method, &path, body, if_match.as_deref())
-            .await;
-        // A 5xx is transient: remembering it would answer every retry with it.
-        if response.status >= 500 {
-            return Ok(response);
-        }
-        self.remember(&request_key, &response).await;
-        if let Some(key) = idempotency_key {
-            self.remember(&key, &response).await;
-        }
-        Ok(response)
+        // Its own task: a sub-node that disconnects between the write and its
+        // remembered answer must not make the retry apply it again.
+        let running = Arc::clone(&self.running).lock_owned().await;
+        let executor = self.clone();
+        let (node_id, request_id) = (node_id.to_owned(), request_id.to_owned());
+        tokio::spawn(async move {
+            let _running = running;
+            // `request_id` is always present and stable across retries (including
+            // keyless ones), so it is the primary dedupe key; the optional
+            // `Idempotency-Key` is kept for callers that reuse it across requests.
+            // Both are scoped to the authenticated node (a DNS label, so `/` ends
+            // it unambiguously) and kept in separate namespaces.
+            let request_key = format!("{node_id}/request/{request_id}");
+            let idempotency_key = idempotency_key.map(|key| format!("{node_id}/idempotency/{key}"));
+            if let Some(response) = executor.cached(&request_key).await? {
+                return Ok(response);
+            }
+            if let Some(key) = idempotency_key.as_deref()
+                && let Some(response) = executor.cached(key).await?
+            {
+                return Ok(response);
+            }
+            let response = executor
+                .run(&node_id, actor, &method, &path, body, if_match.as_deref())
+                .await;
+            // A 5xx is transient: remembering it would answer every retry with it.
+            if response.status >= 500 {
+                return Ok(response);
+            }
+            executor.remember(&request_key, &response).await;
+            if let Some(key) = idempotency_key {
+                executor.remember(&key, &response).await;
+            }
+            Ok(response)
+        })
+        .await
+        .map_err(|error| ClusterError::Internal {
+            message: format!("relayed write task: {error}"),
+        })?
     }
 }
 
@@ -1438,11 +1279,10 @@ impl ClusterRuntime {
         )
         .await?;
 
-        let write_executor: Arc<dyn WriteExecutor> = Arc::new(ConfigWriteExecutor::with_store(
-            Arc::clone(&service),
-            clock.clone(),
-            store.clone(),
-        ));
+        let write_executor: Arc<dyn WriteExecutor> = Arc::new(
+            ConfigWriteExecutor::with_store(Arc::clone(&service), clock.clone(), store.clone())
+                .with_state(state.clone()),
+        );
         let log_ingest: Arc<dyn LogIngest> = match state.query_log_arc() {
             Some(log) => Arc::new(QueryLogIngest::new(log)),
             None => Arc::new(UnavailableLogIngest),
@@ -1982,14 +1822,6 @@ async fn run_sub_node_loop(
                 _ = shutdown.changed() => return,
             }
         }
-        let last_applied = match state.config_service_arc() {
-            Some(service) => service
-                .current()
-                .await
-                .ok()
-                .and_then(|(version, _)| version),
-            None => None,
-        };
         let last_acked = match state.query_log_arc() {
             Some(log) => log
                 .next_seq()
@@ -1998,8 +1830,11 @@ async fn run_sub_node_loop(
                 .map(|seq| u64::try_from(seq.saturating_sub(1)).unwrap_or(0)),
             None => None,
         };
+        // No applied version: the master then always pushes its snapshot. The
+        // number alone cannot show that this node holds other content under it,
+        // and applying an identical snapshot is a no-op.
         let mut stream = tokio::select! {
-            stream = client.connect_with(last_applied, last_acked, &notify) => match stream {
+            stream = client.connect_with(None, last_acked, &notify) => match stream {
                 Ok(stream) => stream,
                 // Failed attempts are retried inside; this is the shutdown.
                 Err(_) => return,

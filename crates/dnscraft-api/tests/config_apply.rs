@@ -574,3 +574,79 @@ async fn apply_stored_current_reconciles_live_modules_without_a_new_version() {
     );
     assert_eq!(h.service.current().await.unwrap().0, Some(1));
 }
+
+#[tokio::test]
+async fn concurrent_module_writes_do_not_erase_one_another() {
+    let h = harness().await;
+    let state = AppState::new().with_config_service(Arc::clone(&h.service));
+    let writes = (0..12).map(|n| {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let id = format!("set-{n}");
+            put(state, "/api/v1/filter-sets", json!({ "id": id }), None).await
+        })
+    });
+    for write in writes.collect::<Vec<_>>() {
+        let (status, body) = write.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (version, stored) = h.service.current().await.unwrap();
+    assert_eq!(version, Some(12));
+    let stored = stored.unwrap();
+    assert_eq!(stored["filtering"]["sets"].as_array().unwrap().len(), 12);
+}
+
+/// Filtering applier that waits for a permit once it has started.
+struct Gated {
+    started: Arc<tokio::sync::Semaphore>,
+    proceed: Arc<tokio::sync::Semaphore>,
+}
+
+impl ApplyFiltering for Gated {
+    fn apply<'a>(&'a self, _config: &'a Value) -> ModuleFuture<'a> {
+        Box::pin(async move {
+            self.started.add_permits(1);
+            self.proceed.acquire().await.unwrap().forget();
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_disconnected_client_does_not_interrupt_a_started_write() {
+    let clock = Arc::new(ManualClock::new(
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+    ));
+    let db = Db::open_in_memory(clock).await.unwrap();
+    let started = Arc::new(tokio::sync::Semaphore::new(0));
+    let proceed = Arc::new(tokio::sync::Semaphore::new(0));
+    let service = Arc::new(ConfigService::new(
+        ConfigStore::new(db.clone()),
+        Audit::new(db.clone()),
+        ModuleAppliers {
+            filtering: Some(Arc::new(Gated {
+                started: Arc::clone(&started),
+                proceed: Arc::clone(&proceed),
+            })),
+            ..ModuleAppliers::default()
+        },
+        "node-a",
+    ));
+    let state = AppState::new().with_config_service(Arc::clone(&service));
+    let client = tokio::spawn(put(state, "/api/v1/config", snapshot("v1"), None));
+    started.acquire().await.unwrap().forget();
+    // hyper drops the handler when its client disconnects.
+    client.abort();
+    assert!(client.await.unwrap_err().is_cancelled());
+    proceed.add_permits(2);
+
+    // The next write waits for the first one's lock.
+    let version = service
+        .replace(snapshot("v2"), &actor(), None)
+        .await
+        .unwrap();
+    assert_eq!(version, 2, "the abandoned write was stored");
+    let rows = db.audit_list(10, 0).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.result == "ok"));
+}

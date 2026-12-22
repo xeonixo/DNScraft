@@ -73,6 +73,7 @@ async fn harness_with(
         .mutate(
             &ConfigActor::new("seed", "system"),
             "test.seed",
+            None,
             move |value| {
                 *value = seed;
                 Ok(true)

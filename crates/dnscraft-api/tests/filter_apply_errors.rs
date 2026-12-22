@@ -115,3 +115,36 @@ async fn apply_filter_config_reports_filter_list_too_large() {
     assert_eq!(code, "filter_list.too_large");
     assert_eq!(params.unwrap()["max"], serde_json::json!(1));
 }
+
+#[tokio::test]
+async fn a_failing_list_is_reported_after_healthy_ones() {
+    let server = TestServer::start(
+        axum::Router::new()
+            .route("/good.txt", get(|| async { "||ads.example^\n" }))
+            .route("/bad.txt", get(|| async { StatusCode::NOT_FOUND })),
+    )
+    .await;
+    let temp = TempDir::new("filter-second-list");
+    let clock = Arc::new(dnscraft_api::ManualClock::new(at(support::NOW)));
+    let store_config = StoreConfig {
+        allow_http_for_tests: true,
+        ..Default::default()
+    };
+    let store = ListStore::open_with(temp.path(), store_config, clock.clone()).expect("store");
+    let mut config = FilterConfig::default();
+    // Healthy lists on both sides, whatever order the engine reports them in.
+    for (id, path) in [("a", "/good.txt"), ("m", "/bad.txt"), ("z", "/good.txt")] {
+        config.lists.push(ListConfig {
+            id: ListId::new(id).unwrap(),
+            name: id.to_owned(),
+            source: ListSourceSpec::Url(server.url(path)),
+            enabled: true,
+        });
+    }
+    let engine =
+        dnscraft_filtering::FilterEngine::open_without_scheduler(config.clone(), store, clock)
+            .expect("engine");
+
+    let err = apply_filter_config(&engine, config).await.unwrap_err();
+    assert_eq!(err.code(), "filter_list.fetch_failed");
+}

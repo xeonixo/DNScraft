@@ -17,10 +17,11 @@ use serde_json::{Value, json};
 
 use crate::api::auth::Authenticated;
 use crate::api::config_routes::{
-    IdBody, actor, array, array_mut, if_match, json_body, module_error, relay_config_family_write,
-    remove_by_id, service, stored_snapshot, upsert_by_id, valid_id,
+    IdBody, actor, array, array_mut, delete_by_id, if_match, json_body, module_error,
+    relay_config_family_write, service, stored_snapshot, upsert_by_id, valid_id,
 };
 use crate::api::response::success;
+use crate::config_apply::{ConfigActor, ConfigService};
 use crate::error::ControlApiError;
 use crate::server::AppState;
 
@@ -156,7 +157,6 @@ pub(crate) async fn put_listener(
     body: Result<Json<ListenerBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
     let listener = json_body(body, "listeners.config.invalid")?.into_json()?;
-    let id = listener["id"].as_str().unwrap_or_default().to_owned();
     if let Some(response) = relay_config_family_write(
         &state,
         "PUT",
@@ -169,32 +169,38 @@ pub(crate) async fn put_listener(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    // GL2: creating/updating a public listener opens the public gate. The UI
-    // has no separate toggle; refusing the write when the gate is closed was a
-    // dead end for operators.
-    if listener
-        .get("exposure")
-        .and_then(Value::as_str)
-        .is_some_and(|e| e == "public")
-    {
-        ensure_public_gate_enabled(&mut snapshot);
-    }
-    let replaced = upsert_by_id(
-        array_mut(&mut snapshot, "listeners", "listeners")?,
-        &id,
-        listener.clone(),
-    );
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let data = save_listener(service(&state)?, &actor(auth), if_match(&headers), listener).await?;
+    Ok(success(data).into_response())
+}
+
+/// Creates or replaces a validated listener.
+pub(crate) async fn save_listener(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    listener: Value,
+) -> Result<Value, ControlApiError> {
+    let id = listener["id"].as_str().unwrap_or_default();
+    let (version, replaced) = service
+        .edit(actor, if_match, |snapshot| {
+            // GL2: creating/updating a public listener opens the public gate. The
+            // UI has no separate toggle; refusing the write when the gate is
+            // closed was a dead end for operators.
+            if listener["exposure"] == "public" {
+                ensure_public_gate_enabled(snapshot);
+            }
+            Ok(upsert_by_id(
+                array_mut(snapshot, "listeners", "listeners")?,
+                id,
+                listener.clone(),
+            ))
+        })
         .await?;
-    Ok(success(json!({
+    Ok(json!({
         "version": version,
         "listener": listener,
         "created": !replaced,
     }))
-    .into_response())
 }
 
 /// Sets `listeners.public.enabled = true` on the versioned snapshot.
@@ -234,17 +240,14 @@ pub(crate) async fn delete_listener(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    remove_by_id(
-        array_mut(&mut snapshot, "listeners", "listeners")?,
+    let data = delete_by_id(
+        service(&state)?,
+        &actor(auth),
+        if_match(&headers),
+        ("listeners", "listeners"),
+        "listener",
         &body.id,
     )
-    .ok_or_else(|| ControlApiError::NotFound {
-        what: format!("listener {}", body.id),
-    })?;
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
-        .await?;
-    Ok(success(json!({ "version": version, "deleted": true, "id": body.id })).into_response())
+    .await?;
+    Ok(success(data).into_response())
 }

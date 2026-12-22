@@ -247,9 +247,12 @@ is the contract.
   `Hello { protocol, node_id, last_applied_version, last_acked_log_seq }`.
   - master version > applied: push the current snapshot immediately;
   - master version == applied: nothing to do;
-  - applied > master (impossible with a single writer): the master is
-    authoritative; the sub-node discards its newer state and adopts the master
-    snapshot ("master-wins" for configuration divergence).
+  - applied > master, or no `last_applied_version`: push the current snapshot.
+- The sub-node omits `last_applied_version`, so every connect delivers the
+  current snapshot: an equal number does not prove equal content on a node that
+  once stored a write of its own. The node compares version and content; the
+  same snapshot again is a no-op. Otherwise the master wins: in one transaction
+  the node removes its versions at or above the pushed one and stores the push.
 - A sub-node that has never synced and has no config cannot answer DNS; it
   reports `control_api.not_ready` until the first snapshot is applied.
 
@@ -346,7 +349,9 @@ key is the authenticated `node_id` plus either the `request_id` or the
 `Idempotency-Key`, in separate namespaces: neither another node nor the other
 kind of key can match a stored answer. `request_id` is random, so it is also
 unique across sub-node restarts. A `5xx` answer is not stored, so a retry runs
-the write again. If storing the answer fails after the write was applied, the
+the write again. A write and the storing of its answer run to completion even if
+the sub-node disconnects, and a second delivery that arrives meanwhile waits for
+that answer. If storing the answer fails after the write was applied, the
 failure is logged and the answer is still returned; the retry window is then
 best-effort for that one write.
 
@@ -448,7 +453,13 @@ Failure semantics:
   - without them, the sub-node returns `503 cluster.write_relay_failed` with
     `params.outcome = "unknown"` and does **not** buffer. The caller must
     re-read state before retrying.
-- The sub-node never applies the write locally.
+- The sub-node never applies the write locally. This covers every
+  config-versioned route, including the policy pause, blocked services,
+  notifications, web access, backup settings, custom rules, MCP proposal
+  decisions and attached domain zones. The config service of a sub-node rejects
+  any other local write (SPEC-control-api.md § Cluster hooks).
+- A relayed `PUT /api/v1/notifications` carries the write-only channel URLs and
+  secrets in its body; they are stored on the master only.
 
 ### Offline fallback (master unreachable)
 

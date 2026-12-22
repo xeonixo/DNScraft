@@ -1074,6 +1074,7 @@ impl McpBackend for ControlMcpBackend {
             .mutate_audited(
                 &actor,
                 "mcp.add_rule",
+                None,
                 Some(failure_after),
                 move |snapshot| {
                     let protected = protected_for(Some(snapshot), issuer.as_deref(), extra)?;
@@ -1180,6 +1181,7 @@ impl McpBackend for ControlMcpBackend {
             .mutate_audited(
                 &actor,
                 "mcp.propose_exception",
+                None,
                 Some(failure_after),
                 move |snapshot| {
                     let protected = protected_for(Some(snapshot), issuer.as_deref(), extra)?;
@@ -1284,6 +1286,7 @@ impl McpBackend for ControlMcpBackend {
             .mutate_audited(
                 &actor,
                 "mcp.remove_rule",
+                None,
                 Some(failure_after),
                 move |snapshot| {
                     let protected = protected_for(Some(snapshot), issuer.as_deref(), extra)?;
@@ -1668,7 +1671,7 @@ impl McpBackend for ControlMcpBackend {
         let stored = Arc::new(Mutex::new(Value::Null));
         let stored_slot = Arc::clone(&stored);
         let version = service
-            .mutate(&actor, "mcp.upsert_policy_record", move |snapshot| {
+            .mutate(&actor, "mcp.upsert_policy_record", None, move |snapshot| {
                 let record = upsert_policy_record(snapshot, body)?;
                 *stored_slot.lock().unwrap_or_else(|e| e.into_inner()) = record;
                 Ok(true)
@@ -1694,7 +1697,7 @@ impl McpBackend for ControlMcpBackend {
         };
         let actor = ConfigActor::new("mcp", "token");
         let version = service
-            .mutate(&actor, "mcp.delete_policy_record", move |snapshot| {
+            .mutate(&actor, "mcp.delete_policy_record", None, move |snapshot| {
                 delete_policy_record(snapshot, key)?;
                 Ok(true)
             })
@@ -1885,7 +1888,7 @@ impl McpBackend for ControlMcpBackend {
         let enabled = params.enabled;
         let actor = ConfigActor::new(params.token_id.clone(), "token");
         let version = service
-            .mutate(&actor, "mcp.set_blocked_service", move |snapshot| {
+            .mutate(&actor, "mcp.set_blocked_service", None, move |snapshot| {
                 let set =
                     set_mut(snapshot, &set_for_mut).ok_or_else(|| unknown_set(&set_for_mut))?;
                 let list = set

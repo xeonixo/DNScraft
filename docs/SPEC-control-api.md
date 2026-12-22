@@ -740,8 +740,16 @@ A config save is an all-or-nothing operation:
 3. If any module `apply_config` returns an error, roll back previously applied
    modules by re-applying the previous snapshot and return an error with the
    stable module error code. No version row is written.
-4. On success, persist the new version (SQLite transaction with its audit row)
-   and expose it.
+4. On success, refresh changed remote filter lists, persist the new version
+   and expose it. If the refresh or the store fails, re-apply the previous
+   snapshot to every module, including the `control_api_settings` that no module
+   owns (query log, OIDC, web access), and return the original error. A fetch
+   error of a list this write did not change does not fail the write.
+
+Every write runs under one apply lock, from reading the stored version (and
+checking `If-Match` against it) to storing the next one, so concurrent edits of
+different entries all survive. Once applying has started, the write runs to
+completion even if the client disconnects.
 
 Persisting after apply is deliberate: the schema has no failed-status column,
 so a version that did not apply can never become current (`MAX(version)` is
@@ -800,6 +808,9 @@ snapshot using the same atomic apply path. Rollback is itself audited.
   (`config_version`) for optimistic concurrency.
 - Write requests may include `If-Match` header with the last observed version.
   Conflict returns `409 control_api.config.version`.
+- On a sub-node the config service stores only the master's snapshots. Route
+  handlers relay their writes; a local write that was not relayed fails with
+  `control_api.internal` (500) and changes nothing.
 - The cluster module can reuse `/api/v1/config` and `/api/v1/config/versions`
   as the canonical write interface.
 - Audit entries include `node_id`, `actor_id`, `actor_type`, `config_version`,

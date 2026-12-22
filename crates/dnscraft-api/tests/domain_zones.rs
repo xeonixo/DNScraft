@@ -631,3 +631,37 @@ async fn attach_and_detach_update_dns_provider_zones_without_deleting_cf_zone() 
     assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["code"], "tls.config.invalid");
 }
+
+#[tokio::test]
+async fn attach_with_a_stale_if_match_leaves_the_engine_alone() {
+    let harness = harness(true).await;
+    let admin = mint(&harness.tokens, Scope::Admin).await;
+    let request_with_match = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/domain-zones/attach")
+        .header(header::AUTHORIZATION, format!("Bearer {admin}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::IF_MATCH, "7")
+        .body(Body::from(
+            json!({ "name": "unattached.test", "zone_id": "zone-unattached" }).to_string(),
+        ))
+        .unwrap();
+    let response = harness
+        .router
+        .clone()
+        .oneshot(request_with_match)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let (code, body) = request(
+        &harness.router,
+        Method::GET,
+        "/api/v1/domain-zones",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let zones = body["data"]["zones"].as_array().unwrap();
+    assert!(zones.iter().all(|zone| zone["id"] != "zone-unattached"));
+}

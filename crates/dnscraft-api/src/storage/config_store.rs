@@ -36,8 +36,8 @@ impl ConfigStore {
     /// Stores a snapshot under an explicit version, adopting the master's
     /// `config_version` verbatim instead of auto-incrementing.
     ///
-    /// Only the cluster master writes config, so the supplied version is the
-    /// current maximum on the sub-node.
+    /// Versions at or above it are removed in the same transaction, so the
+    /// adopted one becomes current even on a node that had stored its own.
     pub async fn store_at(&self, snapshot: &Value, version: i64) -> Result<i64, ControlApiError> {
         let redacted = redact(snapshot);
         let json = serde_json::to_string(&redacted).map_err(serialize_err)?;

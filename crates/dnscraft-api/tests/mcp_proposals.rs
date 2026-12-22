@@ -123,10 +123,15 @@ fn proposal(id: &str, domain: &str, include: bool, expires_at: u64) -> Value {
 
 async fn seed_proposals(h: &Harness, proposals: Vec<Value>) {
     h.service
-        .mutate(&ConfigActor::new("seed", "system"), "test.seed", move |v| {
-            v["filtering"]["sets"][0]["mcp_proposals"] = Value::Array(proposals);
-            Ok(true)
-        })
+        .mutate(
+            &ConfigActor::new("seed", "system"),
+            "test.seed",
+            None,
+            move |v| {
+                v["filtering"]["sets"][0]["mcp_proposals"] = Value::Array(proposals);
+                Ok(true)
+            },
+        )
         .await
         .unwrap();
 }

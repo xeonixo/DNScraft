@@ -23,6 +23,7 @@ use crate::api::config_routes::{
     stored_snapshot, valid_ip_or_cidr,
 };
 use crate::api::response::success;
+use crate::config_apply::{ConfigActor, ConfigService};
 use crate::error::ControlApiError;
 use crate::server::AppState;
 use crate::unifi_secrets::{has_api_key, set_api_key};
@@ -264,25 +265,35 @@ pub(crate) async fn create_manual(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    let entries = array_mut(&mut snapshot, "clients", "manual")?;
-    let entry_name = entry["name"].as_str().unwrap_or_default();
-    if entries
-        .iter()
-        .any(|existing| name(existing) == Some(entry_name))
-    {
-        return Err(module_error(
-            "clients.name.collision",
-            "a manual entry with that name already exists",
-        ));
-    }
-    reject_conflict(entries, &entry, None)?;
-    entries.push(entry.clone());
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let data = add_manual(service(&state)?, &actor(auth), if_match(&headers), entry).await?;
+    Ok(success(data).into_response())
+}
+
+/// Adds a validated manual entry; the name must be new.
+pub(crate) async fn add_manual(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    entry: Value,
+) -> Result<Value, ControlApiError> {
+    let (version, ()) = service
+        .edit(actor, if_match, |snapshot| {
+            let entries = array_mut(snapshot, "clients", "manual")?;
+            if entries
+                .iter()
+                .any(|existing| name(existing) == name(&entry))
+            {
+                return Err(module_error(
+                    "clients.name.collision",
+                    "a manual entry with that name already exists",
+                ));
+            }
+            reject_conflict(entries, &entry, None)?;
+            entries.push(entry.clone());
+            Ok(())
+        })
         .await?;
-    Ok(success(json!({ "version": version, "entry": entry })).into_response())
+    Ok(json!({ "version": version, "entry": entry }))
 }
 
 /// `PUT /api/v1/clients/manual` — create or replace an entry by name.
@@ -305,30 +316,41 @@ pub(crate) async fn put_manual(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    let entries = array_mut(&mut snapshot, "clients", "manual")?;
-    let entry_name = entry["name"].as_str().unwrap_or_default();
-    reject_conflict(entries, &entry, Some(entry_name))?;
-    let replaced = if let Some(existing) = entries
-        .iter_mut()
-        .find(|existing| name(existing) == Some(entry_name))
-    {
-        *existing = entry.clone();
-        true
-    } else {
-        entries.push(entry.clone());
-        false
-    };
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let data = save_manual(service(&state)?, &actor(auth), if_match(&headers), entry).await?;
+    Ok(success(data).into_response())
+}
+
+/// Creates or replaces a validated manual entry by name.
+pub(crate) async fn save_manual(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    entry: Value,
+) -> Result<Value, ControlApiError> {
+    let (version, created) = service
+        .edit(actor, if_match, |snapshot| {
+            let entries = array_mut(snapshot, "clients", "manual")?;
+            reject_conflict(entries, &entry, name(&entry))?;
+            match entries
+                .iter_mut()
+                .find(|existing| name(existing) == name(&entry))
+            {
+                Some(existing) => {
+                    *existing = entry.clone();
+                    Ok(false)
+                }
+                None => {
+                    entries.push(entry.clone());
+                    Ok(true)
+                }
+            }
+        })
         .await?;
-    Ok(success(json!({
+    Ok(json!({
         "version": version,
         "entry": entry,
-        "created": !replaced,
+        "created": created,
     }))
-    .into_response())
 }
 
 /// `DELETE /api/v1/clients/manual` — body `{ "name": "..." }`.
@@ -351,25 +373,37 @@ pub(crate) async fn delete_manual(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    let entries = array_mut(&mut snapshot, "clients", "manual")?;
-    let index = entries
-        .iter()
-        .position(|entry| name(entry) == Some(body.name.as_str()))
-        .ok_or_else(|| ControlApiError::NotFound {
-            what: format!("manual entry {}", body.name),
-        })?;
-    entries.remove(index);
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let data = remove_manual(
+        service(&state)?,
+        &actor(auth),
+        if_match(&headers),
+        &body.name,
+    )
+    .await?;
+    Ok(success(data).into_response())
+}
+
+/// Deletes a manual entry by name.
+pub(crate) async fn remove_manual(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    entry_name: &str,
+) -> Result<Value, ControlApiError> {
+    let (version, ()) = service
+        .edit(actor, if_match, |snapshot| {
+            let entries = array_mut(snapshot, "clients", "manual")?;
+            let index = entries
+                .iter()
+                .position(|entry| name(entry) == Some(entry_name))
+                .ok_or_else(|| ControlApiError::NotFound {
+                    what: format!("manual entry {entry_name}"),
+                })?;
+            entries.remove(index);
+            Ok(())
+        })
         .await?;
-    Ok(success(json!({
-        "version": version,
-        "deleted": true,
-        "name": body.name,
-    }))
-    .into_response())
+    Ok(json!({ "version": version, "deleted": true, "name": entry_name }))
 }
 
 /// `POST /api/v1/clients/sync` — trigger a UniFi sync and report its outcome.

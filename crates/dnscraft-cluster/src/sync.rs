@@ -100,7 +100,7 @@ fn encode(string: &str) -> Result<String, ClusterError> {
 /// First record on a (re)connected stream, sent by the sub-node.
 ///
 /// `last_applied_version` lets the master reconcile immediately: master newer
-/// → push, equal → nothing, sub-node newer → the master overwrites it.
+/// → push, equal → nothing, sub-node newer or absent → the master pushes too.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     /// Cluster protocol version; must equal [`crate::PROTOCOL_VERSION`].

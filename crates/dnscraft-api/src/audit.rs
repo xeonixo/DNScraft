@@ -328,6 +328,7 @@ pub(crate) async fn record_auth_event(
 }
 
 /// Appends redacted, digested audit records for mutating actions.
+#[derive(Clone)]
 pub struct Audit {
     db: Db,
 }

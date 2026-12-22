@@ -16,9 +16,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::api::auth::Authenticated;
-use crate::api::config_routes::{actor, if_match, service, stored_snapshot};
+use crate::api::config_routes::{
+    actor, if_match, relay_config_family_write, service, stored_snapshot,
+};
 use crate::api::response::success;
 use crate::audit::{Audit, ConfigChangeRecord};
+use crate::config_apply::ConfigActor;
 use crate::error::ControlApiError;
 use crate::server::AppState;
 use crate::system::unix_now;
@@ -43,6 +46,17 @@ fn allowed_hosts(section: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The channel ids of a notifications section.
+fn channel_ids(section: Option<&Value>) -> Vec<String> {
+    section
+        .and_then(|section| section.get("channels"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|channel| channel.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect()
 }
 
 /// Fails closed: every channel host must match `allowed_hosts`.
@@ -124,22 +138,34 @@ pub(crate) async fn put_notifications(
 ) -> Result<impl IntoResponse, ControlApiError> {
     let Json(body) =
         body.map_err(|rejection| NotificationError::new(INVALID, rejection.body_text()))?;
+    if let Some(response) = relay_config_family_write(
+        &state,
+        "PUT",
+        "/api/v1/notifications",
+        body.clone(),
+        auth.clone(),
+        &headers,
+    )
+    .await?
+    {
+        return Ok(response.into_response());
+    }
+    let data = save_notifications(&state, &actor(auth), if_match(&headers), body).await?;
+    Ok(success(data).into_response())
+}
+
+/// Validates and stores the channel set, then its write-only URLs and secrets.
+pub(crate) async fn save_notifications(
+    state: &AppState,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    body: Value,
+) -> Result<Value, ControlApiError> {
     let channels = match body.get("channels") {
         None => Vec::new(),
         Some(Value::Array(list)) => list.clone(),
         Some(_) => return Err(NotificationError::new(INVALID, "channels must be a list").into()),
     };
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    let previous: Vec<String> = snapshot
-        .get(SECTION)
-        .and_then(|section| section.get("channels"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|channel| channel.get("id").and_then(Value::as_str).map(str::to_owned))
-        .collect();
-
     let mut clean_channels = Vec::with_capacity(channels.len());
     let mut url_ops: Vec<(String, String)> = Vec::new();
     let mut secret_ops: Vec<(String, Option<String>)> = Vec::new();
@@ -204,14 +230,16 @@ pub(crate) async fn put_notifications(
     validate_section(&section)?;
     check_hosts(&section)?;
 
-    snapshot
-        .as_object_mut()
-        .ok_or_else(|| ControlApiError::Internal {
-            message: "stored config is not an object".to_owned(),
-        })?
-        .insert(SECTION.to_owned(), section.clone());
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let (version, previous) = service(state)?
+        .edit(actor, if_match, |snapshot| {
+            let replaced = snapshot
+                .as_object_mut()
+                .ok_or_else(|| ControlApiError::Internal {
+                    message: "stored config is not an object".to_owned(),
+                })?
+                .insert(SECTION.to_owned(), section.clone());
+            Ok(channel_ids(replaced.as_ref()))
+        })
         .await?;
 
     if let Some(db) = state.db() {
@@ -224,19 +252,13 @@ pub(crate) async fn put_notifications(
                 None => db.kv_delete(&secret_key(&id)).await?,
             }
         }
-        let kept: Vec<String> = section
-            .get("channels")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|channel| channel.get("id").and_then(Value::as_str).map(str::to_owned))
-            .collect();
+        let kept = channel_ids(Some(&section));
         for removed in previous.iter().filter(|id| !kept.contains(id)) {
             db.kv_delete(&secret_key(removed)).await?;
             db.kv_delete(&url_key(removed)).await?;
         }
     }
-    Ok(success(json!({ "config_version": version })))
+    Ok(json!({ "config_version": version }))
 }
 
 /// Body of `POST /api/v1/notifications/test`.

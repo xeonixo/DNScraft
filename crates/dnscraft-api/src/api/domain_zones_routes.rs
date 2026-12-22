@@ -22,9 +22,11 @@ use serde_json::{Value, json};
 
 use crate::api::auth::{Authenticated, Scope};
 use crate::api::config_routes::{
-    actor, if_match, json_body, relay_config_family_write, service, stored_snapshot,
+    actor, if_match, json_body, malformed_snapshot, relay_config_family_write,
 };
 use crate::api::response::success;
+use crate::config_apply::{ConfigActor, ConfigService, Locked, task_error};
+use crate::config_validate::check_if_match;
 use crate::error::ControlApiError;
 use crate::server::AppState;
 use crate::tls::TlsAdmin;
@@ -269,12 +271,11 @@ pub(crate) async fn attach_domain_zone(
     {
         return Ok(response.into_response());
     }
-    let admin = tls_admin(&state)?;
-    if zone_id.is_none() {
-        require_cloudflare_token(&state, admin.as_ref()).await?;
-    }
-    let zone = admin.attach_domain_zone(name, zone_id).await?;
-    persist_dns_provider_zones(&state, admin.as_ref(), auth, &headers).await?;
+    let change = ZoneChange::Attach {
+        name: name.to_owned(),
+        zone_id,
+    };
+    let zone = change_zones(&state, &actor(auth), if_match(&headers), change).await?;
     Ok(success(zone).into_response())
 }
 
@@ -301,17 +302,82 @@ pub(crate) async fn detach_domain_zone(
     {
         return Ok(response.into_response());
     }
-    let admin = tls_admin(&state)?;
-    admin.detach_domain_zone(apex).await?;
-    persist_dns_provider_zones(&state, admin.as_ref(), auth, &headers).await?;
-    Ok(success(json!({ "detached": true, "name": apex })).into_response())
+    let change = ZoneChange::Detach {
+        apex: apex.to_owned(),
+    };
+    let data = change_zones(&state, &actor(auth), if_match(&headers), change).await?;
+    Ok(success(data).into_response())
 }
 
-async fn persist_dns_provider_zones(
+/// One change of the attached zones.
+pub(crate) enum ZoneChange {
+    /// Attach `name`, resolving the zone id at Cloudflare when omitted.
+    Attach {
+        name: String,
+        zone_id: Option<String>,
+    },
+    /// Detach `apex`.
+    Detach { apex: String },
+}
+
+/// Changes the zones of the live engine, then stores them.
+///
+/// Runs in its own task because the engine changes before the version is
+/// stored: a caller that goes away must not separate the two.
+pub(crate) async fn change_zones(
+    state: &AppState,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    change: ZoneChange,
+) -> Result<Value, ControlApiError> {
+    let (state, actor) = (state.clone(), actor.clone());
+    let if_match = if_match.map(str::to_owned);
+    tokio::spawn(async move {
+        let admin = tls_admin(&state)?;
+        // Engine-only embeddings (no config service) still mutate live zones.
+        let Some(service) = state.config_service() else {
+            return apply_zone_change(&state, admin.as_ref(), change).await;
+        };
+        let locked = service.lock().await?;
+        check_if_match(if_match.as_deref(), locked.version)?;
+        let data = apply_zone_change(&state, admin.as_ref(), change).await?;
+        let stored =
+            store_zones(service, locked, admin.as_ref(), &actor, if_match.as_deref()).await;
+        if stored.is_err() {
+            service.restore_stored().await;
+        }
+        stored.map(|()| data)
+    })
+    .await
+    .map_err(task_error)?
+}
+
+async fn apply_zone_change(
     state: &AppState,
     admin: &dyn TlsAdmin,
-    auth: Option<Extension<Authenticated>>,
-    headers: &HeaderMap,
+    change: ZoneChange,
+) -> Result<Value, ControlApiError> {
+    match change {
+        ZoneChange::Attach { name, zone_id } => {
+            if zone_id.is_none() {
+                require_cloudflare_token(state, admin).await?;
+            }
+            admin.attach_domain_zone(&name, zone_id).await
+        }
+        ZoneChange::Detach { apex } => {
+            admin.detach_domain_zone(&apex).await?;
+            Ok(json!({ "detached": true, "name": apex }))
+        }
+    }
+}
+
+/// Stores the engine's `dns_provider.zones` as a new config version.
+async fn store_zones(
+    service: &ConfigService,
+    locked: Locked,
+    admin: &dyn TlsAdmin,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
 ) -> Result<(), ControlApiError> {
     let zones_value = admin.domain_zone_configs().await?;
     let zones = zones_value
@@ -325,47 +391,41 @@ async fn persist_dns_provider_zones(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-
-    let Ok(svc) = service(state) else {
-        // Engine-only embeddings (no config service) still mutate live zones.
-        return Ok(());
-    };
-    let mut snapshot = stored_snapshot(svc).await?;
-    let tls = snapshot
-        .as_object_mut()
-        .ok_or_else(|| ControlApiError::Internal {
-            message: "stored config snapshot is malformed".to_owned(),
-        })?
-        .entry("tls")
-        .or_insert_with(|| json!({}));
-    let tls_obj = tls
-        .as_object_mut()
-        .ok_or_else(|| ControlApiError::Internal {
-            message: "stored tls section is malformed".to_owned(),
-        })?;
-    if tls_obj
-        .get("public_domain")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .is_empty()
-        && !public_domain.is_empty()
-    {
-        tls_obj.insert("public_domain".into(), json!(public_domain));
-    }
-    let dns_provider = tls_obj.entry("dns_provider").or_insert_with(|| json!({}));
-    let dns_obj = dns_provider
-        .as_object_mut()
-        .ok_or_else(|| ControlApiError::Internal {
-            message: "stored dns_provider section is malformed".to_owned(),
-        })?;
-    if !dns_obj.contains_key("kind") {
-        dns_obj.insert("kind".into(), json!("cloudflare"));
-    }
-    dns_obj.insert("zones".into(), zones);
-    let _version = svc
-        .replace(snapshot, &actor(auth), if_match(headers))
-        .await?;
-    Ok(())
+    service
+        .edit_locked(locked, actor, if_match, |snapshot| {
+            let tls_obj = snapshot
+                .as_object_mut()
+                .ok_or_else(malformed_snapshot)?
+                .entry("tls")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| ControlApiError::Internal {
+                    message: "stored tls section is malformed".to_owned(),
+                })?;
+            if tls_obj
+                .get("public_domain")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+                && !public_domain.is_empty()
+            {
+                tls_obj.insert("public_domain".into(), json!(public_domain));
+            }
+            let dns_obj = tls_obj
+                .entry("dns_provider")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| ControlApiError::Internal {
+                    message: "stored dns_provider section is malformed".to_owned(),
+                })?;
+            if !dns_obj.contains_key("kind") {
+                dns_obj.insert("kind".into(), json!("cloudflare"));
+            }
+            dns_obj.insert("zones".into(), zones);
+            Ok(())
+        })
+        .await
+        .map(drop)
 }
 
 fn record_value_from_create(body: &CreateDomainZoneRecordBody) -> Value {

@@ -297,6 +297,9 @@ impl AppState {
     /// With a service configured, `/api/v1/config` (export, replace, versions,
     /// rollback) and the per-module config routes are mounted.
     pub fn with_config_service(mut self, service: Arc<ConfigService>) -> Self {
+        if self.is_cluster_sub_node() {
+            service.set_sub_node(true);
+        }
         self.config = Some(service);
         self
     }
@@ -384,6 +387,9 @@ impl AppState {
 
     /// Attaches the cluster role on the shared state (interior mutability).
     pub(crate) fn attach_cluster_role(&self, role: Role) {
+        if let Some(service) = &self.config {
+            service.set_sub_node(role == Role::SubNode);
+        }
         *self
             .cluster_role
             .lock()

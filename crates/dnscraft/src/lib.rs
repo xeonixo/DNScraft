@@ -427,8 +427,7 @@ pub async fn build_with_enrollment(
         CONFIG_NODE_ID,
     ));
     // A sub-node takes its configuration from the master's first snapshot, so
-    // it never seeds from TOML: a seeded v1 would make the master's v1 a no-op
-    // on apply (`apply_synced_config` skips the version it already holds).
+    // it never seeds from TOML: the master replaces a local version anyway.
     if cluster.as_ref().map(|c| c.role) != Some(Role::SubNode) {
         seed_config_store(&config_service, snapshot).await?;
     }

@@ -12,7 +12,7 @@ use serde_json::json;
 use crate::error::ControlApiError;
 
 const LIST_FETCH_FAILED: &str = "filter_list.fetch_failed";
-const LIST_TOO_LARGE: &str = "filter_list.too_large";
+pub(crate) const LIST_TOO_LARGE: &str = "filter_list.too_large";
 
 /// Rebuilds the filter snapshot from config and cached list bodies only (no network).
 pub async fn apply_filter_config_offline(
@@ -24,12 +24,20 @@ pub async fn apply_filter_config_offline(
 }
 
 /// Refreshes remote filter lists (and the services catalog when `All`) after a
-/// versioned config write; surfaces list-level fetch/size errors (GF2).
+/// versioned config write; surfaces the list-level fetch/size errors (GF2) for
+/// which `caused_by_write(list id, code)` holds.
 pub async fn refresh_filter_lists_after_config(
     engine: &FilterEngine,
     config: &FilterConfig,
+    caused_by_write: impl Fn(&str, &str) -> bool,
 ) -> Result<(), ControlApiError> {
-    let statuses = engine.update_lists(ListSelection::All).await;
+    let mut statuses = engine.update_lists(ListSelection::All).await;
+    statuses.retain(|status| {
+        status
+            .error_code
+            .as_deref()
+            .is_some_and(|code| caused_by_write(status.id.as_str(), code))
+    });
     if let Some(error) = list_level_error(&statuses, config) {
         return Err(error);
     }
@@ -43,7 +51,7 @@ pub async fn apply_filter_config(
     config: FilterConfig,
 ) -> Result<(), ControlApiError> {
     apply_filter_config_offline(engine, config.clone()).await?;
-    refresh_filter_lists_after_config(engine, &config).await
+    refresh_filter_lists_after_config(engine, &config, |_, _| true).await
 }
 
 /// Maps a [`FilterError`] to a forwarded module error.
@@ -56,11 +64,15 @@ pub fn filter_error(error: FilterError) -> ControlApiError {
 
 fn list_level_error(statuses: &[ListStatus], config: &FilterConfig) -> Option<ControlApiError> {
     for status in statuses {
-        let code = status.error_code.as_deref()?;
+        let Some(code) = status.error_code.as_deref() else {
+            continue;
+        };
         if code != LIST_FETCH_FAILED && code != LIST_TOO_LARGE {
             continue;
         }
-        let list = config.lists.iter().find(|entry| entry.id == status.id)?;
+        let Some(list) = config.lists.iter().find(|entry| entry.id == status.id) else {
+            continue;
+        };
         if !list.enabled {
             continue;
         }

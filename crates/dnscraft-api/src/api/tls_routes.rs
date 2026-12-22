@@ -24,10 +24,11 @@ use serde_json::{Map, Value, json};
 use crate::Secret;
 use crate::api::auth::Authenticated;
 use crate::api::config_routes::{
-    actor, if_match, json_body, module_error, relay_config_family_write, service, stored_snapshot,
+    actor, if_match, json_body, module_error, relay_config_family_write, section_mut, service,
+    stored_snapshot,
 };
 use crate::api::response::success;
-use crate::config_apply::ConfigActor;
+use crate::config_apply::{ConfigActor, ConfigService};
 use crate::error::ControlApiError;
 use crate::notifications::{EVENT_CERT_EXPIRING, EVENT_DYNDNS_FAILURE, TlsWebhook};
 use crate::server::AppState;
@@ -228,19 +229,25 @@ pub(crate) async fn put_tls(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    let section = snapshot
-        .get_mut("tls")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| ControlApiError::Internal {
-            message: "stored config snapshot is malformed".to_owned(),
-        })?;
-    *section = tls.as_object().cloned().unwrap_or_default();
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let data = save_tls(service(&state)?, &actor(auth), if_match(&headers), tls).await?;
+    Ok(success(data).into_response())
+}
+
+/// Validates and stores the whole TLS section.
+pub(crate) async fn save_tls(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    tls: Value,
+) -> Result<Value, ControlApiError> {
+    validate_tls(&tls)?;
+    let (version, ()) = service
+        .edit(actor, if_match, |snapshot| {
+            *section_mut(snapshot, "tls")? = tls.as_object().cloned().unwrap_or_default();
+            Ok(())
+        })
         .await?;
-    Ok(success(json!({ "version": version, "tls": tls })).into_response())
+    Ok(json!({ "version": version, "tls": tls }))
 }
 
 /// `DELETE /api/v1/tls` — clear the TLS config section.
@@ -261,20 +268,22 @@ pub(crate) async fn delete_tls(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    let section = snapshot
-        .get_mut("tls")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| ControlApiError::Internal {
-            message: "stored config snapshot is malformed".to_owned(),
-        })?;
-    let removed = !section.is_empty();
-    section.clear();
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let data = clear_tls(service(&state)?, &actor(auth), if_match(&headers)).await?;
+    Ok(success(data).into_response())
+}
+
+/// Clears the TLS section.
+pub(crate) async fn clear_tls(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+) -> Result<Value, ControlApiError> {
+    let (version, removed) = service
+        .edit(actor, if_match, |snapshot| {
+            Ok(!std::mem::take(section_mut(snapshot, "tls")?).is_empty())
+        })
         .await?;
-    Ok(success(json!({ "version": version, "deleted": removed })).into_response())
+    Ok(json!({ "version": version, "deleted": removed }))
 }
 
 // ---------------------------------------------------------------------------

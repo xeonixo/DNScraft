@@ -14,16 +14,18 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use dnscraft_filtering::{ListStatus, ServiceCatalog};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::auth::Authenticated;
 use crate::api::config_routes::{
-    IdBody, actor, array, array_mut, if_match, json_body, module_error, relay_config_family_write,
-    remove_by_id, service, stored_snapshot, upsert_by_id, valid_id,
+    IdBody, actor, array, array_mut, delete_by_id, if_match, json_body, module_error,
+    relay_config_family_write, service, stored_snapshot, upsert_by_id, valid_id,
 };
 use crate::api::response::{success, unix_rfc3339};
-use crate::config_apply::{list_source_path_is_safe, list_source_url_is_safe};
+use crate::config_apply::{
+    ConfigActor, ConfigService, list_source_path_is_safe, list_source_url_is_safe,
+};
 use crate::error::ControlApiError;
 use crate::mcp_backend::rfc3339;
 use crate::server::AppState;
@@ -124,7 +126,6 @@ pub(crate) async fn put_filter_set(
     body: Result<Json<FilterSetBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
     let set = json_body(body, "filtering.config.invalid")?.into_json()?;
-    let id = set["id"].as_str().unwrap_or_default().to_owned();
     if let Some(response) = relay_config_family_write(
         &state,
         "PUT",
@@ -137,22 +138,32 @@ pub(crate) async fn put_filter_set(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    let replaced = upsert_by_id(
-        array_mut(&mut snapshot, "filtering", "sets")?,
-        &id,
-        set.clone(),
-    );
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let data = save_filter_set(service(&state)?, &actor(auth), if_match(&headers), set).await?;
+    Ok(success(data).into_response())
+}
+
+/// Creates or replaces a validated filter set.
+pub(crate) async fn save_filter_set(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    set: Value,
+) -> Result<Value, ControlApiError> {
+    let id = set["id"].as_str().unwrap_or_default();
+    let (version, replaced) = service
+        .edit(actor, if_match, |snapshot| {
+            Ok(upsert_by_id(
+                array_mut(snapshot, "filtering", "sets")?,
+                id,
+                set.clone(),
+            ))
+        })
         .await?;
-    Ok(success(json!({
+    Ok(json!({
         "version": version,
         "filter_set": set,
         "created": !replaced,
     }))
-    .into_response())
 }
 
 /// `DELETE /api/v1/filter-sets` — body `{ "id": "..." }`.
@@ -175,17 +186,16 @@ pub(crate) async fn delete_filter_set(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    remove_by_id(array_mut(&mut snapshot, "filtering", "sets")?, &body.id).ok_or_else(|| {
-        ControlApiError::NotFound {
-            what: format!("filter set {}", body.id),
-        }
-    })?;
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
-        .await?;
-    Ok(success(json!({ "version": version, "deleted": true, "id": body.id })).into_response())
+    let data = delete_by_id(
+        service(&state)?,
+        &actor(auth),
+        if_match(&headers),
+        ("filtering", "sets"),
+        "filter set",
+        &body.id,
+    )
+    .await?;
+    Ok(success(data).into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -301,7 +311,6 @@ pub(crate) async fn put_filter_list(
     body: Result<Json<FilterListBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
     let list = json_body(body, "filtering.config.invalid")?.into_json()?;
-    let id = list["id"].as_str().unwrap_or_default().to_owned();
     if let Some(response) = relay_config_family_write(
         &state,
         "PUT",
@@ -314,22 +323,32 @@ pub(crate) async fn put_filter_list(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    let replaced = upsert_by_id(
-        array_mut(&mut snapshot, "filtering", "lists")?,
-        &id,
-        list.clone(),
-    );
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let data = save_filter_list(service(&state)?, &actor(auth), if_match(&headers), list).await?;
+    Ok(success(data).into_response())
+}
+
+/// Creates or replaces a validated filter list.
+pub(crate) async fn save_filter_list(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    list: Value,
+) -> Result<Value, ControlApiError> {
+    let id = list["id"].as_str().unwrap_or_default();
+    let (version, replaced) = service
+        .edit(actor, if_match, |snapshot| {
+            Ok(upsert_by_id(
+                array_mut(snapshot, "filtering", "lists")?,
+                id,
+                list.clone(),
+            ))
+        })
         .await?;
-    Ok(success(json!({
+    Ok(json!({
         "version": version,
         "filter_list": list,
         "created": !replaced,
     }))
-    .into_response())
 }
 
 /// `DELETE /api/v1/filter-lists` — body `{ "id": "..." }`.
@@ -352,17 +371,16 @@ pub(crate) async fn delete_filter_list(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    remove_by_id(array_mut(&mut snapshot, "filtering", "lists")?, &body.id).ok_or_else(|| {
-        ControlApiError::NotFound {
-            what: format!("filter list {}", body.id),
-        }
-    })?;
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
-        .await?;
-    Ok(success(json!({ "version": version, "deleted": true, "id": body.id })).into_response())
+    let data = delete_by_id(
+        service(&state)?,
+        &actor(auth),
+        if_match(&headers),
+        ("filtering", "lists"),
+        "filter list",
+        &body.id,
+    )
+    .await?;
+    Ok(success(data).into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -449,7 +467,7 @@ pub(crate) async fn list_services(
 }
 
 /// Body of `PUT /api/v1/filtering/services/{service_id}`.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ServiceToggleBody {
     filter_set_id: String,
@@ -466,7 +484,31 @@ pub(crate) async fn put_service(
     body: Result<Json<ServiceToggleBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
     let body = json_body(body, "filtering.service.invalid")?;
-    if !valid_id(&service_id) || !valid_id(&body.filter_set_id) {
+    if let Some(response) = relay_config_family_write(
+        &state,
+        "PUT",
+        &format!("/api/v1/filtering/services/{service_id}"),
+        json!(body),
+        auth.clone(),
+        &headers,
+    )
+    .await?
+    {
+        return Ok(response.into_response());
+    }
+    let data = set_service(&state, &actor(auth), if_match(&headers), &service_id, body).await?;
+    Ok(success(data).into_response())
+}
+
+/// Blocks or allows one catalog service in one filter set.
+pub(crate) async fn set_service(
+    state: &AppState,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    service_id: &str,
+    body: ServiceToggleBody,
+) -> Result<Value, ControlApiError> {
+    if !valid_id(service_id) || !valid_id(&body.filter_set_id) {
         return Err(service_error(
             "filtering.service.invalid",
             "id is malformed",
@@ -476,41 +518,45 @@ pub(crate) async fn put_service(
         .service_catalog()
         .and_then(|provider| provider.catalog())
         .ok_or_else(|| service_error("filtering.catalog.unavailable", "no services catalog"))?;
-    if catalog.get(&service_id).is_none() {
+    if catalog.get(service_id).is_none() {
         return Err(service_error(
             "filtering.service.unknown",
             "unknown service id",
         ));
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    let set = array_mut(&mut snapshot, "filtering", "sets")?
-        .iter_mut()
-        .find(|set| set.get("id").and_then(Value::as_str) == Some(body.filter_set_id.as_str()))
-        .ok_or_else(|| ControlApiError::NotFound {
-            what: format!("filter set {}", body.filter_set_id),
-        })?;
-    let list = set
-        .as_object_mut()
-        .ok_or_else(|| service_error("filtering.config.invalid", "filter set is not an object"))?
-        .entry("services")
-        .or_insert_with(|| json!([]));
-    let list = list
-        .as_array_mut()
-        .ok_or_else(|| service_error("filtering.config.invalid", "services is not a list"))?;
-    list.retain(|id| id.as_str() != Some(service_id.as_str()));
-    if body.enabled {
-        list.push(json!(service_id));
-    }
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let (version, ()) = service(state)?
+        .edit(actor, if_match, |snapshot| {
+            let set = array_mut(snapshot, "filtering", "sets")?
+                .iter_mut()
+                .find(|set| {
+                    set.get("id").and_then(Value::as_str) == Some(body.filter_set_id.as_str())
+                })
+                .ok_or_else(|| ControlApiError::NotFound {
+                    what: format!("filter set {}", body.filter_set_id),
+                })?;
+            let list = set
+                .as_object_mut()
+                .ok_or_else(|| {
+                    service_error("filtering.config.invalid", "filter set is not an object")
+                })?
+                .entry("services")
+                .or_insert_with(|| json!([]));
+            let list = list.as_array_mut().ok_or_else(|| {
+                service_error("filtering.config.invalid", "services is not a list")
+            })?;
+            list.retain(|id| id.as_str() != Some(service_id));
+            if body.enabled {
+                list.push(json!(service_id));
+            }
+            Ok(())
+        })
         .await?;
-    Ok(success(json!({
+    Ok(json!({
         "version": version,
         "service_id": service_id,
         "filter_set_id": body.filter_set_id,
         "enabled": body.enabled,
-    })))
+    }))
 }
 
 /// The `available: false` answer, with the configured locale echoed back.

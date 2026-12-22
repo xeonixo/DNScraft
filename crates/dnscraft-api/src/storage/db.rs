@@ -143,9 +143,9 @@ impl Db {
     /// Stores a config snapshot under an explicit version.
     ///
     /// Used by cluster sync to adopt the master's `config_version` verbatim.
-    /// SQLite accepts an explicit value in an `AUTOINCREMENT` primary key as
-    /// long as it does not collide with an existing row, so no migration is
-    /// needed; the master is the sole writer and never pushes an older version.
+    /// The master is authoritative: rows at or above `version` (a node that
+    /// stored its own writes) are removed in the same transaction, which also
+    /// makes `version` the current maximum.
     pub async fn config_version_insert_at(
         &self,
         version: i64,
@@ -153,8 +153,15 @@ impl Db {
     ) -> Result<i64, ControlApiError> {
         let snapshot = snapshot.to_owned();
         let created_at = self.now_unix();
-        self.with_conn(move |conn| config_version_insert_at(conn, version, &snapshot, created_at))
-            .await
+        self.transaction(move |conn| {
+            conn.execute(
+                "DELETE FROM config_versions WHERE version >= ?1",
+                params![version],
+            )
+            .map_err(db_err)?;
+            config_version_insert_at(conn, version, &snapshot, created_at)
+        })
+        .await
     }
 
     /// Loads the snapshot of a stored config version, or `None` when absent.

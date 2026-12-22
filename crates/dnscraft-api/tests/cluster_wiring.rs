@@ -817,6 +817,219 @@ async fn sub_node_put_config_is_relayed_to_the_master() {
     master.shutdown().await;
 }
 
+struct OneService(Arc<dnscraft_filtering::ServiceCatalog>);
+
+impl dnscraft_api::ServiceCatalogProvider for OneService {
+    fn catalog(&self) -> Option<Arc<dnscraft_filtering::ServiceCatalog>> {
+        Some(Arc::clone(&self.0))
+    }
+
+    fn updated_at(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// Every config-versioned module route, sent to a sub-node that had stored
+/// versions of its own before it joined.
+#[tokio::test]
+async fn sub_node_module_writes_reach_the_master_and_never_fork() {
+    use tower::ServiceExt as _;
+
+    let master_dir = TempDir::new("relay-all-master");
+    let node_dir = TempDir::new("relay-all-node");
+    let clock = Arc::new(ClusterClock::new(SystemTime::now()));
+
+    let (master_service, master_db) = service("master", ModuleAppliers::default()).await;
+    let catalog = dnscraft_filtering::ServiceCatalog::parse(
+        r#"{"blocked_services": [{"id": "video", "name": "Video", "rules": ["||video.example^"]}]}"#,
+        None,
+    )
+    .unwrap();
+    let master_state = AppState::new()
+        .with_clock(Arc::new(ApiClock::new(at(NOW))))
+        .with_config_service(Arc::clone(&master_service))
+        .with_db(master_db)
+        .with_backup_dir(master_dir.path())
+        .with_service_catalog(Arc::new(OneService(Arc::new(catalog))))
+        .with_tls_admin(Arc::new(RecordingAdmin {
+            calls: Mutex::new(Vec::new()),
+        }));
+    let mut master_options = ClusterRuntimeOptions::new(master_dir.path());
+    master_options.clock = clock.clone();
+    let master = ClusterRuntime::start(
+        master_config(master_dir.path()),
+        &master_state,
+        master_options,
+    )
+    .await
+    .unwrap();
+
+    let mut seeded = snapshot("master");
+    seeded["filtering"]["sets"] = json!([{ "id": "default", "custom_rules": "" }]);
+    master_service
+        .replace(seeded, &ConfigActor::local(), None)
+        .await
+        .unwrap();
+    let proposal = |id: &str| {
+        json!({
+            "id": id,
+            "domain": format!("{id}.example.com"),
+            "include_subdomains": false,
+            "reason": "test",
+            "created_at": NOW,
+            "expires_at": NOW + 3600,
+            "token_id": "tok",
+        })
+    };
+    let proposals = json!([proposal("p1"), proposal("p2")]);
+    let mut version = master_service
+        .mutate(&ConfigActor::local(), "test.seed", None, |snapshot| {
+            snapshot["filtering"]["sets"][0]["mcp_proposals"] = proposals;
+            Ok(true)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    // The node forked: it holds other content under the master's version.
+    let (node_service, node_db) = service("node-b", ModuleAppliers::default()).await;
+    for _ in 0..version {
+        node_service
+            .replace(snapshot("fork"), &ConfigActor::local(), None)
+            .await
+            .unwrap();
+    }
+    let node_status = Arc::new(ClusterStatusHandle::new());
+    let node_state = AppState::new()
+        .with_cluster_status(node_status.clone())
+        .with_clock(Arc::new(ApiClock::new(at(NOW))))
+        .with_config_service(Arc::clone(&node_service))
+        .with_db(node_db);
+    let mut node_options = ClusterRuntimeOptions::new(node_dir.path());
+    node_options.clock = clock;
+    node_options.status = node_status;
+    let token = master
+        .cluster_store()
+        .unwrap()
+        .mint_join_token("node-b")
+        .await
+        .unwrap();
+    node_options.join_token = Some(Secret::new(token.expose()));
+    node_options.master_cert_pem = Some(master.server_cert_pem().unwrap().to_owned());
+    let node = ClusterRuntime::start(
+        sub_node_config(
+            node_dir.path(),
+            &format!("https://{}", master.listen_addr().unwrap()),
+        ),
+        &node_state,
+        node_options,
+    )
+    .await
+    .unwrap();
+    let converged = || async {
+        for _ in 0..20_000 {
+            let node = node_service.current().await.unwrap();
+            if node == master_service.current().await.unwrap() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            node_service.current().await.unwrap(),
+            master_service.current().await.unwrap()
+        );
+    };
+    converged().await;
+
+    let writes = [
+        ("PUT", "/api/v1/policy/pause", json!({ "until": NOW + 60 })),
+        ("DELETE", "/api/v1/policy/pause", json!({})),
+        (
+            "PUT",
+            "/api/v1/filtering/services/video",
+            json!({ "filter_set_id": "default", "enabled": true }),
+        ),
+        (
+            "PUT",
+            "/api/v1/notifications",
+            json!({ "channels": [], "allowed_hosts": ["hooks.example.com"] }),
+        ),
+        (
+            "PUT",
+            "/api/v1/web-access",
+            json!({ "public_enabled": false, "allowed_cidrs": ["203.0.113.0/24"] }),
+        ),
+        (
+            "PUT",
+            "/api/v1/backups/settings",
+            json!({ "enabled": true, "retention_count": 3 }),
+        ),
+        (
+            "POST",
+            "/api/v1/filtering/custom-rules",
+            json!({ "domain": "ads.example.com", "include_subdomains": true }),
+        ),
+        (
+            "DELETE",
+            "/api/v1/filtering/custom-rules",
+            json!({ "domain": "ads.example.com" }),
+        ),
+        (
+            "POST",
+            "/api/v1/filtering/mcp-proposals/p1/confirm",
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/v1/filtering/mcp-proposals/p2/reject",
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/v1/domain-zones/attach",
+            json!({ "name": "example.org", "zone_id": "z1" }),
+        ),
+        (
+            "DELETE",
+            "/api/v1/domain-zones/attach/example.org",
+            json!({}),
+        ),
+    ];
+    for (method, uri, body) in writes {
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                40_000,
+            ))))
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = node_state.clone().router().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            axum::http::StatusCode::OK,
+            "{method} {uri}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        version += 1;
+        assert_eq!(
+            master_service.current().await.unwrap().0,
+            Some(version),
+            "{method} {uri} is stored on the master"
+        );
+        converged().await;
+    }
+
+    node.shutdown().await;
+    master.shutdown().await;
+}
+
 #[tokio::test]
 async fn sub_node_rollback_is_relayed_to_the_master() {
     use tower::ServiceExt as _;
@@ -1332,6 +1545,61 @@ async fn relayed_dedupe_keys_are_scoped_to_the_node_and_their_kind() {
 }
 
 /// Fails the first apply, then succeeds.
+/// Filtering applier that reports its start, then waits for a permit.
+struct Gated {
+    started: Arc<tokio::sync::Semaphore>,
+    proceed: Arc<tokio::sync::Semaphore>,
+}
+
+impl ApplyFiltering for Gated {
+    fn apply<'a>(&'a self, _config: &'a Value) -> ModuleFuture<'a> {
+        Box::pin(async move {
+            self.started.add_permits(1);
+            self.proceed.acquire().await.unwrap().forget();
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_redelivery_during_the_first_run_waits_for_its_answer() {
+    let started = Arc::new(tokio::sync::Semaphore::new(0));
+    let proceed = Arc::new(tokio::sync::Semaphore::new(0));
+    let (service, _) = service(
+        "master",
+        ModuleAppliers {
+            filtering: Some(Arc::new(Gated {
+                started: Arc::clone(&started),
+                proceed: Arc::clone(&proceed),
+            })),
+            ..ModuleAppliers::default()
+        },
+    )
+    .await;
+    let executor = Arc::new(ConfigWriteExecutor::new(
+        Arc::clone(&service),
+        Arc::new(ClusterClock::new(at(NOW))),
+    ));
+    let deliver = || {
+        let executor = Arc::clone(&executor);
+        tokio::spawn(async move { relay_config(&executor, "node-a", "req-1", None, "v1").await })
+    };
+
+    // The first delivery loses its connection while the write is applied.
+    let first = deliver();
+    started.acquire().await.unwrap().forget();
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let (second, third) = (deliver(), deliver());
+    proceed.add_permits(3);
+
+    for retry in [second, third] {
+        let retry = retry.await.unwrap();
+        assert_eq!(retry.body["data"]["version"], 1, "{retry:?}");
+    }
+    assert_eq!(service.current().await.unwrap().0, Some(1));
+}
+
 struct FailsOnce(AtomicBool);
 
 impl ApplyFiltering for FailsOnce {

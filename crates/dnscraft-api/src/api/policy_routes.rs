@@ -29,6 +29,7 @@ use crate::api::config_routes::{
     relay_config_family_write, service, stored_snapshot, valid_id,
 };
 use crate::api::response::success;
+use crate::config_apply::{ConfigActor, ConfigService};
 use crate::error::ControlApiError;
 use crate::server::AppState;
 
@@ -120,13 +121,23 @@ pub(crate) async fn put_record(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    let record = upsert_policy_record(&mut snapshot, body)?;
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let data = save_record(service(&state)?, &actor(auth), if_match(&headers), body).await?;
+    Ok(success(data).into_response())
+}
+
+/// Creates or replaces one local record.
+pub(crate) async fn save_record(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    body: RecordBody,
+) -> Result<Value, ControlApiError> {
+    let (version, record) = service
+        .edit(actor, if_match, |snapshot| {
+            upsert_policy_record(snapshot, body)
+        })
         .await?;
-    Ok(success(json!({ "version": version, "record": record })).into_response())
+    Ok(json!({ "version": version, "record": record }))
 }
 
 /// `DELETE /api/v1/policy/records` — remove the record `(name, type)`.
@@ -150,21 +161,29 @@ pub(crate) async fn delete_record(
     {
         return Ok(response.into_response());
     }
-    let name = key.name.clone();
-    let rtype = key.rtype.clone();
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    delete_policy_record(&mut snapshot, key)?;
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let data = remove_record(service(&state)?, &actor(auth), if_match(&headers), key).await?;
+    Ok(success(data).into_response())
+}
+
+/// Removes one local record.
+pub(crate) async fn remove_record(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    key: RecordKey,
+) -> Result<Value, ControlApiError> {
+    let (name, rtype) = (key.name.clone(), key.rtype.clone());
+    let (version, ()) = service
+        .edit(actor, if_match, |snapshot| {
+            delete_policy_record(snapshot, key)
+        })
         .await?;
-    Ok(success(json!({
+    Ok(json!({
         "version": version,
         "deleted": true,
         "name": name,
         "type": rtype,
     }))
-    .into_response())
 }
 
 /// `GET /api/v1/policy/client-ids` — the registry, in stored order. Bare-string
@@ -201,14 +220,24 @@ pub(crate) async fn create_client_id(
     {
         return Ok(response.into_response());
     }
+    let data = add_client_id(service(&state)?, &actor(auth), if_match(&headers), body).await?;
+    Ok(success(data).into_response())
+}
+
+/// Registers a Client ID.
+pub(crate) async fn add_client_id(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    body: ClientIdBody,
+) -> Result<Value, ControlApiError> {
     let id = body.id.clone();
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    register_client_id(&mut snapshot, body)?;
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let (version, _) = service
+        .edit(actor, if_match, |snapshot| {
+            register_client_id(snapshot, body)
+        })
         .await?;
-    Ok(success(json!({ "version": version, "client_id": id })).into_response())
+    Ok(json!({ "version": version, "client_id": id }))
 }
 
 /// `PUT /api/v1/policy/client-ids/{id}` — change the label and/or device of a
@@ -228,13 +257,31 @@ pub(crate) async fn put_client_id(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    let client_id = update_client_id(&mut snapshot, &id, patch)?;
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let data = patch_client_id(
+        service(&state)?,
+        &actor(auth),
+        if_match(&headers),
+        &id,
+        patch,
+    )
+    .await?;
+    Ok(success(data).into_response())
+}
+
+/// Changes the metadata of a registered Client ID.
+pub(crate) async fn patch_client_id(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    id: &str,
+    patch: ClientIdPatch,
+) -> Result<Value, ControlApiError> {
+    let (version, client_id) = service
+        .edit(actor, if_match, |snapshot| {
+            update_client_id(snapshot, id, patch)
+        })
         .await?;
-    Ok(success(json!({ "version": version, "client_id": client_id })).into_response())
+    Ok(json!({ "version": version, "client_id": client_id }))
 }
 
 /// `DELETE /api/v1/policy/client-ids/{id}` — revoke a Client ID.
@@ -251,13 +298,21 @@ pub(crate) async fn delete_client_id(
     {
         return Ok(response.into_response());
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
-    revoke_client_id(&mut snapshot, &id)?;
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let data = remove_client_id(service(&state)?, &actor(auth), if_match(&headers), &id).await?;
+    Ok(success(data).into_response())
+}
+
+/// Revokes a Client ID.
+pub(crate) async fn remove_client_id(
+    service: &ConfigService,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    id: &str,
+) -> Result<Value, ControlApiError> {
+    let (version, _) = service
+        .edit(actor, if_match, |snapshot| revoke_client_id(snapshot, id))
         .await?;
-    Ok(success(json!({ "version": version, "deleted": true, "id": id })).into_response())
+    Ok(json!({ "version": version, "deleted": true, "id": id }))
 }
 
 /// A `policy.config.invalid` error with `reason`.

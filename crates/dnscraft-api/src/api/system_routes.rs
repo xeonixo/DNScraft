@@ -12,12 +12,15 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 use crate::api::auth::Authenticated;
-use crate::api::config_routes::{actor, if_match, json_body, service, stored_snapshot};
+use crate::api::config_routes::{
+    actor, if_match, json_body, relay_config_family_write, service, stored_snapshot,
+};
 use crate::api::response::{success, unix_rfc3339};
+use crate::config_apply::ConfigActor;
 use crate::error::ControlApiError;
 use crate::server::AppState;
 use crate::system::{
@@ -104,7 +107,7 @@ pub(crate) async fn get_backups(
 }
 
 /// Body of `PUT /api/v1/web-access`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WebAccessBody {
     public_enabled: bool,
@@ -132,16 +135,55 @@ pub(crate) async fn put_web_access(
     body: Result<Json<WebAccessBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
     let body = json_body(body, "control_api.web_access.invalid")?;
-    let allowed_cidrs: Vec<String> = body
-        .allowed_cidrs
-        .iter()
-        .map(|cidr| cidr.trim().to_owned())
-        .collect();
+    // Checked on this node too: the setting opens its web UI as well.
     if body.public_enabled {
         refuse_public_with_bootstrap_auth(&state).await?;
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
+    if let Some(response) = relay_config_family_write(
+        &state,
+        "PUT",
+        "/api/v1/web-access",
+        json!(body),
+        auth.clone(),
+        &headers,
+    )
+    .await?
+    {
+        return Ok(response.into_response());
+    }
+    let data = save_web_access(&state, &actor(auth), if_match(&headers), body).await?;
+    Ok(success(data).into_response())
+}
+
+/// Stores the public web access setting.
+pub(crate) async fn save_web_access(
+    state: &AppState,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    body: WebAccessBody,
+) -> Result<Value, ControlApiError> {
+    let allowed_cidrs: Vec<&str> = body.allowed_cidrs.iter().map(|cidr| cidr.trim()).collect();
+    if body.public_enabled {
+        refuse_public_with_bootstrap_auth(state).await?;
+    }
+    let settings = json!({
+        "public_enabled": body.public_enabled,
+        "allowed_cidrs": allowed_cidrs,
+    });
+    let (version, _) = service(state)?
+        .edit(actor, if_match, |snapshot| {
+            Ok(settings_mut(snapshot)?.insert("web_access".to_owned(), settings))
+        })
+        .await?;
+    Ok(json!({
+        "version": version,
+        "public_enabled": body.public_enabled,
+        "allowed_cidrs": allowed_cidrs,
+    }))
+}
+
+/// The `control_api_settings` section, created when absent.
+fn settings_mut(snapshot: &mut Value) -> Result<&mut Map<String, Value>, ControlApiError> {
     snapshot
         .as_object_mut()
         .ok_or_else(|| ControlApiError::Internal {
@@ -152,22 +194,7 @@ pub(crate) async fn put_web_access(
         .as_object_mut()
         .ok_or_else(|| ControlApiError::Internal {
             message: "control_api_settings is not an object".to_owned(),
-        })?
-        .insert(
-            "web_access".to_owned(),
-            json!({
-                "public_enabled": body.public_enabled,
-                "allowed_cidrs": allowed_cidrs,
-            }),
-        );
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
-        .await?;
-    Ok(success(json!({
-        "version": version,
-        "public_enabled": body.public_enabled,
-        "allowed_cidrs": allowed_cidrs,
-    })))
+        })
 }
 
 /// Refuse public UI while bootstrap auth is still the only protection.
@@ -231,7 +258,7 @@ pub(crate) async fn delete_web_ban(
 }
 
 /// Body of `PUT /api/v1/backups/settings`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BackupSettingsBody {
     enabled: bool,
@@ -246,6 +273,29 @@ pub(crate) async fn put_backup_settings(
     body: Result<Json<BackupSettingsBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
     let body = json_body(body, BACKUPS_INVALID)?;
+    if let Some(response) = relay_config_family_write(
+        &state,
+        "PUT",
+        "/api/v1/backups/settings",
+        json!(body),
+        auth.clone(),
+        &headers,
+    )
+    .await?
+    {
+        return Ok(response.into_response());
+    }
+    let data = save_backup_settings(&state, &actor(auth), if_match(&headers), body).await?;
+    Ok(success(data).into_response())
+}
+
+/// Stores backup enablement and retention.
+pub(crate) async fn save_backup_settings(
+    state: &AppState,
+    actor: &ConfigActor,
+    if_match: Option<&str>,
+    body: BackupSettingsBody,
+) -> Result<Value, ControlApiError> {
     if body.retention_count == 0 || body.retention_count > BACKUP_RETENTION_MAX {
         return Err(ControlApiError::Module {
             code: BACKUPS_INVALID,
@@ -259,31 +309,18 @@ pub(crate) async fn put_backup_settings(
             what: "backup directory".to_owned(),
         });
     }
-    let service = service(&state)?;
-    let mut snapshot = stored_snapshot(service).await?;
     let settings = BackupSettings {
         enabled: body.enabled,
         retention_count: body.retention_count,
     };
-    let section = snapshot
-        .as_object_mut()
-        .ok_or_else(|| ControlApiError::Internal {
-            message: "stored config is not an object".to_owned(),
-        })?
-        .entry(SETTINGS_SECTION)
-        .or_insert_with(|| json!({}));
-    let section = section
-        .as_object_mut()
-        .ok_or_else(|| ControlApiError::Internal {
-            message: "control_api_settings is not an object".to_owned(),
-        })?;
-    section.insert("backups".to_owned(), json!(settings));
-    let version = service
-        .replace(snapshot, &actor(auth), if_match(&headers))
+    let (version, _) = service(state)?
+        .edit(actor, if_match, |snapshot| {
+            Ok(settings_mut(snapshot)?.insert("backups".to_owned(), json!(settings)))
+        })
         .await?;
-    Ok(success(json!({
+    Ok(json!({
         "version": version,
         "enabled": settings.enabled,
         "retention_count": settings.retention_count,
-    })))
+    }))
 }

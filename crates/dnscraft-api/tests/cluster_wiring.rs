@@ -787,6 +787,8 @@ async fn sub_node_put_config_is_relayed_to_the_master() {
     for _ in 0..20_000 {
         if master_service.current().await.unwrap().0 == Some(seed + 1)
             && node_service.current().await.unwrap().0 == Some(seed + 1)
+            // The node acknowledges after storing.
+            && sync.node_lag("node-b").unwrap().lag == 0
         {
             break;
         }
@@ -799,6 +801,17 @@ async fn sub_node_put_config_is_relayed_to_the_master() {
         "relayed"
     );
     assert_eq!(sync.node_lag("node-b").unwrap().lag, 0);
+
+    // The request id is random: a per-process counter would repeat after a
+    // restart and hit this stored answer.
+    let key: String = rusqlite::Connection::open(dnscraft_api::cluster_db_path(master_dir.path()))
+        .unwrap()
+        .query_row("SELECT dedupe_key FROM relay_responses", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let id = key.strip_prefix("node-b/request/http-").expect(&key);
+    assert_eq!(id.len(), 36, "{key}");
 
     node.shutdown().await;
     master.shutdown().await;
@@ -1263,6 +1276,96 @@ async fn relayed_answer_survives_a_master_restart() {
 
     drop(restarted);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Relays a `PUT /api/v1/config` carrying `marker` as an admin.
+async fn relay_config(
+    executor: &ConfigWriteExecutor,
+    node_id: &str,
+    request_id: &str,
+    idempotency_key: Option<&str>,
+    marker: &str,
+) -> RelayResponse {
+    executor
+        .execute(
+            node_id,
+            request_id,
+            admin_actor(),
+            "PUT".to_owned(),
+            "/api/v1/config".to_owned(),
+            snapshot(marker),
+            None,
+            idempotency_key.map(str::to_owned),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn relayed_dedupe_keys_are_scoped_to_the_node_and_their_kind() {
+    let (service, _) = service("master", ModuleAppliers::default()).await;
+    let executor =
+        ConfigWriteExecutor::new(Arc::clone(&service), Arc::new(ClusterClock::new(at(NOW))));
+
+    // Each write is new: same request id on another node, same key on another
+    // node, then a request id equal to a key and a key equal to a request id.
+    for (version, (node, request, key)) in (1..).zip([
+        ("node-a", "http-1", Some("key-1")),
+        ("node-b", "http-1", None),
+        ("node-b", "http-2", Some("key-1")),
+        ("node-a", "key-1", None),
+        ("node-a", "http-3", Some("http-1")),
+    ]) {
+        let response = relay_config(&executor, node, request, key, &format!("v{version}")).await;
+        assert_eq!(
+            response.body["data"]["version"], version,
+            "{node} {request}"
+        );
+    }
+
+    // Genuine retries of the first write are still answered from the cache.
+    for (request, key) in [("http-1", None), ("http-9", Some("key-1"))] {
+        let retry = relay_config(&executor, "node-a", request, key, "v1").await;
+        assert_eq!(retry.body["data"]["version"], 1);
+    }
+    assert_eq!(service.current().await.unwrap().0, Some(5));
+}
+
+/// Fails the first apply, then succeeds.
+struct FailsOnce(AtomicBool);
+
+impl ApplyFiltering for FailsOnce {
+    fn apply<'a>(&'a self, _config: &'a Value) -> ModuleFuture<'a> {
+        Box::pin(async move {
+            if self.0.swap(true, Ordering::SeqCst) {
+                return Ok(());
+            }
+            Err(ControlApiError::Internal {
+                message: "injected".to_owned(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn relayed_server_errors_are_not_remembered() {
+    let (service, _) = service(
+        "master",
+        ModuleAppliers {
+            filtering: Some(Arc::new(FailsOnce(AtomicBool::new(false)))),
+            ..ModuleAppliers::default()
+        },
+    )
+    .await;
+    let executor =
+        ConfigWriteExecutor::new(Arc::clone(&service), Arc::new(ClusterClock::new(at(NOW))));
+
+    let first = relay_config(&executor, "node-a", "req-1", Some("key-1"), "applied").await;
+    assert!(first.status >= 500, "{first:?}");
+
+    let retry = relay_config(&executor, "node-a", "req-1", Some("key-1"), "applied").await;
+    assert_eq!(retry.status, 200, "{retry:?}");
+    assert_eq!(service.current().await.unwrap().0, Some(1));
 }
 
 #[tokio::test]
@@ -2611,14 +2714,26 @@ async fn master_ingest_is_per_node_and_acks_only_contiguously() {
     assert_eq!(ingest.highest_seq("node-a").await.unwrap(), 1);
     assert_eq!(ingest.highest_seq("node-b").await.unwrap(), 1);
 
-    // A gap at seq 2 must not advance node-a's ack past it.
+    // A batch past seq 2 means node-a no longer has it: the gap is skipped so
+    // the rows after it are acknowledged instead of being resent forever.
     let third = remote_record("a3", 3);
     assert_eq!(
         ingest
             .ingest("node-a", 3, 3, std::slice::from_ref(&third))
             .await
             .unwrap(),
-        1
+        3
+    );
+    assert_eq!(ingest.highest_seq("node-a").await.unwrap(), 3);
+    assert_eq!(ingest.highest_seq("node-b").await.unwrap(), 1);
+    // A resend, a late row from inside the gap and an overlapping batch all
+    // keep the cursor on the contiguous run.
+    assert_eq!(
+        ingest
+            .ingest("node-a", 3, 3, std::slice::from_ref(&third))
+            .await
+            .unwrap(),
+        3
     );
     let second = remote_record("a2", 2);
     assert_eq!(
@@ -2627,6 +2742,13 @@ async fn master_ingest_is_per_node_and_acks_only_contiguously() {
             .await
             .unwrap(),
         3
+    );
+    assert_eq!(
+        ingest
+            .ingest("node-a", 3, 4, &[third, remote_record("a4", 4)])
+            .await
+            .unwrap(),
+        4
     );
 }
 

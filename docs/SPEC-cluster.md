@@ -90,7 +90,10 @@ timeouts.
   (same rule as control-api: never `0.0.0.0`/`::`) and is separate from the
   public DNS listeners. It is never reachable from the public internet.
 - If the connection drops, the sub-node reconnects with exponential backoff and
-  reconciles during the handshake (§ Configuration synchronisation).
+  reconciles during the handshake (§ Configuration synchronisation). Every failed
+  attempt is retried at the capped backoff until shutdown, including a rejection
+  by the master (`5xx`, revoked or unknown node, protocol mismatch), which is
+  also logged; the node reports the master as unreachable meanwhile.
 
 ### Node identity and join
 
@@ -338,10 +341,14 @@ still replicated so any node can adopt a view without a per-node diff.
 
 The master keeps the answer to each relayed write in `data_dir/db/cluster.db`
 (`relay_responses`, keyed by the dedupe key) for 24 h, so a retry that spans a
-master restart returns the stored answer and is not applied twice. If storing
-the answer fails after the write was applied, the failure is logged and the
-answer is still returned; the retry window is then best-effort for that one
-write.
+master restart returns the stored answer and is not applied twice. The dedupe
+key is the authenticated `node_id` plus either the `request_id` or the
+`Idempotency-Key`, in separate namespaces: neither another node nor the other
+kind of key can match a stored answer. `request_id` is random, so it is also
+unique across sub-node restarts. A `5xx` answer is not stored, so a retry runs
+the write again. If storing the answer fails after the write was applied, the
+failure is logged and the answer is still returned; the retry window is then
+best-effort for that one write.
 
 ### TLS certificate distribution
 
@@ -422,9 +429,10 @@ alternative write endpoints.
    same RBAC check to the actor and operation** before executing the canonical
    handler. A sub-node cannot assert a stronger role than the actor holds.
 4. The master executes the existing control-api path (validate → persist →
-   atomic apply → audit), stores the `Idempotency-Key` response for at least
-   24 h, writes the audit entry with `node_id` = originating sub-node, and
-   returns the normal `{data}` / `{error}` envelope plus status code.
+   atomic apply → audit), stores the response (unless `5xx`) for 24 h
+   (§ Durable relayed answers), writes the audit entry with `node_id` =
+   originating sub-node, and returns the normal `{data}` / `{error}` envelope
+   plus status code.
 5. The sub-node relays the response verbatim. The caller sees the same
    contract as on the master.
 
@@ -471,8 +479,8 @@ for **config-mutating** writes that carry both an `Idempotency-Key` and an
     `max_age`;
   - rows older than `max_age` (default 24 h) or above `queue_max_entries` are
     dropped with `cluster.offline_write_expired`.
-- The master deduplicates by `Idempotency-Key`, so a replay after an ambiguous
-  ack is safe; the queue is effectively exactly-once for keyed requests.
+- The master deduplicates by `Idempotency-Key` per node, so a replay after an
+  ambiguous ack is safe; the queue is effectively exactly-once for keyed requests.
 - Conflict/expiry reporting: `GET /api/v1/cluster/writes/{request_id}` returns the
   state, deadline and replay status (SPEC-control-api.md § Cluster contract); the
   node status also carries the queue counters.
@@ -550,9 +558,11 @@ logs are aggregated on the master only; sub-nodes keep a short local buffer
   payload**; a payload `node_id` mismatch is rejected with
   `cluster.log_stream.invalid`.
 - At most `max_inflight_batches` (default 4) are in flight. The master
-  acknowledges the highest **contiguous** `seq`; on a gap it returns the expected
-  `seq` and the sub-node resends from there. This gives strict per-node
-  ordering.
+  acknowledges the highest **contiguous** `seq`. The sub-node sends serially from
+  its oldest unacknowledged row, so a batch starting past that `seq` means the
+  rows between no longer exist there: the master logs `cluster.log_gap` with the
+  missing count and continues the contiguous run from that batch. This gives
+  strict per-node ordering.
 - Records are inserted into the master's query-log store preserving the
   originating `time` and `node_id`. Cross-node ordering is by timestamp only and
   is not guaranteed to be causal; per-node order is.
@@ -898,7 +908,8 @@ node_key = "data/cluster/node.key"   # prefer env / *_FILE in deployed configura
     write is applied twice (verified by config-version count and audit count).
 11. Query logs stream from each sub-node to the master in per-node `seq` order;
     replays after a lost ack produce zero duplicate rows in the master's query
-    log; the master acks the highest contiguous `seq`.
+    log; the master acks the highest contiguous `seq`, continuing after a
+    logged gap.
 12. Backfill after a master outage resumes from the persisted
     `last_acked_log_seq`; an outage shorter than `buffer_retention` backfills
     completely, a longer outage records `cluster.log_gap` and drops the oldest

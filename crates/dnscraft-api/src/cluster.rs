@@ -26,7 +26,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -67,7 +66,7 @@ use crate::api::tls_routes::validate_tls;
 use crate::cluster_status::{ClusterStatus, ClusterStatusHandle};
 use crate::config_apply::{ConfigActor, ConfigService};
 use crate::error::ControlApiError;
-use crate::query_log::QueryLog;
+use crate::query_log::{QueryLog, new_id};
 use crate::server::AppState;
 
 /// How long a relayed write's response is kept for `Idempotency-Key` replay.
@@ -964,7 +963,11 @@ impl WriteExecutor for ConfigWriteExecutor {
         // `request_id` is always present and stable across retries (including
         // keyless ones), so it is the primary dedupe key; the optional
         // `Idempotency-Key` is kept for callers that reuse it across requests.
-        if let Some(response) = self.cached(request_id).await? {
+        // Both are scoped to the authenticated node (a DNS label, so `/` ends
+        // it unambiguously) and kept in separate namespaces.
+        let request_key = format!("{node_id}/request/{request_id}");
+        let idempotency_key = idempotency_key.map(|key| format!("{node_id}/idempotency/{key}"));
+        if let Some(response) = self.cached(&request_key).await? {
             return Ok(response);
         }
         if let Some(key) = idempotency_key.as_deref()
@@ -975,7 +978,11 @@ impl WriteExecutor for ConfigWriteExecutor {
         let response = self
             .run(node_id, actor, &method, &path, body, if_match.as_deref())
             .await;
-        self.remember(request_id, &response).await;
+        // A 5xx is transient: remembering it would answer every retry with it.
+        if response.status >= 500 {
+            return Ok(response);
+        }
+        self.remember(&request_key, &response).await;
         if let Some(key) = idempotency_key {
             self.remember(&key, &response).await;
         }
@@ -1057,8 +1064,12 @@ impl LogOutbox for QueryLogOutbox {
             .outbox_rows(from_seq, max_records)
             .await
             .map(|rows| {
+                // The batch carries only its first seq, so a row past a hole
+                // would be stored under the wrong one.
                 rows.into_iter()
-                    .map(|(_, id, record)| LogRecord { id, record })
+                    .zip(from_seq..)
+                    .take_while(|((seq, ..), expected)| seq == expected)
+                    .map(|((_, id, record), _)| LogRecord { id, record })
                     .collect()
             })
             .map_err(internal)
@@ -1170,8 +1181,6 @@ impl ClientWriteExecutor {
     }
 }
 
-static RELAY_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 #[async_trait]
 impl WriteExecutor for ClientWriteExecutor {
     async fn execute(
@@ -1188,9 +1197,7 @@ impl WriteExecutor for ClientWriteExecutor {
         // The offline queue supplies its persisted request_id, which is the
         // master's dedupe key across replay attempts.
         let request_id = if request_id.is_empty() {
-            idempotency_key.clone().unwrap_or_else(|| {
-                format!("relay-{}", RELAY_COUNTER.fetch_add(1, Ordering::Relaxed))
-            })
+            format!("relay-{}", new_id().map_err(internal)?)
         } else {
             request_id.to_owned()
         };
@@ -1994,15 +2001,8 @@ async fn run_sub_node_loop(
         let mut stream = tokio::select! {
             stream = client.connect_with(last_applied, last_acked, &notify) => match stream {
                 Ok(stream) => stream,
-                Err(_) if *shutdown.borrow() => return,
-                Err(error) => {
-                    tracing::warn!(error = %error, "cluster sub-node could not connect");
-                    status.update(|status| {
-                        status.master_reachable = false;
-                        clear_transport(status);
-                    });
-                    return;
-                }
+                // Failed attempts are retried inside; this is the shutdown.
+                Err(_) => return,
             },
             _ = shutdown.changed() => return,
         };

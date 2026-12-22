@@ -797,11 +797,13 @@ impl ClusterClient {
         )
     }
 
-    /// Opens the stream, retrying transient failures with exponential backoff.
+    /// Opens the stream, retrying every failure with capped exponential backoff.
     ///
     /// Waits are driven by the injected [`Clock`] (no wall-clock sleeps) and
-    /// are interrupted by `shutdown`. Authentication, revocation and protocol
-    /// failures are returned immediately because retrying cannot fix them.
+    /// are interrupted by `shutdown`, the only case that returns an error. A
+    /// rejection by the master (a `5xx`, but also revocation or a protocol
+    /// mismatch) is logged and retried too: it can be resolved on the master,
+    /// and giving up would strand the node until its process restarts.
     pub async fn connect(
         &self,
         shutdown: &tokio::sync::Notify,
@@ -825,7 +827,9 @@ impl ClusterClient {
             {
                 Ok(stream) => return Ok(stream),
                 Err(ClusterError::MasterUnavailable) => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    tracing::warn!(error = %error, "cluster sub-node could not connect; retrying");
+                }
             }
 
             let delay = backoff.next_delay();

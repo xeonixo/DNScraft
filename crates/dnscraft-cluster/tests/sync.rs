@@ -217,7 +217,7 @@ async fn start_master(name: &str) -> Master {
     // rustls; time then only moves when a test advances it.
     let clock = Arc::new(ManualClock::new(SystemTime::now()));
     let ca = ClusterCa::load_or_generate(&dir.path().join("ca.pem")).unwrap();
-    let store = ClusterStore::open_in_memory(clock.clone(), TOKEN_TTL)
+    let store = ClusterStore::open(&dir.path().join("cluster.db"), clock.clone(), TOKEN_TTL)
         .await
         .unwrap();
     let server = ClusterServer::start(
@@ -338,6 +338,56 @@ async fn reconnect_with_a_stale_node_gets_the_current_snapshot() {
     assert_eq!(lag.lag, 0);
 
     drop(stream);
+    master.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn connect_retries_a_master_error_until_it_recovers_or_shuts_down() {
+    let master = start_master("retry-500").await;
+    let client = client_for(&master, "node-a").await;
+    let db = rusqlite::Connection::open(master.dir.path().join("cluster.db")).unwrap();
+    let shutdown = tokio::sync::Notify::new();
+
+    // Without its registry table the master answers every request with a 500.
+    db.execute_batch("ALTER TABLE cluster_nodes RENAME TO hidden")
+        .unwrap();
+    let error = client.open_stream().await.err().unwrap();
+    assert!(!matches!(error, ClusterError::MasterUnavailable));
+
+    let connect = client.connect(&shutdown);
+    tokio::pin!(connect);
+    for _ in 0..50 {
+        master.clock.advance(Duration::from_secs(60));
+        let attempt = tokio::time::timeout(Duration::from_millis(5), &mut connect).await;
+        assert!(attempt.is_err(), "connect gave up on a master error");
+    }
+    db.execute_batch("ALTER TABLE hidden RENAME TO cluster_nodes")
+        .unwrap();
+    let mut stream = None;
+    for _ in 0..1_000 {
+        master.clock.advance(Duration::from_secs(60));
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(5), &mut connect).await {
+            stream = Some(result.unwrap());
+            break;
+        }
+    }
+    assert_eq!(stream.expect("never reconnected").node_id(), "node-a");
+
+    // Shutdown ends the retries while the master is still failing.
+    db.execute_batch("ALTER TABLE cluster_nodes RENAME TO hidden")
+        .unwrap();
+    let stop = async {
+        loop {
+            shutdown.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        result = client.connect(&shutdown) => assert!(result.is_err()),
+        () = stop => unreachable!(),
+        () = tokio::time::sleep(Duration::from_secs(10)) => panic!("shutdown was ignored"),
+    }
+
     master.server.shutdown().await;
 }
 

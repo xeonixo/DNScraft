@@ -1,6 +1,5 @@
 //! Sub-node HTTP config writes relayed to the master (SPEC-cluster § Live relay).
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Json;
@@ -13,9 +12,8 @@ use crate::api::auth::Authenticated;
 use crate::api::response::{success, unix_rfc3339};
 use crate::config_apply::ConfigActor;
 use crate::error::ControlApiError;
+use crate::query_log::new_id;
 use crate::server::AppState;
-
-static HTTP_RELAY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Live relay executor installed on a sub-node by [`crate::ClusterRuntime`].
 #[derive(Clone)]
@@ -67,10 +65,9 @@ pub(crate) async fn relay_config_write_if_sub_node(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let relayed_actor = relayed_actor(actor, auth)?;
-    let request_id = format!(
-        "http-{}",
-        HTTP_RELAY_COUNTER.fetch_add(1, Ordering::Relaxed)
-    );
+    // Random, not counted: the id must stay unique across restarts, because the
+    // master and the offline queue both remember it.
+    let request_id = format!("http-{}", new_id()?);
     let write = WriteRelay {
         request_id: request_id.clone(),
         idempotency_key: idempotency_key.clone(),

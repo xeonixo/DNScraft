@@ -15,8 +15,9 @@ use axum::http::{Request, StatusCode};
 use dnscraft_api::{
     AppState, Audit, ClientEnricher, ClientView, ConfigActor, ConfigService, ConfigStore, Db,
     IpTruncate, ManualClock, ModuleAppliers, Order, OrderBy, QueryLog, QueryLogFilter,
-    QueryLogPage,
+    QueryLogIngest, QueryLogOutbox, QueryLogPage,
 };
+use dnscraft_cluster::{LogIngest as _, LogOutbox as _};
 use dnscraft_filtering::{BlockMode, ListId, Reason, RuleSource, SetId};
 use dnscraft_listeners::{
     AnswerRecord, ManualClock as ListenerClock, QueryEvent, QueryEventSink, emit_event,
@@ -891,6 +892,38 @@ async fn query_log_outbox_cursor_advances_only_contiguously() {
 
     assert_eq!(log.ack(3).await.unwrap(), 3);
     assert_eq!(log.next_seq().await.unwrap(), 4);
+}
+
+#[tokio::test]
+async fn query_log_outbox_drains_past_rows_dropped_after_the_acked_ones() {
+    let (log, _clock) = harness(dnscraft_api::QueryLogConfig::default()).await;
+    let master_db = Db::open_in_memory(Arc::new(ManualClock::new(base_time())))
+        .await
+        .unwrap();
+    let master = QueryLogIngest::new(Arc::new(QueryLog::new(
+        master_db,
+        dnscraft_api::QueryLogConfig::default(),
+        "master",
+    )));
+    let outbox = QueryLogOutbox::new(Arc::clone(&log));
+    // Rows 1-2 are acked and stay in the local log; 3-4 expire unacked.
+    let events = (1..=6).map(|i| sample_event(at_secs(BASE_SECS - 100 + i), i as usize));
+    log.insert_batch(events.collect()).await.unwrap();
+    let acked = outbox.fetch_batch(1, 2).await.unwrap();
+    assert_eq!(master.ingest("node-a", 1, 2, &acked).await.unwrap(), 2);
+    outbox.ack(2).await.unwrap();
+    assert_eq!(outbox.prune(at_secs(BASE_SECS - 95)).await.unwrap(), 2);
+
+    // The hole must not be sent under the seqs of the dropped rows.
+    assert!(outbox.fetch_batch(3, 10).await.unwrap().is_empty());
+    let from = outbox.next_unacked_seq().await.unwrap();
+    assert_eq!(from, 5);
+    let batch = outbox.fetch_batch(from, 10).await.unwrap();
+    assert_eq!(batch.len(), 2);
+    let highest = master.ingest("node-a", 5, 6, &batch).await.unwrap();
+    assert_eq!(highest, 6, "the master must ack the rows after the gap");
+    outbox.ack(highest).await.unwrap();
+    assert_eq!(outbox.next_unacked_seq().await.unwrap(), 7);
 }
 
 #[tokio::test]

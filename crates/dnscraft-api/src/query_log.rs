@@ -1011,10 +1011,10 @@ impl QueryLog {
 
     /// Highest contiguous outbox `seq` stored for `node_id` (`0` when none).
     ///
-    /// A gap (or a record dropped before insert) stops the cursor at the last
-    /// sequence before it, so the master never acknowledges rows it does not
-    /// have. Used by the master when a sub-node reconnects to compute the
-    /// backfill cursor (`master_highest_log_seq`).
+    /// The cursor moves past a gap only when [`Self::ingest_remote`] learns that
+    /// the node no longer has the missing rows. Used by the master when a
+    /// sub-node reconnects to compute the backfill cursor
+    /// (`master_highest_log_seq`).
     pub async fn highest_remote_seq(&self, node_id: &str) -> Result<u64, ControlApiError> {
         let node_id = node_id.to_owned();
         let seq: i64 = self
@@ -1031,8 +1031,12 @@ impl QueryLog {
     /// `(node_id, seq)` (`ON CONFLICT DO NOTHING`); the same record id is
     /// allowed on another node. A repeated `seq` carrying a different record
     /// id is rejected as `control_api.query_log.invalid`. Returns the highest
-    /// *contiguous* `seq` stored for the node after the batch, so a gap never
-    /// acknowledges rows past it.
+    /// *contiguous* `seq` stored for the node after the batch.
+    ///
+    /// A node sends serially from its oldest unacknowledged row, so a batch
+    /// starting past the contiguous run means the rows between no longer exist
+    /// there. The gap is logged (`cluster.log_gap`) and the run restarts at
+    /// this batch; otherwise the node would resend it forever.
     pub async fn ingest_remote(
         &self,
         node_id: &str,
@@ -1074,10 +1078,21 @@ impl QueryLog {
 
         let node_for_tx = node_id.clone();
         let batch_len = rows.len() as u64;
-        let (highest, inserted_ids) = self
+        let (highest, missing, inserted_ids) = self
             .db
             .with_conn(move |conn| {
                 let tx = conn.transaction().map_err(db_err)?;
+                let before = highest_contiguous_seq(&tx, &node_for_tx)?;
+                let batch_start = rows
+                    .first()
+                    .and_then(|(_, seq, _)| i64::try_from(*seq).ok())
+                    .unwrap_or_default();
+                // An empty log has no run to interrupt.
+                let missing = if before > 0 {
+                    (batch_start - before - 1).max(0)
+                } else {
+                    0
+                };
                 let mut duplicates = 0u64;
                 let mut inserted_min_time: Option<i64> = None;
                 let mut inserted_ids = Vec::with_capacity(rows.len());
@@ -1208,7 +1223,11 @@ impl QueryLog {
                         }
                     }
                 }
-                let highest = highest_contiguous_seq(&tx, &node_for_tx)?;
+                let highest = if missing > 0 {
+                    contiguous_run_end(&tx, &node_for_tx, batch_start)?.max(before)
+                } else {
+                    highest_contiguous_seq(&tx, &node_for_tx)?
+                };
                 store_contiguous_seq(&tx, &node_for_tx, highest)?;
                 // A backfill older than the rollup's late-arrival window (a
                 // sub-node offline for hours) must be folded into the
@@ -1226,9 +1245,22 @@ impl QueryLog {
                         "cluster log ingest skipped duplicate rows"
                     );
                 }
-                Ok((u64::try_from(highest).unwrap_or_default(), inserted_ids))
+                Ok((
+                    u64::try_from(highest).unwrap_or_default(),
+                    missing,
+                    inserted_ids,
+                ))
             })
             .await?;
+        if missing > 0 {
+            tracing::warn!(
+                code = "cluster.log_gap",
+                node_id = %node_id,
+                first_seq,
+                missing,
+                "cluster log ingest skipped rows the sub-node no longer has"
+            );
+        }
         // Fan newly ingested remote rows into the live SSE stream so the
         // master's query-log UI sees sub-node traffic without a refresh.
         for id in inserted_ids {
@@ -1240,9 +1272,9 @@ impl QueryLog {
     /// Returns the next unacknowledged outbox `seq` for this node.
     ///
     /// This is the value the log sender resumes from (`acked + 1`). It is `1`
-    /// before the first record is inserted. When the buffer's oldest retained
-    /// row is already newer than `acked + 1` (the pruning dropped rows), the
-    /// oldest row wins so the gap is reported instead of retried forever.
+    /// before the first record is inserted. When the buffer's oldest unacked
+    /// row is already newer than `acked + 1` (the pruning dropped rows), that
+    /// row wins so the gap is reported instead of retried forever.
     pub async fn next_seq(&self) -> Result<i64, ControlApiError> {
         let key = outbox_key(ACKED_SEQ_PREFIX, &self.node_id);
         let node_id = self.node_id.clone();
@@ -1252,14 +1284,12 @@ impl QueryLog {
                 let oldest: Option<i64> = conn
                     .query_row(
                         "SELECT MIN(seq) FROM query_log
-                         WHERE node_id = ?1 AND seq IS NOT NULL",
-                        params![node_id],
+                         WHERE node_id = ?1 AND seq > ?2",
+                        params![node_id, acked],
                         |row| row.get(0),
                     )
                     .map_err(db_err)?;
-                Ok(oldest.map_or(acked.saturating_add(1), |oldest| {
-                    acked.saturating_add(1).max(oldest)
-                }))
+                Ok(oldest.unwrap_or(acked.saturating_add(1)))
             })
             .await
     }
@@ -1379,12 +1409,10 @@ fn outbox_key(prefix: &str, node_id: &str) -> String {
 /// Highest `seq` in the node's contiguous run starting at its lowest stored
 /// sequence (`0` when none).
 ///
-/// Finds the first stored sequence with no `seq + 1` successor: a gap makes
-/// every later sequence non-contiguous, so it is not acknowledged. The search
-/// resumes from the cursor persisted by [`store_contiguous_seq`] — everything
-/// below it was contiguous already — so a healthy stream costs a few index
-/// probes instead of a scan of the node's whole retained log. Falls back to a
-/// full scan when the cursor row was pruned.
+/// The search resumes from the cursor persisted by [`store_contiguous_seq`] —
+/// everything below it was contiguous or a logged gap — so a healthy stream
+/// costs a few index probes instead of a scan of the node's whole retained log.
+/// Falls back to a full scan when the cursor row was pruned.
 fn highest_contiguous_seq(conn: &Connection, node_id: &str) -> Result<i64, ControlApiError> {
     let key = outbox_key(CONTIGUOUS_SEQ_PREFIX, node_id);
     let cursor = read_counter(conn, &key, 0)?;
@@ -1403,6 +1431,16 @@ fn highest_contiguous_seq(conn: &Connection, node_id: &str) -> Result<i64, Contr
     } else {
         0
     };
+    contiguous_run_end(conn, node_id, start)
+}
+
+/// First stored `seq` at or after `start` with no `seq + 1` successor (`0` when
+/// none): a gap makes every later sequence non-contiguous.
+fn contiguous_run_end(
+    conn: &Connection,
+    node_id: &str,
+    start: i64,
+) -> Result<i64, ControlApiError> {
     conn.query_row(
         "SELECT COALESCE(MIN(q.seq), 0) FROM query_log q
          WHERE q.node_id = ?1 AND q.seq >= ?2

@@ -742,13 +742,44 @@ impl ClientEngine {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            prev.retained.clear();
-            prev.last_unifi.clear();
-            prev.ipv6_last_seen.clear();
-            let built = merge::build(&cfg.manual, &[], &[], &prev, &cfg, now)?;
+            // A node bound to a live profile it does not own receives the
+            // directory via cluster push; its poll must keep that directory
+            // (and age its entries) instead of wiping it. Only an unbound
+            // node — or a profile that was switched off — cleans UniFi data
+            // out.
+            let keeps_pushed_directory = cfg
+                .bound_profile(&self.inner.node_id)
+                .is_some_and(|p| p.connection.enabled)
+                && !cfg.is_sync_owner(&self.inner.node_id);
+            let (obs, nets) = if keeps_pushed_directory {
+                (
+                    self.inner
+                        .cached_obs
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                    self.inner
+                        .cached_nets
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                )
+            } else {
+                prev.retained.clear();
+                prev.last_unifi.clear();
+                prev.ipv6_last_seen.clear();
+                (Vec::new(), Vec::new())
+            };
+            let built = merge::build(&cfg.manual, &obs, &nets, &prev, &cfg, now)?;
             self.record_merge_stats(&built.stats);
             let ip_conflicts = built.stats.ip_conflicts;
-            let rebuilt = self.install_snapshot(built.lookup, built.state, &[], &[], true);
+            let rebuilt = self.install_snapshot(
+                built.lookup,
+                built.state,
+                &obs,
+                &nets,
+                !keeps_pushed_directory,
+            );
             let seq = self.inner.next_fetch_seq.load(Ordering::Relaxed);
             self.inner.installed_seq.store(seq, Ordering::Relaxed);
             self.persist_cache();

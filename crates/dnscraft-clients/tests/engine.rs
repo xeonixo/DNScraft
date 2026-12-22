@@ -1214,6 +1214,75 @@ async fn non_owner_sync_returns_not_owner() {
 }
 
 #[tokio::test]
+async fn non_owner_poll_keeps_the_pushed_directory() {
+    // The scheduler calls run_sync directly, without sync_now's not-owner
+    // guard. On a push-receiving non-owner that poll must keep the
+    // cluster-pushed directory (and age it) instead of wiping it.
+    let clock = Arc::new(ManualClock::new(start()));
+    let mut cfg = ClientsConfig {
+        unifi_profiles: vec![UnifiProfile {
+            id: "home".into(),
+            sync_owner: "master".into(),
+            connection: UnifiConfig {
+                enabled: true,
+                base_url: "https://192.0.2.1".into(),
+                site_id: None,
+                poll_interval: Duration::from_secs(60),
+                classic_clients: false,
+                tls: TlsMode::Insecure,
+            },
+        }],
+        ..ClientsConfig::default()
+    };
+    cfg.unifi_bindings.insert("master".into(), "home".into());
+    cfg.unifi_bindings.insert("garage".into(), "home".into());
+    let eng = ClientEngine::new_with_secret_and_node(
+        cfg,
+        unique_data_dir(),
+        Arc::clone(&clock) as Arc<_>,
+        Some(Secret::new(API_KEY)),
+        "garage",
+    )
+    .unwrap();
+    // Let the boot poll finish before the push lands.
+    await_scheduler_parked(&eng).await;
+
+    let phone_ip = IpAddr::from_str("198.51.100.10").unwrap();
+    eng.apply_unifi_directory(
+        vec![UnifiObservation {
+            id: ClientId::new("phone").unwrap(),
+            display_name: "Phone".into(),
+            macs: Vec::new(),
+            addresses: vec![phone_ip],
+            network_id: None,
+            last_seen: Some(start()),
+            online: true,
+        }],
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(eng.lookup().reverse(phone_ip).as_deref(), Some("phone.home.arpa"));
+
+    // The next scheduler poll must not drop the pushed name.
+    let before = eng.sync_attempts();
+    clock.advance(Duration::from_secs(70));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while eng.sync_attempts() <= before {
+        if tokio::time::Instant::now() >= deadline {
+            panic!("timed out waiting for the poll; status={:?}", eng.status());
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        eng.lookup().reverse(phone_ip).as_deref(),
+        Some("phone.home.arpa"),
+        "the poll wiped the cluster-pushed directory"
+    );
+}
+
+#[tokio::test]
 async fn set_api_key_rebuilds_gateway_so_rotation_takes_effect() {
     const KEY_B: &str = "rotated-unifi-api-key-do-not-leak";
     let mock = MockGateway::start(API_KEY, CertKind::SelfSigned).await;

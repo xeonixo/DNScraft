@@ -368,9 +368,19 @@ impl Shared {
         let mut proved = false;
         if answered {
             proved = saw;
+        }
+        // The name whose non-existence (of `qtype`) needs a validated denial
+        // proof: the question itself for a negative answer, or the in-zone
+        // tail of a CNAME chain that ends without a record of the queried
+        // type. Without that proof the answer is only partially proven and
+        // must not be Secure.
+        let nodata_at: Option<Name> = if answered {
+            chain_tail_nodata(&message.answers, qname, qtype)
+                .filter(|tail| zone.zone.zone_of(tail))
         } else {
-            // Negative answer: only a validated NSEC/NSEC3 proof makes it
-            // Secure. Anything unproven is Bogus, never silently Secure.
+            Some(qname.clone())
+        };
+        if let Some(target) = nodata_at {
             let mut proofs: Vec<Record> = Vec::new();
             for set in rrsets(&message.authorities, &zone.zone, |r| {
                 matches!(
@@ -394,17 +404,19 @@ impl Shared {
                 }
             }
             let denial = match message.rcode() {
-                Rcode::NXDOMAIN => Some(prove_nxdomain(&zone.zone, qname, &proofs, budget)),
-                Rcode::NOERROR => Some(prove_nodata(&zone.zone, qname, qtype, &proofs, budget)),
+                Rcode::NXDOMAIN => Some(prove_nxdomain(&zone.zone, &target, &proofs, budget)),
+                Rcode::NOERROR => Some(prove_nodata(&zone.zone, &target, qtype, &proofs, budget)),
                 _ => None,
             };
-            if let Some(denial) = denial {
-                proved = true;
-                status = match denial {
-                    Denial::Secure => status,
-                    Denial::Insecure(why) => status.combine(Status::from_insecure(why)),
-                    Denial::Bogus(reason) => return Ok(Status::Bogus(reason)),
-                };
+            match denial {
+                Some(Denial::Secure) => proved = proved || !answered,
+                Some(Denial::Insecure(why)) => {
+                    status = status.combine(Status::from_insecure(why));
+                    proved = proved || !answered;
+                }
+                Some(Denial::Bogus(reason)) => return Ok(Status::Bogus(reason)),
+                // No proof outcome at all: the denial is unproven.
+                None => proved = false,
             }
         }
         if !proved || outside {
@@ -412,6 +424,32 @@ impl Shared {
         }
         Ok(status)
     }
+}
+
+/// The tail of the CNAME chain from `qname` through `answers` (the same walk
+/// [`scrub`] keeps), when that chain ends without a record of the queried
+/// type — the NODATA answer that then needs its own denial proof. `None`
+/// when the chain is complete.
+fn chain_tail_nodata(answers: &[Record], qname: &Name, qtype: RecordType) -> Option<Name> {
+    let mut names = vec![qname.clone()];
+    let mut i = 0;
+    while i < names.len() && names.len() < MAX_SCRUB_CHAIN {
+        for r in answers {
+            if let RData::CNAME(target) = &r.rdata
+                && r.rtype() == RecordType::CNAME
+                && r.name == names[i]
+                && !names.contains(target)
+            {
+                names.push(target.clone());
+            }
+        }
+        i += 1;
+    }
+    let tail = names.last().cloned()?;
+    let complete = answers
+        .iter()
+        .any(|r| r.name == tail && (qtype == RecordType::ANY || r.rtype() == qtype));
+    (!complete).then_some(tail)
 }
 
 /// Whether a Bogus verdict on a forwarded answer is charged to the target that
@@ -780,6 +818,127 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, Status::Bogus(BogusReason::NoDenialProof));
+    }
+
+    #[tokio::test]
+    async fn cname_chain_without_a_tail_record_needs_its_denial_proven() {
+        use crate::dnssec::TrustAnchors;
+        use dnscraft_proto::{Class, RData};
+        use dnscraft_testkit::{
+            Hierarchy, ServerSpec, SigAlgorithm, SigningOptions, Zone, ZoneKey, sign_zone,
+        };
+        use hickory_proto::serialize::binary::BinEncodable;
+
+        // `alias` CNAMEs to `www`, which has an A but no AAAA record.
+        let origin = name("fz.test.");
+        let key = ZoneKey::generate(SigAlgorithm::default()).unwrap();
+        let zone = Zone::new("fz.test.")
+            .unwrap()
+            .with_soa("ns1.fz.test.", "hostmaster.fz.test.")
+            .unwrap()
+            .with_ns("fz.test.", "ns1.fz.test.")
+            .unwrap()
+            .with_a("ns1.fz.test.", std::net::Ipv4Addr::LOCALHOST)
+            .unwrap()
+            .with_a("www.fz.test.", std::net::Ipv4Addr::new(192, 0, 2, 7))
+            .unwrap()
+            .with_record(hickory_proto::rr::Record::from_rdata(
+                dnscraft_testkit::parse_name("alias.fz.test.").unwrap(),
+                3600,
+                hickory_proto::rr::RData::CNAME(hickory_proto::rr::rdata::CNAME(
+                    dnscraft_testkit::parse_name("www.fz.test.").unwrap(),
+                )),
+            ));
+        let signed = sign_zone(zone, &key, &SigningOptions::now()).unwrap();
+        let h = Hierarchy::start_with(vec![ServerSpec::new("ns1.fz.test.", signed).unwrap()])
+            .await
+            .unwrap();
+        let target = h.server("fz.test.").unwrap().addr();
+        let ds = key
+            .ds(&dnscraft_testkit::parse_name("fz.test.").unwrap())
+            .unwrap();
+        let bytes = ds.to_bytes().unwrap();
+        let anchors = TrustAnchors::from_records(&[Record {
+            name: origin.clone(),
+            class: Class::IN,
+            ttl: 3600,
+            rdata: RData::decode(&bytes, RecordType::DS, 0, bytes.len()).unwrap(),
+        }])
+        .unwrap();
+        let fz = ForwardZone {
+            id: ForwardZoneId::new("fz-test").unwrap(),
+            zone: origin.clone(),
+            targets: vec![target],
+            validate: true,
+        };
+        let r = crate::Resolver::new(crate::ResolverConfig {
+            root_hints: vec![target],
+            trust_anchors: anchors,
+            query_timeout: std::time::Duration::from_millis(500),
+            forward_zones: vec![fz.clone()],
+            ..crate::ResolverConfig::default()
+        })
+        .await
+        .unwrap();
+        let flags = RequestFlags::default();
+        let budget = ValidationBudget::default();
+
+        // NOERROR plus a validated CNAME whose chain never reaches an AAAA:
+        // the answer asserts "no AAAA at the tail", and that denial carries
+        // no proof. Secure here would overstate what was proven.
+        let cname_only =
+            forward_message(&r, &fz, &origin, "alias.fz.test.", RecordType::AAAA).await;
+        let cname_only = scrub(
+            cname_only,
+            &name("alias.fz.test."),
+            RecordType::AAAA,
+            &origin,
+            &ValidationBudget::default(),
+        );
+        assert_eq!(cname_only.rcode(), Rcode::NOERROR);
+        let status = r
+            .shared
+            .forwarded_status(
+                &fz,
+                &flags,
+                &name("alias.fz.test."),
+                RecordType::AAAA,
+                &cname_only,
+                &budget,
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(status, Status::Secure);
+        assert_eq!(status, Status::Bogus(BogusReason::NoDenialProof));
+
+        // Control: the same chain with the tail's A record present and
+        // validated stays a fully proven, Secure answer.
+        let mut complete =
+            forward_message(&r, &fz, &origin, "alias.fz.test.", RecordType::A).await;
+        let tail = forward_message(&r, &fz, &origin, "www.fz.test.", RecordType::A).await;
+        complete.answers.extend(tail.answers);
+        let complete = scrub(
+            complete,
+            &name("alias.fz.test."),
+            RecordType::A,
+            &origin,
+            &ValidationBudget::default(),
+        );
+        let status = r
+            .shared
+            .forwarded_status(
+                &fz,
+                &flags,
+                &name("alias.fz.test."),
+                RecordType::A,
+                &complete,
+                &budget,
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, Status::Secure);
     }
 
     #[tokio::test]

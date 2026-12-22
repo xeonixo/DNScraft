@@ -17,6 +17,7 @@
 
 mod cache;
 mod config;
+mod delegation;
 pub mod dnssec;
 mod error;
 mod forward;
@@ -90,6 +91,9 @@ struct Shared {
     counters: Counters,
     stats: ServerStats,
     inflight: inflight::Inflight,
+    /// Zone cuts learned while walking, so the next miss under them starts
+    /// there instead of at the root (see [`delegation`]).
+    delegations: delegation::Cache,
     /// One permit per upstream resolution (`max_concurrent_resolutions`).
     permits: Arc<Semaphore>,
     /// Keys whose last prefetch failed, with the time of that failure.
@@ -227,6 +231,7 @@ impl Resolver {
             counters,
             stats,
             inflight: inflight::Inflight::new(),
+            delegations: delegation::Cache::default(),
             permits,
             prefetch_failed: Mutex::new(HashMap::new()),
         });
@@ -350,12 +355,10 @@ impl Resolver {
         // stale answer goes out and the refresh continues detached in the
         // background, storing its result when it completes.
         if !self.shared.config.stale_answer_timeout.is_zero()
-            && let Some(stale_answer) = self.shared.cache.lookup_stale(
-                query,
-                &route,
-                now,
-                self.shared.config.serve_stale,
-            )
+            && let Some(stale_answer) =
+                self.shared
+                    .cache
+                    .lookup_stale(query, &route, now, self.shared.config.serve_stale)
         {
             // Misses for the same question and route share one upstream
             // resolution. DO is applied per waiter afterwards, because it
@@ -532,6 +535,11 @@ impl Resolver {
     /// result out of the cache.
     pub fn flush(&self, scope: FlushScope) -> FlushReport {
         tracing::debug!(?scope, "flushing cache");
+        if matches!(scope, FlushScope::All) {
+            // A full flush also forgets the remembered delegations: they are
+            // cached state just like answer entries.
+            self.shared.delegations.clear();
+        }
         FlushReport {
             evicted: self.shared.cache.flush(&scope),
         }
@@ -696,6 +704,9 @@ impl Shared {
             self.stats.clone(),
         );
         ctx.validate = !flags.checking_disabled && !self.config.trust_anchors.anchors().is_empty();
+        // Zone cuts learned by earlier walks: `resolve_once` starts at the
+        // deepest one covering this name instead of the root.
+        ctx.delegations = Some(&self.delegations);
         tracing::debug!(
             qname = %query.name,
             qtype = %query.qtype,

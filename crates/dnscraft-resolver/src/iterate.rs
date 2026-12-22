@@ -7,8 +7,11 @@ use std::sync::{Mutex, PoisonError};
 
 use dnscraft_proto::{Class, Message, Name, RData, Rcode, Record, RecordType};
 
+use dnscraft_common::clock::unix_seconds;
+
 use crate::BoxFuture;
 use crate::config::ResolverConfig;
+use crate::delegation::{self, Start};
 use crate::dnssec::nta;
 use crate::dnssec::status::{Status, Trust};
 use crate::dnssec::walk::{self, TtlCap, apply_caps, covered_type};
@@ -61,6 +64,8 @@ pub(crate) struct Context<'a> {
     /// check of this resolution (DNSKEY, DS, answers, denial proofs, nested
     /// DS walks), against CPU exhaustion (KeyTrap, NSEC3 hashing).
     pub dnssec_budget: crate::dnssec::ValidationBudget,
+    /// Zone cuts remembered across resolutions; `None` while priming.
+    pub delegations: Option<&'a delegation::Cache>,
     budget: Budget,
     /// Name server hosts looked up during this resolution: `Some` once
     /// resolved (empty when the lookup failed), `None` while in progress.
@@ -88,9 +93,26 @@ impl<'a> Context<'a> {
             zone_trust: Mutex::new(HashMap::new()),
             probes: std::sync::atomic::AtomicU32::new(0),
             dnssec_budget: crate::dnssec::ValidationBudget::default(),
+            delegations: None,
             budget: Budget::new(config.max_queries_per_resolve),
             ns_hosts: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The deepest remembered delegation covering `name`, when this
+    /// resolution may use it: a validating resolution needs an entry that
+    /// carries a chain of trust, not one learned without validation.
+    pub(crate) fn cached_start(&self, name: &Name, validate: bool) -> Option<Start> {
+        let cache = self.delegations?;
+        let (zone, entry) = cache.covering(name, self.config.clock.instant())?;
+        if validate && matches!(entry.trust, Trust::Off) {
+            return None;
+        }
+        Some(Start {
+            zone,
+            servers: entry.servers,
+            trust: entry.trust,
+        })
     }
 
     /// Sends one query; `Ok(None)` means the server gave no usable response.
@@ -572,141 +594,218 @@ fn resolve_once<'a>(
     validate: bool,
 ) -> BoxFuture<'a, Result<Outcome, ResolveError>> {
     Box::pin(async move {
-        let mut trust = if !validate {
-            Trust::Off
-        } else if nta::covers(&ctx.config.negative_trust_anchors, name) {
-            // RFC 7646: nothing below a negative trust anchor is validated.
-            Trust::Insecure
-        } else {
-            Trust::Anchor
-        };
         let mut chain = chain;
         chain.push((name.clone(), qtype));
-        let mut zone = Name::root();
-        let mut candidates: VecDeque<Candidate> = ctx
-            .stats
-            .order(ctx.roots)
-            .into_iter()
-            .map(Candidate::Addr)
-            .collect();
         let max_depth = ctx.limits.max_referral_depth;
 
-        // Addresses already taken from the current zone's referral (glue
-        // addresses in the candidate queue); glueless lookups share the same
-        // per-referral budget. At the root hop nothing came from a referral.
-        let mut referral_addrs = 0usize;
-        for hop in 0..=max_depth {
-            tracing::debug!(qname = %name, qtype = %qtype, zone = %zone, hop, "asking zone");
-            let mut verdict = None;
-            let mut glueless_tried = 0usize;
-            let mut mini = Minimiser::new(ctx.config.qname_minimisation, &zone, name);
-            while let Some(candidate) = candidates.pop_front() {
-                let server = match candidate {
-                    Candidate::Addr(addr) => addr,
-                    Candidate::Host(host) => {
-                        if glueless_tried >= MAX_GLUELESS_PER_CUT {
-                            tracing::debug!(zone = %zone, host = %host, "glueless name server cap reached");
-                            continue;
-                        }
-                        if zone.zone_of(&host) {
-                            // Resolving the host needs this very zone: a cycle.
-                            tracing::debug!(zone = %zone, host = %host, "skipping dependent name server");
-                            continue;
-                        }
-                        if referral_addrs >= MAX_ADDRS_PER_REFERRAL {
-                            // Glue already used the whole referral budget.
-                            tracing::debug!(zone = %zone, host = %host, "referral address cap reached");
-                            continue;
-                        }
-                        glueless_tried += 1;
-                        let resolved = resolve_host(ctx, &host, depth, &chain).await?;
-                        let chunk = take_glueless(ctx.stats.order(&resolved), referral_addrs);
-                        referral_addrs += chunk.len();
-                        for addr in chunk.into_iter().rev() {
-                            candidates.push_front(Candidate::Addr(addr));
-                        }
-                        continue;
-                    }
-                };
-                match ask_server(ctx, server, &zone, name, qtype, &mut mini).await? {
-                    Some((v, message)) => {
-                        // NXDOMAIN next to an RRset for the question: the
-                        // rcode is unsigned. In a secure zone that is Bogus
-                        // (assess_final); elsewhere the server is treated
-                        // as broken and the next one is asked.
-                        if matches!(v, Verdict::Final)
-                            && walk::nxdomain_contradicted(&message, &zone, name, qtype)
-                        {
-                            let settled = if validate {
-                                walk::settle(ctx, &zone, trust.clone(), server, &candidates).await?
-                            } else {
-                                Trust::Off
-                            };
-                            if !matches!(settled, Trust::Secure(_) | Trust::Bogus(_)) {
-                                tracing::debug!(%server, zone = %zone, "NXDOMAIN with data, treating server as lame");
-                                continue;
-                            }
-                        }
-                        verdict = Some((v, message, server));
-                        break;
-                    }
-                    None => {
-                        tracing::debug!(%server, zone = %zone, "lame or unusable response");
-                    }
+        // A remembered delegation for this name shortens the walk: start at
+        // the cut instead of the root. When its servers turn out unusable the
+        // cut is forgotten and the walk restarts from the root — a stale entry
+        // costs one round trip, never the resolution.
+        let mut start = ctx.cached_start(name, validate);
+        'attempt: loop {
+            let from_hint = start.is_some();
+            let mut trust = if !validate {
+                Trust::Off
+            } else if nta::covers(&ctx.config.negative_trust_anchors, name) {
+                // RFC 7646: nothing below a negative trust anchor is
+                // validated.
+                Trust::Insecure
+            } else {
+                start
+                    .as_ref()
+                    .map_or(Trust::Anchor, |hint| hint.trust.clone())
+            };
+            let mut zone;
+            let mut candidates: VecDeque<Candidate>;
+            // Addresses already taken from the current zone's referral (glue
+            // addresses in the candidate queue); glueless lookups share the
+            // same per-referral budget. At the root hop nothing came from a
+            // referral.
+            let mut referral_addrs;
+            match start.take() {
+                Some(hint) => {
+                    tracing::debug!(qname = %name, zone = %hint.zone, "starting at a cached delegation");
+                    zone = hint.zone;
+                    // The servers were filtered when the entry was learned
+                    // (glue) or are operator configuration (address overrides,
+                    // exempt from the network-data filter by design), so no
+                    // address filter runs here.
+                    candidates = hint.servers.iter().cloned().map(Candidate::Addr).collect();
+                    referral_addrs = candidates.len();
+                }
+                None => {
+                    zone = Name::root();
+                    candidates = ctx
+                        .stats
+                        .order(ctx.roots)
+                        .into_iter()
+                        .map(Candidate::Addr)
+                        .collect();
+                    referral_addrs = 0;
                 }
             }
-            match verdict {
-                None => return Err(ResolveError::Unreachable { zone }),
-                Some((Verdict::Final, message, server)) => {
-                    let trust = walk::settle(ctx, &zone, trust, server, &candidates).await?;
-                    let mut ttl_caps = Vec::new();
-                    let status = walk::assess_final(
-                        ctx,
-                        &zone,
-                        &trust,
-                        &message,
-                        name,
-                        qtype,
-                        server,
-                        &mut ttl_caps,
-                    )
-                    .await?;
-                    return Ok(Outcome {
-                        message,
-                        zone,
-                        status,
-                        ttl_caps,
-                        sig_cap: None,
-                    });
+            for hop in 0..=max_depth {
+                tracing::debug!(qname = %name, qtype = %qtype, zone = %zone, hop, "asking zone");
+                let mut verdict = None;
+                let mut glueless_tried = 0usize;
+                let mut mini = Minimiser::new(ctx.config.qname_minimisation, &zone, name);
+                while let Some(candidate) = candidates.pop_front() {
+                    let server = match candidate {
+                        Candidate::Addr(addr) => addr,
+                        Candidate::Host(host) => {
+                            if glueless_tried >= MAX_GLUELESS_PER_CUT {
+                                tracing::debug!(zone = %zone, host = %host, "glueless name server cap reached");
+                                continue;
+                            }
+                            if zone.zone_of(&host) {
+                                // Resolving the host needs this very zone: a cycle.
+                                tracing::debug!(zone = %zone, host = %host, "skipping dependent name server");
+                                continue;
+                            }
+                            if referral_addrs >= MAX_ADDRS_PER_REFERRAL {
+                                // Glue already used the whole referral budget.
+                                tracing::debug!(zone = %zone, host = %host, "referral address cap reached");
+                                continue;
+                            }
+                            glueless_tried += 1;
+                            let resolved = resolve_host(ctx, &host, depth, &chain).await?;
+                            let chunk = take_glueless(ctx.stats.order(&resolved), referral_addrs);
+                            referral_addrs += chunk.len();
+                            for addr in chunk.into_iter().rev() {
+                                candidates.push_front(Candidate::Addr(addr));
+                            }
+                            continue;
+                        }
+                    };
+                    match ask_server(ctx, server, &zone, name, qtype, &mut mini).await? {
+                        Some((v, message)) => {
+                            // NXDOMAIN next to an RRset for the question: the
+                            // rcode is unsigned. In a secure zone that is Bogus
+                            // (assess_final); elsewhere the server is treated
+                            // as broken and the next one is asked.
+                            if matches!(v, Verdict::Final)
+                                && walk::nxdomain_contradicted(&message, &zone, name, qtype)
+                            {
+                                let settled = if validate {
+                                    walk::settle(ctx, &zone, trust.clone(), server, &candidates)
+                                        .await?
+                                } else {
+                                    Trust::Off
+                                };
+                                if !matches!(settled, Trust::Secure(_) | Trust::Bogus(_)) {
+                                    tracing::debug!(%server, zone = %zone, "NXDOMAIN with data, treating server as lame");
+                                    continue;
+                                }
+                            }
+                            verdict = Some((v, message, server));
+                            break;
+                        }
+                        None => {
+                            tracing::debug!(%server, zone = %zone, "lame or unusable response");
+                        }
+                    }
                 }
-                Some((Verdict::Referral { cut, next }, message, server)) => {
-                    tracing::debug!(from = %zone, to = %cut, "following referral");
-                    trust = walk::descend(ctx, &zone, trust, &cut, &message, server, &candidates)
+                match verdict {
+                    None => {
+                        if from_hint {
+                            // The remembered servers of this cut are unusable;
+                            // forget it and walk from the root instead.
+                            if let Some(cache) = ctx.delegations {
+                                cache.remove(&zone);
+                            }
+                            tracing::debug!(zone = %zone, "cached delegation unusable; restarting from the root");
+                            continue 'attempt;
+                        }
+                        return Err(ResolveError::Unreachable { zone });
+                    }
+                    Some((Verdict::Final, message, server)) => {
+                        let trust = walk::settle(ctx, &zone, trust, server, &candidates).await?;
+                        let mut ttl_caps = Vec::new();
+                        let status = walk::assess_final(
+                            ctx,
+                            &zone,
+                            &trust,
+                            &message,
+                            name,
+                            qtype,
+                            server,
+                            &mut ttl_caps,
+                        )
                         .await?;
-                    zone = cut;
-                    if let Trust::Bogus(reason) = trust {
-                        // The chain of trust is broken: stop asking.
                         return Ok(Outcome {
                             message,
                             zone,
-                            status: Status::Bogus(reason),
-                            ttl_caps: Vec::new(),
+                            status,
+                            ttl_caps,
                             sig_cap: None,
                         });
                     }
-                    candidates = order_candidates(&ctx.stats, next);
-                    referral_addrs = candidates
-                        .iter()
-                        .filter(|c| matches!(c, Candidate::Addr(_)))
-                        .count();
+                    Some((Verdict::Referral { cut, next }, message, server)) => {
+                        tracing::debug!(from = %zone, to = %cut, "following referral");
+                        trust =
+                            walk::descend(ctx, &zone, trust, &cut, &message, server, &candidates)
+                                .await?;
+                        // Remember the working delegation so the next miss under
+                        // this cut can start here instead of at the root. A
+                        // negative trust anchor makes this name's trust
+                        // Insecure, which must not be recorded for a cut it
+                        // does not cover (the sibling zones would inherit it);
+                        // with anchors configured, only validating resolutions
+                        // learn, so nested address lookups cannot clobber a
+                        // good entry with an `Off` one.
+                        if let Some(cache) = ctx.delegations
+                            && !matches!(trust, Trust::Bogus(_))
+                            && !nta::covers(&ctx.config.negative_trust_anchors, name)
+                            && (validate || ctx.config.trust_anchors.anchors().is_empty())
+                        {
+                            let servers = next
+                                .iter()
+                                .filter_map(|c| match c {
+                                    Candidate::Addr(addr) => Some(*addr),
+                                    Candidate::Host(_) => None,
+                                })
+                                .collect::<Vec<_>>();
+                            let now = ctx.config.clock.instant();
+                            let now_unix = unix_seconds(ctx.config.clock.now()) as u64;
+                            if let Some(entry) = delegation::entry_from_referral(
+                                &cut,
+                                servers,
+                                &trust,
+                                &message.authorities,
+                                &message.additionals,
+                                now,
+                                now_unix,
+                            ) {
+                                cache.insert(cut.clone(), entry);
+                            }
+                        }
+                        zone = cut;
+                        if let Trust::Bogus(reason) = trust {
+                            // The chain of trust is broken: stop asking.
+                            return Ok(Outcome {
+                                message,
+                                zone,
+                                status: Status::Bogus(reason),
+                                ttl_caps: Vec::new(),
+                                sig_cap: None,
+                            });
+                        }
+                        candidates = order_candidates(&ctx.stats, next);
+                        referral_addrs = candidates
+                            .iter()
+                            .filter(|c| matches!(c, Candidate::Addr(_)))
+                            .count();
+                    }
+                    Some((Verdict::Lame, _, _)) => {}
                 }
-                Some((Verdict::Lame, _, _)) => {}
             }
+            // The walk ran out of referral depth without a verdict to act on.
+            return Err(ResolveError::ReferralDepthExceeded {
+                name: name.clone(),
+                limit: max_depth,
+            });
         }
-        Err(ResolveError::ReferralDepthExceeded {
-            name: name.clone(),
-            limit: max_depth,
-        })
     })
 }
 

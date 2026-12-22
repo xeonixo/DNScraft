@@ -602,10 +602,7 @@ async fn stale_answer_is_served_promptly_while_the_refresh_keeps_running() {
     let resolver = Resolver::new(config).await.unwrap();
     let q = query("www.corp.internal.", RecordType::A);
 
-    let first = resolver
-        .resolve(&q, RequestFlags::default())
-        .await
-        .unwrap();
+    let first = resolver.resolve(&q, RequestFlags::default()).await.unwrap();
     assert_eq!(first.source, AnswerSource::Recursion);
     let rdata = a_rdata(&first);
 

@@ -375,8 +375,7 @@ impl Shared {
         // type. Without that proof the answer is only partially proven and
         // must not be Secure.
         let nodata_at: Option<Name> = if answered {
-            chain_tail_nodata(&message.answers, qname, qtype)
-                .filter(|tail| zone.zone.zone_of(tail))
+            chain_tail_nodata(&message.answers, qname, qtype).filter(|tail| zone.zone.zone_of(tail))
         } else {
             Some(qname.clone())
         };
@@ -914,8 +913,7 @@ mod tests {
 
         // Control: the same chain with the tail's A record present and
         // validated stays a fully proven, Secure answer.
-        let mut complete =
-            forward_message(&r, &fz, &origin, "alias.fz.test.", RecordType::A).await;
+        let mut complete = forward_message(&r, &fz, &origin, "alias.fz.test.", RecordType::A).await;
         let tail = forward_message(&r, &fz, &origin, "www.fz.test.", RecordType::A).await;
         complete.answers.extend(tail.answers);
         let complete = scrub(

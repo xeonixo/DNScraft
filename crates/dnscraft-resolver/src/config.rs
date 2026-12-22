@@ -188,6 +188,15 @@ pub struct ResolverConfig {
     /// disables serve-stale. Default: one day.
     #[serde(with = "dnscraft_common::duration::serde")]
     pub serve_stale: Duration,
+    /// Grace period before an expired-but-serveable entry is served while
+    /// the refresh is still running: past this time the stale answer goes
+    /// out and the refresh continues in the background, so a silent
+    /// upstream failure cannot hold the client for the whole resolution
+    /// deadline (RFC 8767). [`Duration::ZERO`] disables the early answer;
+    /// stale is then served only after the upstream attempt has failed.
+    /// Default: one second.
+    #[serde(with = "dnscraft_common::duration::serde")]
+    pub stale_answer_timeout: Duration,
     /// Refresh popular cache entries shortly before they expire, without
     /// making the client wait. Default on.
     pub prefetch: bool,
@@ -319,6 +328,7 @@ impl Default for ResolverConfig {
             ttl_min: 0,
             ttl_max: 86_400,
             serve_stale: Duration::from_secs(86_400),
+            stale_answer_timeout: Duration::from_secs(1),
             prefetch: true,
             nameserver_addr_overrides: HashMap::new(),
             cache_capacity_bytes: None,
@@ -345,6 +355,7 @@ mod tests {
         assert_eq!(config.ttl_min, 0);
         assert_eq!(config.ttl_max, 86_400);
         assert_eq!(config.serve_stale, Duration::from_secs(86_400));
+        assert_eq!(config.stale_answer_timeout, Duration::from_secs(1));
         assert!(config.prefetch);
         assert_eq!(config.cache_capacity_bytes, None);
         assert_eq!(config.max_concurrent_resolutions, 1024);
@@ -372,13 +383,16 @@ mod tests {
         let mut value = serde_json::to_value(ResolverConfig::default()).unwrap();
         value["query_timeout"] = "90s".into();
         value["serve_stale"] = "1d".into();
+        value["stale_answer_timeout"] = "500ms".into();
         let config: ResolverConfig = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(config.query_timeout, Duration::from_secs(90));
         assert_eq!(config.serve_stale, Duration::from_secs(86_400));
+        assert_eq!(config.stale_answer_timeout, Duration::from_millis(500));
 
         let json = serde_json::to_value(&config).unwrap();
         assert_eq!(json["query_timeout"], "90s");
         assert_eq!(json["serve_stale"], "1d");
+        assert_eq!(json["stale_answer_timeout"], "500ms");
 
         value["serve_stale"] = "1x".into();
         assert!(serde_json::from_value::<ResolverConfig>(value).is_err());

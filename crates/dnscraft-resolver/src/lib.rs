@@ -343,6 +343,56 @@ impl Resolver {
                 zone: zone.zone.clone(),
             });
         }
+        // RFC 8767: when the cache still holds an expired-but-serveable
+        // entry, race the refresh against a short grace. A silent upstream
+        // failure (dropped packets, unresponsive servers) must not hold the
+        // client through the whole resolution deadline; past the grace the
+        // stale answer goes out and the refresh continues detached in the
+        // background, storing its result when it completes.
+        if !self.shared.config.stale_answer_timeout.is_zero()
+            && let Some(stale_answer) = self.shared.cache.lookup_stale(
+                query,
+                &route,
+                now,
+                self.shared.config.serve_stale,
+            )
+        {
+            // Misses for the same question and route share one upstream
+            // resolution. DO is applied per waiter afterwards, because it
+            // is not part of the key.
+            let key = inflight::Key::new(query, flags.checking_disabled, route.clone());
+            let shared = Arc::clone(&self.shared);
+            let inner_shared = Arc::clone(&shared);
+            let owned = query.clone();
+            let task_flags = flags.clone();
+            let refresh = tokio::spawn(async move {
+                shared
+                    .inflight
+                    .dedup(key, async move {
+                        inner_shared.resolve_limited(&owned, task_flags).await
+                    })
+                    .await
+            });
+            tokio::pin!(refresh);
+            let grace = self.shared.config.stale_answer_timeout;
+            tokio::select! {
+                result = &mut refresh => {
+                    let upstream = result.unwrap_or(Err(ResolveError::Overloaded));
+                    return self.serve_upstream(upstream, flags, query, &route);
+                }
+                _ = tokio::time::sleep(grace) => {
+                    tracing::debug!(
+                        qname = %query.name,
+                        qtype = %query.qtype,
+                        "serving stale within the refresh grace"
+                    );
+                    // Dropping the JoinHandle detaches the refresh: it keeps
+                    // running and stores its answer when it completes.
+                    return Ok(present(stale_answer, flags, query.qtype));
+                }
+            }
+        }
+
         // Misses for the same question and route share one upstream
         // resolution. DO is applied per waiter afterwards, because it is not
         // part of the key.
@@ -357,19 +407,30 @@ impl Resolver {
                 shared.resolve_limited(&owned, task_flags).await
             })
             .await;
+        self.serve_upstream(upstream, flags, query, &route)
+    }
+
+    /// Presents an upstream result to the client, with the RFC 8767
+    /// serve-stale fallback: serve an expired entry only when the
+    /// authoritative servers could not be reached. A timeout of every server
+    /// of a zone is reported as `Unreachable`. The stale answer is not
+    /// stored (that would refresh its TTL) and does not start prefetch,
+    /// which runs only for a fresh hit. Past the serve-stale window the
+    /// original error is returned; it is not rewritten to SERVFAIL.
+    fn serve_upstream(
+        &self,
+        upstream: Result<Answer, ResolveError>,
+        flags: RequestFlags,
+        query: &Query,
+        route: &types::Route,
+    ) -> Result<Answer, ResolveError> {
         match upstream {
             Ok(answer) => Ok(present(answer, flags, query.qtype)),
-            // RFC 8767: serve an expired entry only when the authoritative
-            // servers could not be reached. A timeout of every server of a
-            // zone is reported as `Unreachable`. The stale answer is not
-            // stored (that would refresh its TTL) and does not start prefetch,
-            // which runs only for a fresh hit. Past the serve-stale window the
-            // original error is returned; it is not rewritten to SERVFAIL.
             Err(err @ ResolveError::Unreachable { .. }) => {
                 let now = self.shared.config.clock.instant();
                 if let Some(answer) = self.shared.cache.lookup_stale(
                     query,
-                    &route,
+                    route,
                     now,
                     self.shared.config.serve_stale,
                 ) {

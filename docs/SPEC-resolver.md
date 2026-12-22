@@ -64,7 +64,7 @@ It knows nothing about filters, clients, or listeners; it takes a `Query` and re
 - Positive and negative cache (RFC 2308), bounded in MB, LRU-like eviction.
 - Configurable TTL clamping (default: min 0 s, max 86400 s).
 - Prefetch: popular entries are refreshed shortly before expiry.
-- Serve-stale (RFC 8767): expired entries up to 1 day when authoritative servers are unreachable.
+- Serve-stale (RFC 8767): expired entries up to 1 day when authoritative servers are unreachable. While a refresh is still running, the stale answer goes out after `stale_answer_timeout` (default 1 s) instead of holding the client through a silent upstream failure; the refresh continues in the background.
 - Flush all or per domain through the module API (used later by `control-api`).
 - Flush returns a `FlushReport { evicted }` count (WX4, proposed 2026-10-27; today's
   `flush` returns nothing). A domain scope removes the name and everything below it, all
@@ -126,6 +126,7 @@ cache_size_mb = 64
 ttl_min = 0
 ttl_max = 86400
 serve_stale = "1d"
+stale_answer_timeout = "1s"
 prefetch = true
 outgoing_ipv6 = true
 negative_trust_anchors = []

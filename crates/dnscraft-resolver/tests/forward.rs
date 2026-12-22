@@ -577,6 +577,59 @@ async fn cancelling_the_first_caller_does_not_fail_the_others() {
 }
 
 #[tokio::test]
+async fn stale_answer_is_served_promptly_while_the_refresh_keeps_running() {
+    let h = Hierarchy::start().await.unwrap();
+    // Live target first, then a bound-but-silent socket: after the swap the
+    // refresh times out slowly (a silent outage), which is exactly the case
+    // where waiting for the full upstream attempt would delay the client.
+    let live = Target::spawn_with(
+        Ipv4Addr::new(192, 0, 2, 80),
+        2,
+        Duration::ZERO,
+        Rcode::NOERROR,
+    )
+    .await;
+    let (silent, _keep) = silent_addr().await;
+    let clock = manual_clock();
+    let mut config = config_for(&h);
+    config.clock = clock.clone();
+    config.query_timeout = Duration::from_secs(10);
+    config.serve_stale = Duration::from_secs(86_400);
+    config.stale_answer_timeout = Duration::from_millis(300);
+    config.prefetch = false;
+    let zone = forward("corp.internal.", vec![live.addr]);
+    config.forward_zones = vec![zone.clone()];
+    let resolver = Resolver::new(config).await.unwrap();
+    let q = query("www.corp.internal.", RecordType::A);
+
+    let first = resolver
+        .resolve(&q, RequestFlags::default())
+        .await
+        .unwrap();
+    assert_eq!(first.source, AnswerSource::Recursion);
+    let rdata = a_rdata(&first);
+
+    // Expired, but inside the serve-stale window.
+    clock.advance(Duration::from_secs(3));
+    resolver
+        .apply_forward_zones(vec![forward("corp.internal.", vec![silent])])
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let stale = resolver.resolve(&q, RequestFlags::default()).await.unwrap();
+    let waited = started.elapsed();
+    assert_eq!(stale.source, AnswerSource::Stale);
+    assert_eq!(a_rdata(&stale), rdata);
+    let ede = stale.ede.expect("stale answer carries EDE");
+    assert_eq!(ede.code, 3);
+    assert_eq!(ede.text.as_deref(), Some("Stale Answer"));
+    assert!(
+        waited < Duration::from_secs(3),
+        "stale answer was held back for the slow refresh: {waited:?}"
+    );
+}
+
+#[tokio::test]
 async fn flush_during_inflight_does_not_repopulate() {
     let h = Hierarchy::start().await.unwrap();
     let slow = Target::spawn_with(

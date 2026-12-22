@@ -782,6 +782,7 @@ cache_size_mb = 64
 ttl_min = 0
 ttl_max = 86400
 serve_stale = "1d"
+stale_answer_timeout = "1s"
 prefetch = true
 ipv6_cooldown = "1m"
 outgoing_ipv6 = true

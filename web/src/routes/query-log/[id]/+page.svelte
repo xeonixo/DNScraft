@@ -241,14 +241,9 @@
 							onclick={() => (selectedId = member.id)}
 						>
 							<span class="member-type mono">{member.query.type}</span>
-							<span class="member-summary mono"
-								>{displayText(memberSummary(member), 80).text}</span
-							>
+							<span class="member-summary mono">{displayText(memberSummary(member), 80).text}</span>
 							<span class="member-latency mono"
-								>{formatMilliseconds(
-									microsToMilliseconds(member.timings.total_us),
-									locale,
-								)}</span
+								>{formatMilliseconds(microsToMilliseconds(member.timings.total_us), locale)}</span
 							>
 						</button>
 					{/each}

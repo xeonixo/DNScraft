@@ -446,8 +446,13 @@ fn temp_allow_exact_beats_parent_list_block() {
         matches!(v, Verdict::Allowed(_)),
         "exact temp allow must beat ||parent^ block, got {v:?}"
     );
-    let parent = eng.match_name(&sid("s"), &dn("bblcdn.eu"), 1, t(1)).unwrap();
-    assert!(matches!(parent, Verdict::Blocked(_)), "parent still blocked: {parent:?}");
+    let parent = eng
+        .match_name(&sid("s"), &dn("bblcdn.eu"), 1, t(1))
+        .unwrap();
+    assert!(
+        matches!(parent, Verdict::Blocked(_)),
+        "parent still blocked: {parent:?}"
+    );
     let sibling = eng
         .match_name(&sid("s"), &dn("other.bblcdn.eu"), 1, t(1))
         .unwrap();

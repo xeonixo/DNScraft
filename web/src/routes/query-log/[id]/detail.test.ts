@@ -709,7 +709,9 @@ describe('burst lookup overview', () => {
 		const user = userEvent.setup();
 		render(Page);
 
-		expect(await screen.findByRole('heading', { name: m.querylog_section_lookup() })).toBeInTheDocument();
+		expect(
+			await screen.findByRole('heading', { name: m.querylog_section_lookup() }),
+		).toBeInTheDocument();
 		const chooser = screen.getByRole('listbox', { name: m.querylog_lookup_choose() });
 		const options = within(chooser).getAllByRole('option');
 		expect(options.map((option) => option.querySelector('.member-type')?.textContent)).toEqual([
@@ -723,9 +725,9 @@ describe('burst lookup overview', () => {
 		await user.click(options[2]);
 		expect(options[2]).toHaveAttribute('aria-selected', 'true');
 		expect(await screen.findByText('1 . alpn="h2"')).toBeInTheDocument();
-		const decision = screen.getByRole('heading', { name: m.querylog_section_decision() }).closest(
-			'section',
-		);
+		const decision = screen
+			.getByRole('heading', { name: m.querylog_section_decision() })
+			.closest('section');
 		expect(decision).not.toBeNull();
 		expect(within(decision!).getByText(m.querylog_stage_resolve())).toBeInTheDocument();
 		expect(within(decision!).queryByText(m.querylog_stage_filter_qname())).toBeNull();

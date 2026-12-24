@@ -104,7 +104,9 @@ struct Entry {
     /// itself outside it.
     message: Arc<Message>,
     dnssec: DnssecStatus,
-    ede: Option<ExtendedError>,
+    /// Shared so a hit only bumps a refcount under the lock and clones the
+    /// (string-allocating) value outside it.
+    ede: Option<Arc<ExtendedError>>,
     /// Clamped lifetime, in seconds.
     ttl: u32,
     expires_at: Instant,
@@ -131,6 +133,10 @@ struct Inner {
     epoch: u64,
 }
 
+/// What [`Inner::fresh_hit`] hands back: shared message, DNSSEC status,
+/// shared EDE and remaining TTL. Deep copies happen outside the lock.
+type FreshHit = (Arc<Message>, DnssecStatus, Option<Arc<ExtendedError>>, u32);
+
 impl Inner {
     fn next_stamp(&mut self) -> u64 {
         self.clock = self.clock.saturating_add(1);
@@ -138,13 +144,54 @@ impl Inner {
     }
 
     /// Marks `key` as most recently used.
+    ///
+    /// The old stamp's order slot is moved (its `Key` reused) instead of
+    /// removing and re-inserting a fresh clone.
     fn touch(&mut self, key: &Key) {
         let stamp = self.next_stamp();
         if let Some(entry) = self.map.get_mut(key) {
-            self.order.remove(&entry.last_used);
+            if let Some(moved) = self.order.remove(&entry.last_used) {
+                self.order.insert(stamp, moved);
+            } else {
+                self.order.insert(stamp, key.clone());
+            }
             entry.last_used = stamp;
-            self.order.insert(stamp, key.clone());
         }
+    }
+
+    /// Fresh-hit bookkeeping with a single map lookup: validates freshness,
+    /// bumps the hit counter and moves the LRU slot (the old slot's `Key` is
+    /// reused instead of cloned). An absent or expired entry is a miss and
+    /// touches nothing. Returns the shared message, DNSSEC status, shared
+    /// EDE and remaining TTL; the lock caller does the deep copies outside
+    /// the lock.
+    fn fresh_hit(&mut self, key: &Key, now: Instant) -> Option<FreshHit> {
+        // Disjoint field borrows: `entry` pins `map`, while the stamp bump
+        // and the LRU move touch `clock` / `order`.
+        let Inner {
+            map, order, clock, ..
+        } = self;
+        let entry = map.get_mut(key)?;
+        if now >= entry.expires_at {
+            return None;
+        }
+        let ttl = remaining_ttl(entry.expires_at, now, entry.ttl);
+        let out = (
+            Arc::clone(&entry.message),
+            entry.dnssec,
+            entry.ede.clone(),
+            ttl,
+        );
+        let old_stamp = entry.last_used;
+        entry.hits = entry.hits.saturating_add(1);
+        *clock = clock.saturating_add(1);
+        entry.last_used = *clock;
+        if let Some(moved) = order.remove(&old_stamp) {
+            order.insert(*clock, moved);
+        } else {
+            order.insert(*clock, key.clone());
+        }
+        Some(out)
     }
 
     /// Removes `key` from the map, the order index and the byte count.
@@ -203,33 +250,25 @@ impl Cache {
     /// Fresh hit, with record TTLs rewritten to the remaining lifetime.
     /// `None` when the question is absent or expired for `route`.
     ///
+    /// One hash lookup on the hit path (see [`Inner::fresh_hit`]); `Key::new`
+    /// is the only remaining clone, and only refcount bumps of the message
+    /// and the EDE happen under the lock.
+    ///
     /// [`Answer::forward_zone`] is taken from `route`.
     #[doc(hidden)]
     pub fn lookup(&self, query: &Query, route: &Route, now: Instant) -> Option<Answer> {
         let mut inner = lock(&self.inner);
         let key = Key::new(query, route);
-        let (shared, dnssec, ede, ttl) = {
-            let entry = inner.map.get(&key)?;
-            if now >= entry.expires_at {
-                return None;
-            }
-            let ttl = remaining_ttl(entry.expires_at, now, entry.ttl);
-            (
-                Arc::clone(&entry.message),
-                entry.dnssec,
-                entry.ede.clone(),
-                ttl,
-            )
-        };
-        inner.touch(&key);
-        if let Some(entry) = inner.map.get_mut(&key) {
-            entry.hits = entry.hits.saturating_add(1);
-        }
+        let (message, dnssec, ede, ttl) = inner.fresh_hit(&key, now)?;
         drop(inner);
-        // The deep copy happens outside the global lock.
-        let mut message = Message::clone(&shared);
+        // The deep copies happen outside the global lock.
+        let mut message = Message::clone(&message);
         set_ttls(&mut message, ttl);
         message.header.ad = dnssec == DnssecStatus::Secure;
+        let ede = ede.map(|e| ExtendedError {
+            code: e.code,
+            text: e.text.clone(),
+        });
         Some(Answer {
             message,
             dnssec,
@@ -410,7 +449,7 @@ impl Cache {
             Entry {
                 message: stored,
                 dnssec,
-                ede,
+                ede: ede.map(Arc::new),
                 ttl,
                 expires_at,
                 size,
@@ -1242,7 +1281,7 @@ mod tests {
             assert_eq!(entry.message.answers[0].ttl, 30);
             assert_eq!(entry.message.authorities[0].ttl, 300);
             assert_eq!(entry.message.additionals[0].ttl, 50);
-            assert_eq!(entry.ede, Some(stored_ede));
+            assert_eq!(entry.ede.as_deref(), Some(&stored_ede));
         }
         assert!(cache.lookup(&q, &Route::Recursive, expired).is_none());
     }

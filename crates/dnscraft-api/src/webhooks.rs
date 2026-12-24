@@ -315,6 +315,51 @@ pub(crate) fn payload(
     })
 }
 
+/// Loads the configured webhook trust-root certificate files
+/// (`control_api.webhook_trust_roots`) as DER, for
+/// [`crate::AppState::with_webhook_trust_root`].
+///
+/// Each path must name a readable PEM file (every certificate section in it
+/// becomes a trust root, so one bundle can carry several CAs) or a single DER
+/// certificate. Garbage that parses as neither is rejected here, at startup,
+/// instead of surfacing as a delivery-time `client unavailable`.
+pub fn load_webhook_trust_roots(
+    paths: &[std::path::PathBuf],
+) -> Result<Vec<Vec<u8>>, ControlApiError> {
+    use rustls_pki_types::pem::PemObject;
+
+    let invalid = |reason: String| {
+        ControlApiError::from(NotificationError::new(
+            "control_api.notifications.invalid",
+            reason,
+        ))
+    };
+    let mut roots = Vec::new();
+    for path in paths {
+        let bytes = std::fs::read(path)
+            .map_err(|e| invalid(format!("read webhook trust root `{}`: {e}", path.display())))?;
+        let certs: Vec<Vec<u8>> = rustls_pki_types::CertificateDer::pem_slice_iter(&bytes)
+            .filter_map(|cert| cert.ok())
+            .map(|cert| cert.to_vec())
+            .collect();
+        // A file without PEM sections is accepted as one raw DER certificate.
+        let candidates = if certs.is_empty() { vec![bytes] } else { certs };
+        for der in candidates {
+            let mut probe = rustls::RootCertStore::empty();
+            probe
+                .add(rustls_pki_types::CertificateDer::from(der.clone()))
+                .map_err(|_| {
+                    invalid(format!(
+                        "webhook trust root `{}` does not hold a certificate",
+                        path.display()
+                    ))
+                })?;
+            roots.push(der);
+        }
+    }
+    Ok(roots)
+}
+
 impl From<NotificationError> for ControlApiError {
     fn from(error: NotificationError) -> Self {
         ControlApiError::Notification {
@@ -596,5 +641,43 @@ mod tests {
             ["code", "created_at", "id", "module", "params", "severity"]
         );
         assert_eq!(body["id"].as_str().unwrap().len(), 32);
+    }
+
+    /// Two self-signed certificates in one PEM bundle, plus the first one as
+    /// a lone DER file, all load; garbage and missing files are rejected.
+    #[test]
+    fn trust_roots_load_from_pem_bundles_and_der() {
+        let dir = std::env::temp_dir().join("dnscraft-webhook-trust-roots-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = rcgen::generate_simple_self_signed(vec!["ca-a.example".to_owned()]).unwrap();
+        let second = rcgen::generate_simple_self_signed(vec!["ca-b.example".to_owned()]).unwrap();
+        let bundle = dir.join("bundle.pem");
+        std::fs::write(
+            &bundle,
+            format!("{}{}", first.cert.pem(), second.cert.pem()),
+        )
+        .unwrap();
+        let der = dir.join("ca-a.der");
+        std::fs::write(&der, first.cert.der()).unwrap();
+
+        let paths = vec![bundle, der.clone()];
+        let roots = load_webhook_trust_roots(&paths).unwrap();
+        assert_eq!(roots.len(), 3, "two PEM sections plus one DER");
+        assert_eq!(roots[0], first.cert.der().to_vec());
+        assert_eq!(roots[1], second.cert.der().to_vec());
+        assert_eq!(roots[2], first.cert.der().to_vec());
+
+        let missing = vec![dir.join("missing.pem")];
+        let err = load_webhook_trust_roots(&missing).unwrap_err();
+        assert_eq!(err.code(), "control_api.notifications.invalid");
+        assert!(err.to_string().contains("missing.pem"), "{err}");
+
+        let garbage = dir.join("garbage.pem");
+        std::fs::write(&garbage, b"not a certificate").unwrap();
+        let err = load_webhook_trust_roots(&[garbage]).unwrap_err();
+        assert_eq!(err.code(), "control_api.notifications.invalid");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

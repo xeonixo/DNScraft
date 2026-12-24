@@ -127,4 +127,4 @@ pub use tls::{
     IssueRecord, StoreHealth, TlsActionFuture, TlsAdmin, TlsMode, TlsStatus, TlsStatusFuture,
     TlsStatusProvider, TlsValueFuture,
 };
-pub use webhooks::dispatch_alerts;
+pub use webhooks::{dispatch_alerts, load_webhook_trust_roots};

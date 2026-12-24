@@ -603,6 +603,7 @@ mod tests {
                 burst_factor: 3,
             },
             mcp: McpConfig::default(),
+            webhook_trust_roots: vec!["/etc/dnscraft/webhook-ca.pem".into()],
         }
     }
 

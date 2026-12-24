@@ -219,6 +219,20 @@ pub(crate) async fn start(
         .with_service_catalog(Arc::new(EngineServices {
             engine: Arc::clone(&engines.filtering),
         }));
+    // Private-CA webhook receivers: load the configured trust roots (PEM
+    // bundles or DER) so signature verification can be enabled in production.
+    if !api_config.webhook_trust_roots.is_empty() {
+        let roots = dnscraft_api::load_webhook_trust_roots(&api_config.webhook_trust_roots)
+            .map_err(|error| {
+                Error::startup(
+                    "dnscraft.startup.control_api",
+                    format!("webhook trust roots: {error}"),
+                )
+            })?;
+        for der in roots {
+            state = state.with_webhook_trust_root(der);
+        }
+    }
     if auth_config.local_login_enabled {
         state = state.with_local_login(local_accounts);
     }

@@ -7,6 +7,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use base64::engine::Engine as _;
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -188,4 +189,75 @@ async fn expiring_certificate_reaches_the_webhook_once_until_it_clears() {
     *expiring.0.lock().unwrap() = true;
     assert_eq!(dispatch_alerts(&state).await.unwrap(), 1);
     assert_eq!(received.lock().unwrap().len(), 2);
+}
+
+/// Same flow, but the trust root is driven by configuration like in
+/// production: the receiver's certificate sits in a PEM file on disk, is
+/// loaded through [`dnscraft_api::load_webhook_trust_roots`] (what the binary
+/// calls for `control_api.webhook_trust_roots`) and only then trusted.
+#[tokio::test]
+async fn configured_trust_root_file_verifies_the_webhook() {
+    let (address, cert_der, received) = start_receiver().await;
+    let dir = std::env::temp_dir().join(format!(
+        "dnscraft-alerts-config-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pem = dir.join("webhook-ca.pem");
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&cert_der);
+    std::fs::write(
+        &pem,
+        format!("-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n"),
+    )
+    .unwrap();
+
+    let expiring = Arc::new(Expiring(Mutex::new(true)));
+    let clock = Arc::new(ManualClock::new(
+        UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+    ));
+    let db = Db::open_in_memory(clock.clone()).await.unwrap();
+    let service = ConfigService::new(
+        ConfigStore::new(db.clone()),
+        Audit::new(db.clone()),
+        ModuleAppliers::default(),
+        "node-a",
+    );
+    let mut state = AppState::new()
+        .with_clock(clock)
+        .with_db(db)
+        .with_config_service(Arc::new(service))
+        .with_tls(expiring);
+    let trust_roots = dnscraft_api::load_webhook_trust_roots(std::slice::from_ref(&pem)).unwrap();
+    for der in trust_roots {
+        state = state.with_webhook_trust_root(der);
+    }
+
+    let (status, body) = call(
+        &state,
+        Method::PUT,
+        "/api/v1/notifications",
+        Some(json!({
+            "allowed_hosts": ["127.0.0.1"],
+            "allow_private_destinations": true,
+            "channels": [{
+                "id": "ops",
+                "type": "webhook",
+                "enabled": true,
+                "url": format!("https://127.0.0.1:{}/hook", address.port()),
+                "events": ["tls.cert.expiring"],
+                "secret": "tok"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert_eq!(dispatch_alerts(&state).await.unwrap(), 1);
+    assert_eq!(
+        received.lock().unwrap().as_slice(),
+        [Some("Bearer tok".to_owned())]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

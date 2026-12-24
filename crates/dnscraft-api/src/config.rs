@@ -254,6 +254,12 @@ pub struct ControlApiConfig {
     pub rate_limit: RateLimitConfig,
     /// MCP server configuration (`control_api.mcp.*` in the bootstrap TOML).
     pub mcp: McpConfig,
+    /// Webhook trust-root certificate files (`control_api.webhook_trust_roots`
+    /// in the bootstrap TOML): absolute paths to PEM bundles (every
+    /// certificate inside is trusted) or single DER certificates. They are
+    /// loaded at startup and let webhook delivery verify receivers behind a
+    /// private CA; PEM material itself never appears in the config file.
+    pub webhook_trust_roots: Vec<std::path::PathBuf>,
 }
 
 impl Default for ControlApiConfig {
@@ -269,6 +275,7 @@ impl Default for ControlApiConfig {
             query_log: QueryLogConfig::default(),
             rate_limit: RateLimitConfig::default(),
             mcp: McpConfig::default(),
+            webhook_trust_roots: Vec::new(),
         }
     }
 }
@@ -387,6 +394,14 @@ impl ControlApiConfig {
                     .unwrap_or(error.code())
             ))
         })?;
+        for path in &self.webhook_trust_roots {
+            if !crate::config_validate::webhook_trust_path_is_safe(path) {
+                return Err(ControlApiError::config(format!(
+                    "webhook_trust_roots entries must be absolute paths without `..` components: {}",
+                    path.display()
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -583,6 +598,25 @@ mod tests {
         assert!(ControlApiConfig::default().validate().is_ok());
     }
 
+    #[test]
+    fn webhook_trust_roots_require_absolute_paths_without_parents() {
+        let mut config = ControlApiConfig::default();
+        config.webhook_trust_roots = vec!["/etc/dnscraft/webhook-ca.pem".into()];
+        assert!(config.validate().is_ok());
+
+        for bad in [
+            "webhook-ca.pem",
+            "data/webhook-ca.pem",
+            "/etc/dnscraft/../webhook-ca.pem",
+            "/../webhook-ca.pem",
+        ] {
+            let mut config = ControlApiConfig::default();
+            config.webhook_trust_roots = vec![bad.into()];
+            let err = config.validate().unwrap_err();
+            assert_eq!(err.code(), "control_api.config.invalid", "{bad}");
+        }
+    }
+
     /// Every field differs from its default (documentation ranges only), so
     /// the round-trip covers the full value space.
     fn non_default_config() -> ControlApiConfig {
@@ -627,6 +661,7 @@ mod tests {
                 protected_domains: vec!["example.com".into()],
                 ..McpConfig::default()
             },
+            webhook_trust_roots: vec!["/etc/dnscraft/webhook-ca.pem".into()],
         }
     }
 

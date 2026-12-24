@@ -236,7 +236,9 @@ impl AppState {
     }
 
     /// Trusts one extra CA certificate (DER) for webhook receivers, for a
-    /// private CA. Not set by default; tests use it for a loopback receiver.
+    /// private CA. Production loads these from `control_api.webhook_trust_roots`
+    /// (see [`crate::webhooks::load_webhook_trust_roots`]); tests use it for a
+    /// loopback receiver.
     pub fn with_webhook_trust_root(mut self, der: impl Into<Vec<u8>>) -> Self {
         self.webhook_trust_roots.push(der.into());
         self

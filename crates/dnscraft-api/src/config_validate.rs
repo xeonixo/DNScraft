@@ -610,6 +610,22 @@ pub(crate) fn list_source_path_is_safe(path: &str) -> bool {
         })
 }
 
+/// Whether an operator-configured webhook trust-root certificate path is
+/// safe: absolute, with no `..` component.
+///
+/// Unlike filter-list `file` sources (sandboxed to the data directory, see
+/// [`list_source_path_is_safe`]), trust roots are operator-provided CA
+/// certificate files that may live anywhere on the host, so an absolute path
+/// is required and parent components are rejected. The file must also be
+/// readable and hold a certificate; the binary enforces that when it loads
+/// the roots at startup ([`crate::webhooks::load_webhook_trust_roots`]).
+pub(crate) fn webhook_trust_path_is_safe(path: &std::path::Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+}
+
 /// Whether a client-supplied filter-list source URL is an `https://` URL whose
 /// host is not an internal IP literal. A literal loopback/private/link-local/
 /// ULA/CGNAT host is rejected to block SSRF against the node's own services

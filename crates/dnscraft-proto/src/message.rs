@@ -235,11 +235,13 @@ impl Message {
     /// If the full encoding fits it is returned unchanged. Otherwise whole
     /// RRsets (all records of one name, type and class within a section) are
     /// dropped from the end: additional records first, then authority, then
-    /// answer, one RRset at a time until the message fits. TC is set when any
-    /// answer or authority RRset was dropped. Dropping only additional
-    /// records does not set TC, since additional data is optional
-    /// (RFC 2181 section 9). Header, questions and OPT are always kept; if
-    /// they alone exceed `max`, [`ProtoError::LimitTooSmall`] is returned.
+    /// answer. Each pass drops half (rounded up) of the RRsets still present
+    /// in the chosen section, so the loop needs only O(log n) encodes however
+    /// many RRsets the message carries. TC is set when any answer or authority
+    /// RRset was dropped. Dropping only additional records does not set TC,
+    /// since additional data is optional (RFC 2181 section 9). Header,
+    /// questions and OPT are always kept; if they alone exceed `max`,
+    /// [`ProtoError::LimitTooSmall`] is returned.
     pub fn encode_with_limit(&self, max: usize) -> Result<Vec<u8>, ProtoError> {
         let opt = self.edns.as_ref().map(Edns::to_record).transpose()?;
         let mut header = self.header;
@@ -267,18 +269,31 @@ impl Message {
                     needed: out.len(),
                 });
             };
-            if let Some(section) = sections.get_mut(idx)
-                && let Some(last) = section.last().copied()
-            {
-                section.retain(|r| {
-                    !(r.name == last.name && r.rtype() == last.rtype() && r.class == last.class)
-                });
+            if let Some(section) = sections.get_mut(idx) {
+                drop_half_rrsets(section);
             }
             if idx < 2 {
                 header.tc = true;
             }
         }
     }
+}
+
+/// Drops half (rounded up, at least one) of the RRsets of `section`, taking
+/// them from the end. An RRset is every record of one name, type and class
+/// in the section; a set is dropped whole or not at all.
+fn drop_half_rrsets(section: &mut Vec<&Record>) {
+    // Distinct RRset keys in first-appearance order.
+    let mut keys: Vec<(&Name, RecordType, Class)> = Vec::new();
+    for r in &mut *section {
+        let key = (&r.name, r.rtype(), r.class);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    let keep = keys.len() / 2;
+    let dropped = keys[keep..].to_vec();
+    section.retain(|r| !dropped.contains(&(&r.name, r.rtype(), r.class)));
 }
 
 fn count(len: usize) -> Result<u16, ProtoError> {
@@ -606,6 +621,70 @@ mod tests {
         assert_eq!(got.authorities, m.authorities);
         assert!(got.additionals.len() < m.additionals.len());
         assert!(got.edns.is_some());
+    }
+
+    /// A response with hundreds of single-record TXT RRsets in the authority
+    /// section (the shape a hostile zone uses to make truncation expensive).
+    fn authority_bloat() -> Message {
+        let q = Message::query(9, n("www.example.com."), RecordType::A);
+        let mut m = Message::response_to(&q);
+        m.answers.push(a("www.example.com.", 1));
+        for i in 0..600usize {
+            // Two records per RRset: truncation must never split one.
+            m.authorities.push(txt(&format!("n{i}.example.com.")));
+            m.authorities.push(txt(&format!("n{i}.example.com.")));
+        }
+        m.edns = Some(Edns::new(1232));
+        m
+    }
+
+    #[test]
+    fn oversized_authority_truncates_in_bulk_and_sets_tc() {
+        let m = authority_bloat();
+        assert!(m.encode().unwrap().len() > 512);
+        let bytes = m.encode_with_limit(512).unwrap();
+        assert!(bytes.len() <= 512);
+        let got = Message::decode(&bytes).unwrap();
+        // Dropping authorities sets TC; the answer survives.
+        assert!(got.header.tc);
+        assert_eq!(got.answers.len(), 1);
+        assert_eq!(got.questions, m.questions);
+        assert!(got.edns.is_some());
+        assert!(got.additionals.is_empty());
+        // Section counts match what was encoded (decode checks them against
+        // the wire), and halving leaves only a few of the 600 RRsets.
+        assert!(got.authorities.len() <= 64, "{}", got.authorities.len());
+        assert!(!got.authorities.is_empty());
+        // RRsets are intact: every surviving owner kept both records.
+        for r in &got.authorities {
+            let same = got
+                .authorities
+                .iter()
+                .filter(|o| o.name == r.name && o.rtype() == RecordType::TXT)
+                .count();
+            assert_eq!(same, 2, "rrset split at {}", r.name);
+        }
+    }
+
+    #[test]
+    fn bulk_truncation_never_splits_an_rrset() {
+        let m = authority_bloat();
+        let full = m.encode().unwrap().len();
+        // Every limit keeps each authority RRset whole.
+        for max in (60..full).step_by(97) {
+            if let Ok(b) = m.encode_with_limit(max) {
+                assert!(b.len() <= max);
+                let g = Message::decode(&b).unwrap();
+                for owner in g.authorities.iter().map(|r| &r.name).collect::<Vec<_>>() {
+                    let same = g
+                        .authorities
+                        .iter()
+                        .filter(|o| &o.name == owner && o.rtype() == RecordType::TXT)
+                        .count();
+                    assert_eq!(same, 2, "split at {owner} (limit {max})");
+                }
+            }
+        }
     }
 
     #[test]

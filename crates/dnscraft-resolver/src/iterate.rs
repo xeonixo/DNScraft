@@ -12,6 +12,7 @@ use dnscraft_common::clock::unix_seconds;
 use crate::BoxFuture;
 use crate::config::ResolverConfig;
 use crate::delegation::{self, Start};
+use crate::dnssec::denial::relevant;
 use crate::dnssec::nta;
 use crate::dnssec::status::{Status, Trust};
 use crate::dnssec::walk::{self, TtlCap, apply_caps, covered_type};
@@ -376,7 +377,14 @@ pub(crate) async fn resolve_iterative(
             RData::RRSIG { labels, .. } => wildcard_source(&r.name, *labels).is_some(),
             _ => false,
         });
-        scrub_authority(&mut outcome, &cur, negative, wildcard, &mut sig_cap);
+        scrub_authority(
+            &mut outcome,
+            &cur,
+            negative,
+            wildcard,
+            &mut sig_cap,
+            &ctx.dnssec_budget,
+        );
         outcome.message.answers = links;
         // After a CNAME restart the message still carries the last target's
         // question; clients drop answers whose question differs from theirs.
@@ -390,27 +398,71 @@ pub(crate) async fn resolve_iterative(
     }
 }
 
+/// Most NSEC/NSEC3 records (with their RRSIGs) kept in the authority section
+/// of a negative or wildcard answer, however large the proof the server sent.
+/// A hostile zone can answer NXDOMAIN with thousands of in-bailiwick NSEC
+/// records; without a cap every one of them would be cached and re-sent to
+/// clients (the per-query CPU cost of truncating them is bounded by
+/// [`Message::encode_with_limit`](dnscraft_proto::Message::encode_with_limit)).
+/// Real proofs need a handful of records; 32 covers every legitimate case.
+const MAX_PROOF_RECORDS: usize = 32;
+
 /// Reduces the authority section of the final response to the records that
 /// belong to the answer: for a `negative` answer the SOA of the zone above
 /// `qname` and the NSEC/NSEC3 proof, for a positive `wildcard` answer the
-/// proof only; all of them in bailiwick of the answering zone. RRSIGs are
-/// kept for those types. Validated sets get their TTL capped.
+/// proof only; all of them in bailiwick of the answering zone. A denial
+/// record is kept only when it takes part in the proof for `qname` (the same
+/// filter the forward path applies, see `forward::scrub`), and at most
+/// [`MAX_PROOF_RECORDS`] NSEC/NSEC3 records survive. RRSIGs are kept for the
+/// retained records. Validated sets get their TTL capped.
+///
+/// DNSSEC validation has already run on the full message, so dropping
+/// records here cannot invalidate a proof that was checked.
 fn scrub_authority(
     outcome: &mut Outcome,
     qname: &Name,
     negative: bool,
     wildcard: bool,
     sig_cap: &mut Option<u32>,
+    budget: &crate::dnssec::ValidationBudget,
 ) {
     let zone = outcome.zone.clone();
     let mut authorities = std::mem::take(&mut outcome.message.authorities);
+    // Owners of the denial records that take part in the proof for this
+    // question; their RRSIGs travel with them, unrelated NSEC/NSEC3 records
+    // (and their signatures) do not.
+    let proof_owners: Vec<Name> = authorities
+        .iter()
+        .filter(|r| r.rtype() != RecordType::RRSIG)
+        .filter(|r| matches!(&r.rdata, RData::NSEC { .. } | RData::NSEC3 { .. }))
+        .filter(|r| {
+            zone.zone_of(&r.name) && relevant(&zone, std::slice::from_ref(qname), r, budget)
+        })
+        .map(|r| r.name.clone())
+        .collect();
+    let mut kept_nsec = 0usize;
+    let mut kept_owners: Vec<Name> = Vec::new();
     authorities.retain(|r| {
         if !zone.zone_of(&r.name) {
             return false;
         }
         match covered_type(r) {
             Some(RecordType::SOA) => negative && r.name.zone_of(qname),
-            Some(RecordType::NSEC | RecordType::NSEC3) => negative || wildcard,
+            Some(RecordType::NSEC | RecordType::NSEC3) => {
+                if !(negative || wildcard) || !proof_owners.contains(&r.name) {
+                    return false;
+                }
+                if r.rtype() == RecordType::RRSIG {
+                    // Only signatures of records that survived the cap.
+                    return kept_owners.contains(&r.name);
+                }
+                if kept_nsec >= MAX_PROOF_RECORDS {
+                    return false;
+                }
+                kept_nsec += 1;
+                kept_owners.push(r.name.clone());
+                true
+            }
             _ => false,
         }
     });
@@ -1328,5 +1380,160 @@ mod tests {
             .filter(|c| matches!(c, Candidate::Addr(_)))
             .count();
         assert_eq!(addrs, MAX_ADDRS_PER_REFERRAL);
+    }
+
+    // -----------------------------------------------------------------------
+    // Authority scrubbing
+    // -----------------------------------------------------------------------
+
+    use dnscraft_proto::TypeBitmap;
+
+    fn nsec(owner: &str, next: &str) -> Record {
+        Record {
+            name: n(owner),
+            class: Class::IN,
+            ttl: 300,
+            rdata: RData::NSEC {
+                next_domain: n(next),
+                types: TypeBitmap::new([RecordType::NS, RecordType::RRSIG, RecordType::NSEC]),
+            },
+        }
+    }
+
+    fn rrsig_over_nsec(owner: &str) -> Record {
+        Record {
+            name: n(owner),
+            class: Class::IN,
+            ttl: 300,
+            rdata: RData::RRSIG {
+                type_covered: RecordType::NSEC,
+                algorithm: 13,
+                labels: 2,
+                original_ttl: 300,
+                expiration: 0,
+                inception: 0,
+                key_tag: 1,
+                signer_name: n("example.test."),
+                signature: Box::from(&[0u8; 4][..]),
+            },
+        }
+    }
+
+    fn soa(zone: &str) -> Record {
+        Record {
+            name: n(zone),
+            class: Class::IN,
+            ttl: 300,
+            rdata: RData::SOA {
+                mname: n(&format!("ns1.{zone}")),
+                rname: n(&format!("hostmaster.{zone}")),
+                serial: 1,
+                refresh: 2,
+                retry: 3,
+                expire: 4,
+                minimum: 5,
+            },
+        }
+    }
+
+    fn outcome_with(zone: &str, authorities: Vec<Record>) -> Outcome {
+        let mut message = Message::query(0, n("nope.example.test."), RecordType::A);
+        message.authorities = authorities;
+        Outcome {
+            message,
+            zone: n(zone),
+            status: Status::Secure,
+            ttl_caps: Vec::new(),
+            sig_cap: None,
+        }
+    }
+
+    #[test]
+    fn scrub_drops_irrelevant_and_caps_hostile_nsec_flood() {
+        // A hostile zone answers NXDOMAIN for nope.example.test. with the
+        // real proof plus hundreds of in-bailiwick NSEC records that take
+        // part in nothing (irrelevant spans) or in the proof (covering the
+        // qname again and again).
+        let mut authorities = vec![soa("example.test.")];
+        // The relevant proof: covers the qname and the wildcard above it.
+        let proof_a = nsec("a.example.test.", "z.example.test.");
+        let proof_b = nsec("example.test.", "a.example.test.");
+        authorities.push(proof_a.clone());
+        authorities.push(proof_b.clone());
+        // Irrelevant: the span does not touch the question or a wildcard.
+        for i in 0..500usize {
+            authorities.push(nsec(
+                &format!("x{i}.example.test."),
+                &format!("y{i}.example.test."),
+            ));
+        }
+        // Relevant but redundant: 500 NSECs all covering the qname.
+        for i in 0..500usize {
+            authorities.push(nsec(&format!("aa{i}.example.test."), "z.example.test."));
+        }
+        let mut outcome = outcome_with("example.test.", authorities);
+        scrub_authority(
+            &mut outcome,
+            &n("nope.example.test."),
+            true,
+            false,
+            &mut None,
+            &crate::dnssec::ValidationBudget::unlimited(),
+        );
+        let kept = &outcome.message.authorities;
+        // The SOA survived.
+        assert!(kept.iter().any(|r| r.rtype() == RecordType::SOA));
+        let nsecs: Vec<&Record> = kept
+            .iter()
+            .filter(|r| r.rtype() == RecordType::NSEC)
+            .collect();
+        // Hard cap, and every kept record is relevant.
+        assert_eq!(nsecs.len(), MAX_PROOF_RECORDS);
+        assert!(nsecs.iter().any(|r| r.name == proof_a.name));
+        assert!(nsecs.iter().any(|r| r.name == proof_b.name));
+        assert!(!nsecs.iter().any(|r| r.name.to_string().starts_with("x")));
+    }
+
+    #[test]
+    fn scrub_keeps_a_normal_negative_answer_unchanged() {
+        let proof_a = nsec("a.example.test.", "z.example.test.");
+        let proof_b = nsec("example.test.", "a.example.test.");
+        let authorities = vec![
+            soa("example.test."),
+            proof_a.clone(),
+            proof_b.clone(),
+            rrsig_over_nsec("a.example.test."),
+            rrsig_over_nsec("example.test."),
+        ];
+        let mut outcome = outcome_with("example.test.", authorities.clone());
+        scrub_authority(
+            &mut outcome,
+            &n("nope.example.test."),
+            true,
+            false,
+            &mut None,
+            &crate::dnssec::ValidationBudget::unlimited(),
+        );
+        assert_eq!(outcome.message.authorities, authorities);
+    }
+
+    #[test]
+    fn scrub_drops_everything_for_a_positive_answer() {
+        let mut outcome = outcome_with(
+            "example.test.",
+            vec![
+                soa("example.test."),
+                nsec("a.example.test.", "z.example.test."),
+            ],
+        );
+        scrub_authority(
+            &mut outcome,
+            &n("www.example.test."),
+            false,
+            false,
+            &mut None,
+            &crate::dnssec::ValidationBudget::unlimited(),
+        );
+        assert!(outcome.message.authorities.is_empty());
     }
 }

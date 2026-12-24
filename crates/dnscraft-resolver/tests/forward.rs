@@ -62,6 +62,8 @@ struct Target {
     rd: Arc<AtomicBool>,
     dnssec_ok: Arc<AtomicBool>,
     rcode: Arc<Mutex<Rcode>>,
+    /// Receives queries but no longer answers (a silent outage).
+    silent: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -81,6 +83,8 @@ impl Target {
         let rd_task = Arc::clone(&rd);
         let do_task = Arc::clone(&dnssec_ok);
         let rcode_task = Arc::clone(&rcode);
+        let silent = Arc::new(AtomicBool::new(false));
+        let silent_task = Arc::clone(&silent);
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
             loop {
@@ -91,6 +95,9 @@ impl Target {
                     continue;
                 };
                 hits_task.fetch_add(1, Ordering::Relaxed);
+                if silent_task.load(Ordering::Relaxed) {
+                    continue;
+                }
                 rd_task.store(req.header.rd, Ordering::Relaxed);
                 do_task.store(
                     req.edns.as_ref().is_some_and(|edns| edns.dnssec_ok),
@@ -130,6 +137,7 @@ impl Target {
             rd,
             dnssec_ok,
             rcode,
+            silent,
             task,
         }
     }
@@ -580,9 +588,10 @@ async fn cancelling_the_first_caller_does_not_fail_the_others() {
 #[tokio::test]
 async fn stale_answer_is_served_promptly_while_the_refresh_keeps_running() {
     let h = Hierarchy::start().await.unwrap();
-    // Live target first, then a bound-but-silent socket: after the swap the
-    // refresh times out slowly (a silent outage), which is exactly the case
-    // where waiting for the full upstream attempt would delay the client.
+    // The target answers once, then goes silent: the refresh times out slowly,
+    // which is exactly the case where waiting for the full upstream attempt
+    // would delay the client. (Swapping the zone's target instead would drop
+    // the cached answer, see `Resolver::apply_forward_zones`.)
     let live = Target::spawn_with(
         Ipv4Addr::new(192, 0, 2, 80),
         2,
@@ -590,7 +599,6 @@ async fn stale_answer_is_served_promptly_while_the_refresh_keeps_running() {
         Rcode::NOERROR,
     )
     .await;
-    let (silent, _keep) = silent_addr().await;
     let clock = manual_clock();
     let mut config = config_for(&h);
     config.clock = clock.clone();
@@ -598,8 +606,7 @@ async fn stale_answer_is_served_promptly_while_the_refresh_keeps_running() {
     config.serve_stale = Duration::from_secs(86_400);
     config.stale_answer_timeout = Duration::from_millis(300);
     config.prefetch = false;
-    let zone = forward("corp.internal.", vec![live.addr]);
-    config.forward_zones = vec![zone.clone()];
+    config.forward_zones = vec![forward("corp.internal.", vec![live.addr])];
     let resolver = Resolver::new(config).await.unwrap();
     let q = query("www.corp.internal.", RecordType::A);
 
@@ -609,9 +616,7 @@ async fn stale_answer_is_served_promptly_while_the_refresh_keeps_running() {
 
     // Expired, but inside the serve-stale window.
     clock.advance(Duration::from_secs(3));
-    resolver
-        .apply_forward_zones(vec![forward("corp.internal.", vec![silent])])
-        .unwrap();
+    live.silent.store(true, Ordering::Relaxed);
 
     let started = std::time::Instant::now();
     let stale = resolver.resolve(&q, RequestFlags::default()).await.unwrap();
@@ -1642,4 +1647,178 @@ async fn forwarded_positive_answer_ignores_unsigned_authority_ns() {
     assert_eq!(ans.dnssec, DnssecStatus::Secure);
     assert!(ans.message.header.ad);
     assert_eq!(count_type(&ans, RecordType::A), 1);
+}
+
+// ---------------------------------------------------------------------------
+// apply_forward_zones and the cache (entries keyed by Route::Forward(id)).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn apply_forward_zones_validate_change_drops_cached_answer() {
+    let zone = "secure.test.";
+    let h = Hierarchy::start_signed(&[ChildVariant::Secure])
+        .await
+        .unwrap();
+    let target = h.server(zone).unwrap().addr();
+    let mut config = config_for(&h);
+    config.trust_anchors = anchors_for_zone(&h, zone).await;
+    config.forward_zones = vec![forward(zone, vec![target])];
+    let resolver = Resolver::new(config).await.unwrap();
+    let q = query(&format!("www.{zone}"), RecordType::A);
+
+    let first = resolver.resolve(&q, RequestFlags::default()).await.unwrap();
+    assert_eq!(first.dnssec, DnssecStatus::Insecure);
+    assert!(!first.message.header.ad);
+    let hits = h.server(zone).unwrap().queries().len();
+
+    // The operator turns validation on for the same zone id.
+    let mut on = forward(zone, vec![target]);
+    on.validate = true;
+    resolver.apply_forward_zones(vec![on]).unwrap();
+
+    let second = resolver.resolve(&q, RequestFlags::default()).await.unwrap();
+    assert_eq!(
+        second.source,
+        AnswerSource::Recursion,
+        "the pre-change answer was served from the cache"
+    );
+    assert_eq!(second.dnssec, DnssecStatus::Secure);
+    assert!(second.message.header.ad);
+    assert!(
+        h.server(zone).unwrap().queries().len() > hits,
+        "the answer was not re-resolved after validate flipped"
+    );
+}
+
+#[tokio::test]
+async fn apply_forward_zones_target_change_drops_cached_answer() {
+    let h = Hierarchy::start().await.unwrap();
+    let first = Target::spawn(Ipv4Addr::new(192, 0, 2, 91)).await;
+    let second = Target::spawn(Ipv4Addr::new(192, 0, 2, 92)).await;
+    let mut config = config_for(&h);
+    config.forward_zones = vec![forward("corp.internal.", vec![first.addr])];
+    let resolver = Resolver::new(config).await.unwrap();
+    let q = query("www.corp.internal.", RecordType::A);
+
+    let cached_in = resolver.resolve(&q, RequestFlags::default()).await.unwrap();
+    assert_eq!(a_rdata(&cached_in), RData::A(Ipv4Addr::new(192, 0, 2, 91)));
+    assert_eq!(first.hits(), 1);
+
+    resolver
+        .apply_forward_zones(vec![forward("corp.internal.", vec![second.addr])])
+        .unwrap();
+
+    let moved = resolver.resolve(&q, RequestFlags::default()).await.unwrap();
+    assert_eq!(
+        moved.source,
+        AnswerSource::Recursion,
+        "the old target's answer was served from the cache"
+    );
+    assert_eq!(a_rdata(&moved), RData::A(Ipv4Addr::new(192, 0, 2, 92)));
+    assert_eq!(first.hits(), 1);
+    assert_eq!(second.hits(), 1);
+}
+
+#[tokio::test]
+async fn apply_forward_zones_removal_drops_cached_answer() {
+    let h = Hierarchy::start().await.unwrap();
+    let target = Target::spawn(Ipv4Addr::new(192, 0, 2, 93)).await;
+    let mut config = config_for(&h);
+    config.qname_minimisation = false;
+    config.forward_zones = vec![forward("corp.internal.", vec![target.addr])];
+    let resolver = Resolver::new(config).await.unwrap();
+    let q = query("www.corp.internal.", RecordType::A);
+
+    let cached_in = resolver.resolve(&q, RequestFlags::default()).await.unwrap();
+    assert_eq!(
+        cached_in.forward_zone.as_ref().map(ForwardZoneId::as_str),
+        Some("corp-internal")
+    );
+
+    resolver.apply_forward_zones(Vec::new()).unwrap();
+
+    let gone = resolver.resolve(&q, RequestFlags::default()).await.unwrap();
+    assert_eq!(
+        gone.source,
+        AnswerSource::Recursion,
+        "the removed zone's answer was served from the cache"
+    );
+    assert!(gone.forward_zone.is_none());
+    assert_eq!(gone.message.rcode(), Rcode::NXDOMAIN);
+    assert_eq!(target.hits(), 1, "the removed zone was queried again");
+}
+
+#[tokio::test]
+async fn apply_forward_zones_unchanged_keeps_the_cache() {
+    let h = Hierarchy::start().await.unwrap();
+    let target = Target::spawn(Ipv4Addr::new(192, 0, 2, 94)).await;
+    let zone = forward("corp.internal.", vec![target.addr]);
+    let mut config = config_for(&h);
+    config.forward_zones = vec![zone.clone()];
+    let resolver = Resolver::new(config).await.unwrap();
+    let q = query("www.corp.internal.", RecordType::A);
+
+    resolver.resolve(&q, RequestFlags::default()).await.unwrap();
+    assert_eq!(target.hits(), 1);
+
+    // The control API applies the config on every change; an identical zone
+    // (plus an unrelated new one) must not touch the cache.
+    let mut extra = forward("other.internal.", vec![target.addr]);
+    extra.targets = vec![target.addr];
+    resolver
+        .apply_forward_zones(vec![zone.clone(), extra])
+        .unwrap();
+
+    let hit = resolver.resolve(&q, RequestFlags::default()).await.unwrap();
+    assert_eq!(
+        hit.source,
+        AnswerSource::Cache,
+        "unchanged zone lost its cache"
+    );
+    assert_eq!(a_rdata(&hit), RData::A(Ipv4Addr::new(192, 0, 2, 94)));
+    assert_eq!(target.hits(), 1);
+}
+
+#[tokio::test]
+async fn apply_forward_zones_during_inflight_does_not_store() {
+    let h = Hierarchy::start().await.unwrap();
+    let slow = Target::spawn_with(
+        Ipv4Addr::new(192, 0, 2, 95),
+        120,
+        Duration::from_millis(400),
+        Rcode::NOERROR,
+    )
+    .await;
+    let fast = Target::spawn(Ipv4Addr::new(192, 0, 2, 96)).await;
+    let mut config = config_for(&h);
+    config.query_timeout = Duration::from_secs(3);
+    config.forward_zones = vec![forward("corp.internal.", vec![slow.addr])];
+    let resolver = Arc::new(Resolver::new(config).await.unwrap());
+    let q = query("www.corp.internal.", RecordType::A);
+
+    let running = {
+        let r = Arc::clone(&resolver);
+        let q = q.clone();
+        tokio::spawn(async move { r.resolve(&q, RequestFlags::default()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The zone definition changes while the resolution is in flight.
+    resolver
+        .apply_forward_zones(vec![forward("corp.internal.", vec![fast.addr])])
+        .unwrap();
+    let answer = running.await.unwrap().unwrap();
+    assert_eq!(a_rdata(&answer), RData::A(Ipv4Addr::new(192, 0, 2, 95)));
+
+    resolver.wait_idle().await;
+    assert_eq!(
+        resolver.cached_bytes(),
+        0,
+        "an answer resolved under the old zone definition was stored"
+    );
+
+    let again = resolver.resolve(&q, RequestFlags::default()).await.unwrap();
+    assert_eq!(again.source, AnswerSource::Recursion);
+    assert_eq!(a_rdata(&again), RData::A(Ipv4Addr::new(192, 0, 2, 96)));
+    assert_eq!(slow.hits(), 1);
+    assert_eq!(fast.hits(), 1);
 }

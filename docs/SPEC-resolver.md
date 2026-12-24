@@ -60,7 +60,8 @@ It knows nothing about filters, clients, or listeners; it takes a `Query` and re
   itself does not exist (RFC 4035 section 5.3.4).
 - Loop protection: a forwarded query is never forwarded again by this resolver
   (detects misconfiguration where the remote side forwards back).
-- Answers are cached like recursive answers.
+- Answers are cached like recursive answers. Changing or removing a zone drops its cached answers;
+  unchanged zones keep theirs.
 - Locally served private reverse zones (RFC 6303) are answered locally unless a forward zone covers them;
   private-range PTR queries never leak to the public internet.
 

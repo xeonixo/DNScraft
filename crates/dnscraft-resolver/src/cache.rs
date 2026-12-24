@@ -32,7 +32,9 @@
 //! [`STALE_ANSWER_TTL`], clear AD, and status `Indeterminate`.
 //!
 //! A flush bumps an epoch. A resolution that started before the flush does
-//! not store its result ([`Cache::store_in_epoch`]).
+//! not store its result ([`Cache::store_in_epoch`]). Retiring a forward zone
+//! ([`Cache::retire_forward_zones`], when the zone table changes) drops that
+//! zone's entries and bumps the epoch the same way.
 //!
 //! Each fresh hit increments a counter on the entry. Prefetch treats that
 //! counter as popularity. Replacing the entry starts the count again. A
@@ -53,7 +55,7 @@ use std::time::{Duration, Instant};
 
 use dnscraft_proto::{Class, Message, Name, RData, Rcode, Record, RecordType};
 
-use crate::config::ResolverConfig;
+use crate::config::{ForwardZoneId, ResolverConfig};
 use crate::types::{Answer, AnswerSource, DnssecStatus, ExtendedError, FlushScope, Query, Route};
 
 /// Bytes added to the wire length for the key, status and map node.
@@ -424,6 +426,26 @@ impl Cache {
     /// [`Cache::store_in_epoch`] when the result is stored.
     pub(crate) fn epoch(&self) -> u64 {
         lock(&self.inner).epoch
+    }
+
+    /// Drops every entry routed through one of `ids` — a forward zone that was
+    /// removed or redefined when the zone table was swapped — and bumps the
+    /// epoch, so a resolution still running with the old zone definition cannot
+    /// store its answer afterwards (the same mechanism [`Cache::flush`]
+    /// uses). Entries of unchanged zones are kept. Returns how many were removed.
+    pub(crate) fn retire_forward_zones(&self, ids: &[ForwardZoneId]) -> usize {
+        let mut inner = lock(&self.inner);
+        inner.epoch = inner.epoch.wrapping_add(1);
+        let keys: Vec<Key> = inner
+            .map
+            .keys()
+            .filter(|key| matches!(&key.route, Route::Forward(id) if ids.contains(id)))
+            .cloned()
+            .collect();
+        for key in &keys {
+            inner.remove(key);
+        }
+        keys.len()
     }
 
     /// Removes entries in `scope`, expired ones included, and returns how many.

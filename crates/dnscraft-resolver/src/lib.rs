@@ -244,13 +244,32 @@ impl Resolver {
     /// Other resolver settings stay as constructed. Duplicate ids are rejected.
     /// In-flight queries keep the zones they already selected; new queries see
     /// the replacement immediately.
+    ///
+    /// Cached answers are keyed by [`Route::Forward`] with the zone id, so the
+    /// entries of every zone that was removed or whose definition changed are
+    /// dropped, and the cache epoch is bumped like [`Resolver::flush`] does: a
+    /// resolution still running with the old definition cannot store its answer
+    /// afterwards. Zones whose definition is unchanged keep their cache entries.
     pub fn apply_forward_zones(&self, zones: Vec<ForwardZone>) -> Result<(), ResolverError> {
         reject_duplicate_forward_zones(&zones)?;
-        *self
+        let mut guard = self
             .shared
             .forward_zones
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = zones;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old = guard.clone();
+        // Ids that are gone or whose definition changed. Holding the write lock
+        // across the cache update keeps a resolution from reading the old zones
+        // but already the new epoch (it would then store under the new table).
+        let retired: Vec<ForwardZoneId> = old
+            .iter()
+            .filter(|o| zones.iter().find(|n| n.id == o.id) != Some(o))
+            .map(|o| o.id.clone())
+            .collect();
+        if !retired.is_empty() {
+            self.shared.cache.retire_forward_zones(&retired);
+        }
+        *guard = zones;
         Ok(())
     }
 

@@ -322,13 +322,15 @@ where
         return;
     };
 
+    // Public sources share one per-source limit per network (IPv6 /64).
+    let conn_key = shared.doh.admission.connection_limit_key(source);
     {
         let mut map = shared
             .doh
             .per_source
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = map.entry(source).or_insert(0);
+        let count = map.entry(conn_key).or_insert(0);
         if *count >= shared.doh.limits.max_connections_per_source {
             DohStats::bump(&shared.doh.stats.rejected_per_source);
             drop(conn_permit);
@@ -341,7 +343,7 @@ where
     if !shared.certs.has_cert() {
         TlsStats::bump(&shared.tls_stats.no_cert);
         drop(conn_permit);
-        release_per_source(&shared.doh.per_source, source);
+        release_per_source(&shared.doh.per_source, conn_key);
         incoming.refuse();
         return;
     }
@@ -354,7 +356,7 @@ where
             Err(_) => {
                 TlsStats::bump(&shared.tls_stats.handshake_fail);
                 strike_handshake(&shared, source);
-                release_per_source(&shared.doh.per_source, source);
+                release_per_source(&shared.doh.per_source, conn_key);
                 DohStats::bump(&shared.doh.stats.closed);
                 return;
             }
@@ -368,7 +370,7 @@ where
                 Err(_) => {
                     TlsStats::bump(&shared.tls_stats.handshake_fail);
                     strike_handshake(&shared, source);
-                    release_per_source(&shared.doh.per_source, source);
+                    release_per_source(&shared.doh.per_source, conn_key);
                     DohStats::bump(&shared.doh.stats.closed);
                     return;
                 }
@@ -376,7 +378,7 @@ where
             () = wait_until(shared.doh.clock.as_ref(), deadline, &wake) => {
                 TlsStats::bump(&shared.tls_stats.handshake_timeouts);
                 strike_handshake(&shared, source);
-                release_per_source(&shared.doh.per_source, source);
+                release_per_source(&shared.doh.per_source, conn_key);
                 DohStats::bump(&shared.doh.stats.closed);
                 return;
             }
@@ -401,7 +403,7 @@ where
         } else {
             serve_h3(Arc::clone(&shared), conn, peer).await;
         }
-        release_per_source(&shared.doh.per_source, source);
+        release_per_source(&shared.doh.per_source, conn_key);
         DohStats::bump(&shared.doh.stats.closed);
     });
 }

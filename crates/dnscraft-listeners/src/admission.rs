@@ -213,6 +213,20 @@ impl Admission {
         (self.classify)(ip.to_canonical())
     }
 
+    /// Key for the per-source connection limit (after `to_canonical`).
+    ///
+    /// Public sources are keyed by network (IPv6 collapsed to its /64 via
+    /// [`source_key`]) so a rotating public address cannot multiply its slot
+    /// footprint; private sources keep the full address so every device in the
+    /// home network has its own limit.
+    pub fn connection_limit_key(&self, ip: IpAddr) -> IpAddr {
+        let canonical = ip.to_canonical();
+        match (self.classify)(canonical) {
+            SourceClass::Public => source_key(canonical),
+            SourceClass::Private => canonical,
+        }
+    }
+
     /// Applies a new limits/public config slice in place.
     ///
     /// Rate buckets are rebuilt empty (their transient token state belongs to the
@@ -577,5 +591,41 @@ mod tests {
             assert!(adm.is_banned(ip, now));
         }
         assert_eq!(adm.ban_entry_count(), 32);
+    }
+
+    #[test]
+    fn connection_limit_key_collapses_public_v6_prefix_only() {
+        let adm = Admission::new(&Limits::default(), &PublicConfig::default());
+
+        // Public IPv6: addresses within one /64 share a single limit key,
+        // different /64s get different keys.
+        let a = "2001:db8:1:2:3:4:5:6"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap();
+        let b = "2001:db8:1:2:ffff:ffff:ffff:ffff"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap();
+        let c = "2001:db8:1:3::1".parse::<std::net::Ipv6Addr>().unwrap();
+        assert_eq!(
+            adm.connection_limit_key(IpAddr::V6(a)),
+            adm.connection_limit_key(IpAddr::V6(b)),
+            "same /64 must share the connection limit"
+        );
+        assert_ne!(
+            adm.connection_limit_key(IpAddr::V6(a)),
+            adm.connection_limit_key(IpAddr::V6(c)),
+            "different /64 must not share the connection limit"
+        );
+
+        // Public IPv4 keeps the full address.
+        let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        assert_eq!(adm.connection_limit_key(v4), v4.to_canonical());
+
+        // Private sources keep the full address: devices in the home network
+        // must not share one limit.
+        let d = IpAddr::V6("fd00::1".parse::<std::net::Ipv6Addr>().unwrap());
+        let e = IpAddr::V6("fd00::2".parse::<std::net::Ipv6Addr>().unwrap());
+        assert_eq!(adm.connection_limit_key(d), d.to_canonical());
+        assert_ne!(adm.connection_limit_key(d), adm.connection_limit_key(e));
     }
 }

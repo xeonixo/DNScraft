@@ -279,12 +279,14 @@ where
         return;
     };
 
+    // Public sources share one per-source limit per network (IPv6 /64).
+    let conn_key = shared.admission.connection_limit_key(source);
     {
         let mut map = shared
             .per_source
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = map.entry(source).or_insert(0);
+        let count = map.entry(conn_key).or_insert(0);
         if *count >= shared.limits.max_connections_per_source {
             DoqStats::bump(&shared.stats.rejected_per_source);
             drop(conn_permit);
@@ -297,7 +299,7 @@ where
     if !shared.certs.has_cert() {
         TlsStats::bump(&shared.tls_stats.no_cert);
         drop(conn_permit);
-        release_per_source(&shared.per_source, source);
+        release_per_source(&shared.per_source, conn_key);
         incoming.refuse();
         return;
     }
@@ -317,14 +319,14 @@ where
         let Some(config) = connection_server_config(&shared, Arc::clone(&resolver)) else {
             // Validated policy must always convert; treat as a handshake error.
             TlsStats::bump(&shared.tls_stats.handshake_fail);
-            release_per_source(&shared.per_source, source);
+            release_per_source(&shared.per_source, conn_key);
             DoqStats::bump(&shared.stats.closed);
             return;
         };
         let connecting = match incoming.accept_with(Arc::new(config)) {
             Ok(c) => c,
             Err(_) => {
-                record_handshake_failure(&shared, &resolver, source);
+                record_handshake_failure(&shared, &resolver, source, conn_key);
                 return;
             }
         };
@@ -335,14 +337,14 @@ where
             r = connecting => match r {
                 Ok(c) => c,
                 Err(_) => {
-                    record_handshake_failure(&shared, &resolver, source);
+                    record_handshake_failure(&shared, &resolver, source, conn_key);
                     return;
                 }
             },
             () = wait_until(shared.clock.as_ref(), deadline, &wake) => {
                 TlsStats::bump(&shared.tls_stats.handshake_timeouts);
                 strike_tls_handshake(&shared, source);
-                release_per_source(&shared.per_source, source);
+                release_per_source(&shared.per_source, conn_key);
                 DoqStats::bump(&shared.stats.closed);
                 return;
             }
@@ -353,7 +355,7 @@ where
             Err(()) => {
                 // Safety net: the handshake gate normally rejects before this.
                 conn.close(DOQ_NO_ERROR, b"");
-                release_per_source(&shared.per_source, source);
+                release_per_source(&shared.per_source, conn_key);
                 DoqStats::bump(&shared.stats.closed);
                 return;
             }
@@ -361,7 +363,7 @@ where
 
         DoqStats::bump(&shared.stats.accepted);
         serve_connection(Arc::clone(&shared), conn, peer, client_id).await;
-        release_per_source(&shared.per_source, source);
+        release_per_source(&shared.per_source, conn_key);
         DoqStats::bump(&shared.stats.closed);
     });
 }
@@ -387,6 +389,7 @@ fn record_handshake_failure<H: ?Sized>(
     shared: &DoqShared<H>,
     resolver: &GatedCertResolver,
     source: IpAddr,
+    conn_key: IpAddr,
 ) {
     match resolver.outcome() {
         Some(outcome @ PublicSniOutcome::Reject { .. }) => {
@@ -402,7 +405,7 @@ fn record_handshake_failure<H: ?Sized>(
             strike_tls_handshake(shared, source);
         }
     }
-    release_per_source(&shared.per_source, source);
+    release_per_source(&shared.per_source, conn_key);
     DoqStats::bump(&shared.stats.closed);
 }
 

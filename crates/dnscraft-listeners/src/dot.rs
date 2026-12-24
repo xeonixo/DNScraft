@@ -165,12 +165,14 @@ fn handle_accept<H>(
         return;
     };
 
+    // Public sources share one per-source limit per network (IPv6 /64).
+    let conn_key = shared.admission.connection_limit_key(peer.ip());
     {
         let mut map = shared
             .per_source
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = map.entry(peer.ip().to_canonical()).or_insert(0);
+        let count = map.entry(conn_key).or_insert(0);
         if *count >= shared.limits.max_connections_per_source {
             FramedStats::bump(&shared.stats.rejected_per_source);
             drop(conn_permit);
@@ -183,7 +185,6 @@ fn handle_accept<H>(
     FramedStats::bump(&shared.stats.accepted);
     tokio::spawn(async move {
         let _conn_permit = conn_permit;
-        let source = peer.ip().to_canonical();
         let handshake_timeout = shared.limits.tls_handshake_timeout;
 
         let accepted = accept_encrypted(
@@ -221,7 +222,7 @@ fn handle_accept<H>(
             }
         }
 
-        release_per_source(&shared.per_source, source);
+        release_per_source(&shared.per_source, conn_key);
         FramedStats::bump(&shared.stats.closed);
     });
 }

@@ -51,6 +51,12 @@ use crate::tls::{
 use crate::web::{WebBody, WebSlot};
 use std::sync::OnceLock;
 
+/// Hard cap after a graceful shutdown was requested (idle close or listener
+/// stop) before the connection is closed for real. A peer that never closes —
+/// e.g. a phone that lost connectivity mid-drive — would otherwise hold its
+/// per-source and listener connection slots forever.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 /// Counters for one DoH listener.
 #[derive(Debug, Default)]
 pub struct DohStats {
@@ -280,12 +286,14 @@ fn handle_accept<H>(
         return;
     };
 
+    // Public sources share one per-source limit per network (IPv6 /64).
+    let conn_key = shared.admission.connection_limit_key(peer.ip());
     {
         let mut map = shared
             .per_source
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = map.entry(peer.ip().to_canonical()).or_insert(0);
+        let count = map.entry(conn_key).or_insert(0);
         if *count >= shared.limits.max_connections_per_source {
             DohStats::bump(&shared.stats.rejected_per_source);
             drop(conn_permit);
@@ -298,12 +306,11 @@ fn handle_accept<H>(
     DohStats::bump(&shared.stats.accepted);
     tokio::spawn(async move {
         let _conn_permit = conn_permit;
-        let source = peer.ip().to_canonical();
         let handshake_timeout = shared.limits.tls_handshake_timeout;
 
         if !certs.has_cert() {
             TlsStats::bump(&tls_stats.no_cert);
-            release_per_source(&shared.per_source, source);
+            release_per_source(&shared.per_source, conn_key);
             DohStats::bump(&shared.stats.closed);
             return;
         }
@@ -326,7 +333,7 @@ fn handle_accept<H>(
                 {
                     apply_tls_handshake_strike(&shared.admission, peer.ip(), shared.clock.now());
                 }
-                release_per_source(&shared.per_source, source);
+                release_per_source(&shared.per_source, conn_key);
                 DohStats::bump(&shared.stats.closed);
                 return;
             }
@@ -385,8 +392,16 @@ fn handle_accept<H>(
         tokio::pin!(conn);
         let mut listener_shutdown = shared.shutdown.clone();
         let mut shutting_down = *listener_shutdown.borrow();
+        // Bounded grace after `graceful_shutdown()`: dead peers never close, so
+        // the slot must be freed by deadline, not by the peer. Cluster
+        // connections (client certificate) are exempt — their lifetime is
+        // managed by the cluster runtime.
+        let mut grace_deadline = None;
         if shutting_down {
             conn.as_mut().graceful_shutdown();
+            if !skip_app_idle {
+                grace_deadline = Some(add_duration(shared.clock.now(), SHUTDOWN_GRACE));
+            }
         }
         loop {
             let deadline = add_duration(activity.last_activity(), idle_timeout);
@@ -400,6 +415,9 @@ fn handle_accept<H>(
                     if changed.is_err() || *listener_shutdown.borrow() {
                         shutting_down = true;
                         conn.as_mut().graceful_shutdown();
+                        if !skip_app_idle {
+                            grace_deadline = Some(add_duration(shared.clock.now(), SHUTDOWN_GRACE));
+                        }
                     }
                 }
                 () = activity.notified() => {}
@@ -407,12 +425,17 @@ fn handle_accept<H>(
                     if activity.in_flight() == 0 && shared.clock.now() >= add_duration(activity.last_activity(), idle_timeout) {
                         shutting_down = true;
                         conn.as_mut().graceful_shutdown();
+                        grace_deadline = Some(add_duration(shared.clock.now(), SHUTDOWN_GRACE));
                     }
+                }
+                () = shutdown_grace(shared.clock.as_ref(), grace_deadline) => {
+                    // Peer ignored the close request (or vanished): free the slot.
+                    break;
                 }
             }
         }
 
-        release_per_source(&shared.per_source, source);
+        release_per_source(&shared.per_source, conn_key);
         DohStats::bump(&shared.stats.closed);
     });
 }
@@ -494,6 +517,14 @@ pub(crate) fn needs_address_validation(
     }
     let class = admission.classify(source);
     public_client_id_required(class)
+}
+
+/// Waits for the post-shutdown grace deadline; never resolves while none is set.
+async fn shutdown_grace(clock: &dyn Clock, deadline: Option<SystemTime>) {
+    match deadline {
+        Some(deadline) => wait_until(clock, deadline, &Notify::new()).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Decrements (and prunes at zero) the per-source connection counter.

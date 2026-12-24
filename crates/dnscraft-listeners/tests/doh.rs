@@ -865,6 +865,115 @@ async fn doh_idle_h2_ping_keepalive_closed() {
     h.stop().await;
 }
 
+/// A dead peer — e.g. a phone that lost connectivity mid-drive — never closes
+/// its connection and never reacts to the server's close request. After the
+/// idle close request the server must not wait for the peer forever: the
+/// shutdown grace closes the connection and frees the per-source slot, so the
+/// next connection from the same source is admitted.
+#[tokio::test]
+async fn doh_idle_dead_peer_grace_frees_per_source_slot() {
+    install_ring();
+    let engine = policy_engine_with_client_ids(&["phone"]).await;
+    let gate = SniGate {
+        public_domain: DOMAIN.into(),
+        reserved: Arc::new(std::sync::RwLock::new(ReservedLabels::new(
+            ["node1".into()],
+        ))),
+        registry: Arc::new(PolicyClientIds(engine)),
+    };
+    let (pem, key, _) = example_dns_cert();
+    let certs = Arc::new(CertResolver::new());
+    certs.install(&pem, &key).unwrap();
+    let idle = Duration::from_millis(300);
+    let h = DohHarness::spawn(
+        Exposure::Local,
+        Limits {
+            tcp_idle_timeout: idle,
+            max_connections_per_source: 1,
+            ..Limits::default()
+        },
+        gate,
+        certs,
+        60,
+    )
+    .await;
+
+    // Frozen-path proxy: relays until told to freeze, then holds both sockets
+    // open without relaying a single byte — the server-side view of a peer
+    // that silently vanished (no FIN, no RST, no h2 frames).
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let server_addr = h.addr;
+    let (freeze_tx, freeze_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let (client, _) = proxy.accept().await.unwrap();
+        let server = TcpStream::connect(server_addr).await.unwrap();
+        let (mut client_r, mut client_w) = client.into_split();
+        let (mut server_r, mut server_w) = server.into_split();
+        let mut freeze = freeze_rx;
+        tokio::select! {
+            r = tokio::io::copy(&mut client_r, &mut server_w) => { let _ = r; }
+            r = tokio::io::copy(&mut server_r, &mut client_w) => { let _ = r; }
+            _ = async {
+                loop {
+                    if *freeze.borrow() {
+                        return;
+                    }
+                    if freeze.changed().await.is_err() {
+                        return;
+                    }
+                }
+            } => {
+                // Frozen mid-path: park holding both sockets, close nothing.
+                std::future::pending::<()>().await;
+            }
+        }
+    });
+
+    let connector = connector(&[b"h2"]);
+    let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    let name = ServerName::try_from("dns.example.com").unwrap();
+    let tls = connector.connect(name, tcp).await.unwrap();
+    let io = TokioIo::new(tls);
+    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .timer(hyper_util::rt::TokioTimer::new())
+        .handshake(io)
+        .await
+        .unwrap();
+    let _conn_task = tokio::spawn(conn);
+
+    let q = encode_a_query(1, "example.com.");
+    let enc = URL_SAFE_NO_PAD.encode(&q);
+    let resp = sender
+        .send_request(get_req(&format!("/dns-query?dns={enc}")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.into_body().collect().await.unwrap();
+
+    // Vanish mid-path: the peer stops reacting to anything.
+    freeze_tx.send(true).unwrap();
+
+    // Idle (300 ms) -> close request -> grace (5 s) -> close despite silence.
+    poll_until(
+        || h.stats.closed.load(Ordering::Relaxed) >= 1,
+        Duration::from_secs(10),
+    )
+    .await;
+    assert_eq!(
+        h.stats.closed.load(Ordering::Relaxed),
+        1,
+        "dead peer must be closed by the shutdown grace"
+    );
+
+    // The per-source slot must be free again (limit is 1): a fresh connection
+    // from the same source is admitted and answers.
+    let (status, _, _) = doh_exchange_h1(h.addr, get_req(&format!("/dns-query?dns={enc}"))).await;
+    assert_eq!(status, StatusCode::OK, "slot must be released after grace");
+
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn doh_h2_stream_cap() {
     install_ring();

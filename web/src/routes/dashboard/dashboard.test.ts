@@ -155,6 +155,28 @@ describe('dashboard tiles and panels', () => {
 		expect(screen.queryByText('80% of all queries')).toBeNull();
 	});
 
+	it('links the blocked tile to the query log for the selected period', async () => {
+		serve();
+		const user = userEvent.setup();
+		render(Page);
+		await screen.findByText('1,000');
+
+		const blockedLink = screen.getByRole('link', {
+			name: new RegExp(m.dashboard_tile_blocked()),
+		});
+		expect(blockedLink).toHaveAttribute('href', '/query-log?status=blocked&period=24h');
+
+		await user.click(screen.getByRole('radio', { name: m.period_7d() }));
+		await waitFor(() => {
+			expect(blockedLink).toHaveAttribute('href', '/query-log?status=blocked&period=7d');
+		});
+
+		await user.click(screen.getByRole('radio', { name: m.period_1y() }));
+		await waitFor(() => {
+			expect(blockedLink).toHaveAttribute('href', '/query-log?status=blocked&period=30d');
+		});
+	});
+
 	it('summarises health as a count of problems and names them', async () => {
 		serve();
 		render(Page);

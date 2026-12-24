@@ -155,10 +155,11 @@
 					<button
 						class="save-link"
 						type="button"
+						aria-label={m.config_backups_save_retention()}
 						disabled={retentionBusy}
 						onclick={() => void saveRetention()}
 					>
-						{m.config_backups_save_retention()}
+						{m.action_save()}
 					</button>
 				{/snippet}
 			</GroupedRow>

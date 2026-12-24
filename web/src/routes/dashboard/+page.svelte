@@ -217,6 +217,9 @@
 
 	const totals = $derived(overview.kind === 'ok' ? overview.data : null);
 	const blockRate = $derived(totals ? view.shareOf(totals.blocked, totals.total) : 0);
+	const blockedHref = $derived(
+		resolve(`/query-log?status=blocked&period=${period === '1y' ? '30d' : period}`),
+	);
 	const sourceRows = $derived(
 		overview.kind === 'ok' ? view.answerSourceRows(overview.data.by_answer_source) : [],
 	);
@@ -483,6 +486,7 @@
 		<StatTile
 			label={m.dashboard_tile_blocked()}
 			value={totals ? formatNumber(totals.blocked, locale) : NO_VALUE}
+			href={blockedHref}
 			tone={totals ? 'danger' : undefined}
 			toneLabel={totals
 				? m.dashboard_share_of_total({ ratio: formatPercent(blockRate, locale) })

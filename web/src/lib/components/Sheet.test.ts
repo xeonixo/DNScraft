@@ -9,6 +9,7 @@ import Sheet from './Sheet.svelte';
 afterEach(() => {
 	cleanup();
 	document.body.innerHTML = '';
+	vi.unstubAllGlobals();
 });
 
 // Two focusable controls inside the sheet body; the sheet's own dialog is tabindex -1.
@@ -50,6 +51,24 @@ describe('Sheet', () => {
 		await user.tab();
 		expect(screen.getByRole('button', { name: 'First' })).toHaveFocus();
 
+		await user.tab({ shift: true });
+		expect(screen.getByRole('button', { name: 'Second' })).toHaveFocus();
+	});
+
+	it('focuses the dialog on coarse pointers and wraps Tab from the dialog', async () => {
+		const user = userEvent.setup();
+		vi.stubGlobal('matchMedia', (query: string) => ({
+			matches: query === '(pointer: coarse)',
+		}));
+		const { rerender } = setup(false);
+		await rerender({ open: true });
+
+		const dialog = screen.getByRole('dialog', { name: 'Confirm' });
+		await waitFor(() => expect(dialog).toHaveFocus());
+		await user.tab();
+		expect(screen.getByRole('button', { name: 'First' })).toHaveFocus();
+
+		dialog.focus();
 		await user.tab({ shift: true });
 		expect(screen.getByRole('button', { name: 'Second' })).toHaveFocus();
 	});

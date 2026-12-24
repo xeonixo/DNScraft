@@ -125,11 +125,6 @@
 			padding: calc(0.375rem + env(safe-area-inset-top)) 0.75rem 0.375rem;
 		}
 
-		.icon-btn {
-			min-width: 2.25rem;
-			min-height: 2.25rem;
-		}
-
 		h1 {
 			font-size: 1.0625rem;
 		}

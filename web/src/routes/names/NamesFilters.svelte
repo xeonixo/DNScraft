@@ -76,6 +76,9 @@
 		gap: 0.35rem;
 	}
 	.chip {
+		min-width: var(--control-h);
+		min-height: var(--control-h);
+		text-align: center;
 		border: 1px solid color-mix(in srgb, var(--label) 18%, transparent);
 		background: transparent;
 		border-radius: var(--r-ctl);
@@ -99,6 +102,7 @@
 	.toggle {
 		display: inline-flex;
 		align-items: center;
+		min-height: var(--control-h);
 		gap: 0.35rem;
 		cursor: pointer;
 	}

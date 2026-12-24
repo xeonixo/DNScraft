@@ -39,6 +39,18 @@ h1 {
 	outline-offset: 2px;
 }
 
+summary {
+	min-height: var(--control-h);
+	align-content: center;
+}
+
+@media (max-width: 54.99rem), (pointer: coarse) {
+	/* iOS zooms into focused fields below 16px. The doubled :root outranks scoped page styles. */
+	:root:root :is(input, select, textarea):not([type='checkbox'], [type='radio']) {
+		font-size: 1rem;
+	}
+}
+
 .mono {
 	font-family: var(--font-mono);
 	font-size: 0.9em;

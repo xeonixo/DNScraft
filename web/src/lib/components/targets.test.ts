@@ -16,8 +16,8 @@ function styleOf(source: string): string {
 	return start === -1 ? '' : source.slice(start);
 }
 
-// Button and Segmented take their height from the shared control token, which is 2.75rem by
-// default and 2.5rem at compact widths (checked against tokens.css in tokens.test.ts).
+// Button and Segmented take their height from the shared 2.75rem control token at every width
+// (checked against tokens.css in tokens.test.ts).
 const CONTROL_TOKEN = /min-height:\s*var\(--control-h\)/;
 
 describe('touch targets (SPEC: 44pt minimum)', () => {
@@ -43,5 +43,16 @@ describe('touch targets (SPEC: 44pt minimum)', () => {
 		['Toolbar buttons', toolbarSource],
 	])('%s declare a 2.75rem minimum width', (_name, source) => {
 		expect(styleOf(source)).toMatch(MIN_WIDTH);
+	});
+
+	it('never declares a Toolbar .icon-btn minimum below 2.75rem', () => {
+		const blocks = [...styleOf(toolbarSource).matchAll(/\.icon-btn\s*\{([^}]*)\}/g)];
+		expect(blocks.length).toBeGreaterThan(0);
+		for (const block of blocks) {
+			const sizes = (block[1] ?? '').matchAll(/min-(?:height|width):\s*([\d.]+)rem/g);
+			for (const size of sizes) {
+				expect(Number.parseFloat(size[1] ?? '0')).toBeGreaterThanOrEqual(2.75);
+			}
+		}
 	});
 });

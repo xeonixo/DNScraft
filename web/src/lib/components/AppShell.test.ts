@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen } from '@testing-library/svelte';
+import { cleanup, render, screen, waitFor } from '@testing-library/svelte';
 import userEvent from '@testing-library/user-event';
 import { createRawSnippet } from 'svelte';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -21,26 +21,37 @@ describe('AppShell drawer', () => {
 	it('sets aria-expanded and aria-controls on the menu button when the drawer opens and closes', async () => {
 		const user = userEvent.setup();
 		const menu = setup();
+		const main = document.querySelector('main');
 		expect(menu).toHaveAttribute('aria-expanded', 'false');
 		expect(menu).toHaveAttribute('aria-controls', 'sidebar-nav');
 
 		await user.click(menu);
 		expect(menu).toHaveAttribute('aria-expanded', 'true');
 		expect(document.getElementById('sidebar-nav')).toHaveClass('open');
+		await waitFor(() =>
+			expect(document.querySelector('#sidebar-nav a[aria-current]')).toHaveFocus(),
+		);
+		expect(main).toHaveProperty('inert', true);
 
 		await user.click(screen.getByRole('button', { name: 'Close menu' }));
 		expect(menu).toHaveAttribute('aria-expanded', 'false');
 		expect(document.getElementById('sidebar-nav')).not.toHaveClass('open');
+		await waitFor(() => expect(main).toHaveProperty('inert', false));
 	});
 
 	it('closes on Escape and returns focus to the menu button', async () => {
 		const user = userEvent.setup();
 		const menu = setup();
+		const main = document.querySelector('main');
 
 		await user.click(menu);
+		await waitFor(() =>
+			expect(document.querySelector('#sidebar-nav a[aria-current]')).toHaveFocus(),
+		);
 		await user.keyboard('{Escape}');
+		await waitFor(() => expect(menu).toHaveFocus());
 		expect(menu).toHaveAttribute('aria-expanded', 'false');
-		expect(menu).toHaveFocus();
+		expect(main).toHaveProperty('inert', false);
 	});
 
 	it('renders the title in the toolbar heading and the screen body', () => {

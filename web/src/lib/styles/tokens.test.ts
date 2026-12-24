@@ -161,17 +161,14 @@ describe('design tokens', () => {
 		},
 	);
 
-	it('keeps the compact control height at or above the 24px WCAG 2.2 AA target minimum', () => {
-		const compact = frames.find(
+	it('never sets a compact control height below 2.75rem', () => {
+		const tooSmall = frames.filter(
 			(f) =>
-				f.selector === ':root' &&
 				f.ancestors.some((a) => a.includes('max-width: 54.99rem')) &&
-				f.decls.has('--control-h'),
+				f.decls.has('--control-h') &&
+				parseFloat(f.decls.get('--control-h') ?? '0') < 2.75,
 		);
-		expect(compact, 'compact --control-h override missing').toBeDefined();
-		const rem = parseFloat(compact?.decls.get('--control-h') ?? '0');
-		expect(rem * 16).toBeGreaterThanOrEqual(24);
-		expect(rem).toBeLessThan(parseFloat(value(resolveMode('light'), '--control-h')));
+		expect(tooSmall).toEqual([]);
 	});
 
 	it('redefines the dark palette in the dark modes', () => {

@@ -31,7 +31,10 @@
 		let active = true;
 		void tick().then(() => {
 			if (!active || !dialog) return;
-			(focusables(dialog)[0] ?? dialog).focus();
+			const target = globalThis.matchMedia?.('(pointer: coarse)').matches
+				? dialog
+				: (focusables(dialog)[0] ?? dialog);
+			target.focus();
 		});
 		return () => {
 			active = false;
@@ -60,7 +63,7 @@
 		} else if (event.shiftKey && (!inside || current === first || current === dialog)) {
 			event.preventDefault();
 			last.focus();
-		} else if (!event.shiftKey && (!inside || current === last)) {
+		} else if (!event.shiftKey && (!inside || current === last || current === dialog)) {
 			event.preventDefault();
 			first.focus();
 		}
@@ -127,7 +130,7 @@
 		max-width: 32.5rem;
 		max-height: 90dvh;
 		overflow-y: auto;
-		padding: 1rem 1.25rem 1.5rem;
+		padding: 1rem 1.25rem max(1.5rem, env(safe-area-inset-bottom));
 		background: var(--surface);
 		border-radius: var(--r-card) var(--r-card) 0 0;
 		box-shadow: var(--shadow-sheet);

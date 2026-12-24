@@ -1082,6 +1082,9 @@
 		overflow-wrap: anywhere;
 	}
 	.card-open {
+		display: inline-flex;
+		align-items: center;
+		min-height: var(--control-h);
 		padding: 0;
 		border: none;
 		background: transparent;

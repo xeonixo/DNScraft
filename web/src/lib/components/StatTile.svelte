@@ -6,12 +6,14 @@
 		label: string;
 		value: string | number;
 		unit?: string;
+		/** Already-resolved URL; renders the tile as a link. */
+		href?: string;
 		/** Semantic accent; always shown with an icon and the translated toneLabel. */
 		tone?: 'ok' | 'danger';
 		toneLabel?: string;
 	}
 
-	let { label, value, unit, tone, toneLabel }: Props = $props();
+	let { label, value, unit, href, tone, toneLabel }: Props = $props();
 
 	const toneIcon: Record<'ok' | 'danger', IconName> = {
 		ok: 'check-circle',
@@ -19,7 +21,7 @@
 	};
 </script>
 
-<div class="tile" class:ok={tone === 'ok'} class:danger={tone === 'danger'}>
+{#snippet content()}
 	<span class="name">{label}</span>
 	<span class="value num">
 		{value}{#if unit}<span class="unit">{unit}</span>{/if}
@@ -30,7 +32,19 @@
 			{#if toneLabel}<span>{toneLabel}</span>{/if}
 		</span>
 	{/if}
-</div>
+{/snippet}
+
+{#if href}
+	<!-- `href` is already resolve()'d by the caller. -->
+	<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
+	<a class="tile" class:ok={tone === 'ok'} class:danger={tone === 'danger'} {href}>
+		{@render content()}
+	</a>
+{:else}
+	<div class="tile" class:ok={tone === 'ok'} class:danger={tone === 'danger'}>
+		{@render content()}
+	</div>
+{/if}
 
 <style>
 	.tile {
@@ -43,6 +57,12 @@
 		border: 1px solid var(--separator);
 		border-radius: var(--r-card);
 		box-shadow: var(--shadow);
+		color: var(--label);
+		text-decoration: none;
+	}
+
+	a.tile:hover {
+		background: var(--surface-2);
 	}
 
 	.name {

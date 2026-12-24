@@ -46,7 +46,7 @@
 	--r-card: 0.75rem;
 	--r-ctl: 0.5rem;
 
-	/* Control scale: 44pt (2.75rem) targets by default; compact widths override below. */
+	/* Control scale: 44pt (2.75rem) targets at every width. */
 	--control-h: 2.75rem;
 	--control-px: 1rem;
 	--gap-stack: 1.125rem;
@@ -150,12 +150,10 @@
 	}
 }
 
-/* Compact widths (below the 55rem sidebar-drawer breakpoint): denser controls. The control
-   height floor is 2.5rem (40px), above the WCAG 2.2 AA 24px target minimum; icon-only
-   toolbar buttons keep their own 2.75rem. Input font sizes stay put (iOS zooms below 16px). */
+/* Compact widths (below the 55rem sidebar-drawer breakpoint): denser spacing without
+   reducing the 2.75rem (44px) control height. */
 @media (max-width: 54.99rem) {
 	:root {
-		--control-h: 2.5rem;
 		--control-px: 0.75rem;
 		--gap-stack: 0.75rem;
 	}

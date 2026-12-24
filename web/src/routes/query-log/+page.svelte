@@ -541,11 +541,10 @@
 		min-width: 0;
 	}
 
-	/* Compact: smaller controls, and the menus open full width under the row. */
+	/* Compact: tighter control padding and type; menus open full width under the row. */
 	@media (max-width: 54.99rem) {
 		.bar,
 		.quick {
-			--control-h: 2rem;
 			--control-px: 0.625rem;
 			font-size: 0.8125rem;
 		}
@@ -699,8 +698,8 @@
 		color: var(--label-3);
 	}
 
-	/* One row: the two groups sit side by side, or scroll sideways on narrow screens. The
-	   padding keeps focus rings from being clipped by the scroll container. */
+	/* Wide: one row with sideways scrolling if needed; padding keeps focus rings from being
+	   clipped. Compact stacks the groups and wraps every option. */
 	.quick {
 		display: flex;
 		flex-wrap: nowrap;
@@ -714,6 +713,24 @@
 	.quick :global(.segmented) {
 		flex: 0 0 auto;
 		max-width: none;
+	}
+
+	@media (max-width: 54.99rem) {
+		.quick {
+			flex-direction: column;
+			align-items: flex-start;
+			overflow: visible;
+		}
+
+		.quick :global(.segmented) {
+			max-width: 100%;
+			flex-wrap: wrap;
+		}
+
+		/* All six periods fit one row at 375px; narrower screens wrap. */
+		.quick :global(.segment) {
+			padding-inline: 0.375rem;
+		}
 	}
 
 	.summary {

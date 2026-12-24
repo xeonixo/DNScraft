@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { tick, type Snippet } from 'svelte';
 	import CommandPalette from './CommandPalette.svelte';
 	import Sidebar from './Sidebar.svelte';
 	import Toolbar from './Toolbar.svelte';
@@ -20,36 +20,57 @@
 	let navOpen = $state(false);
 	let menuButton: HTMLButtonElement | undefined = $state();
 
-	function closeNav(restoreFocus: boolean): void {
+	async function closeNav(restoreFocus: boolean): Promise<void> {
 		navOpen = false;
-		if (restoreFocus) menuButton?.focus();
+		if (!restoreFocus) return;
+		await tick();
+		menuButton?.focus();
+	}
+
+	async function toggleNav(): Promise<void> {
+		if (navOpen) {
+			await closeNav(true);
+			return;
+		}
+		navOpen = true;
+		await tick();
+		const nav = document.getElementById(SIDEBAR_ID);
+		const target =
+			nav?.querySelector<HTMLElement>('a[aria-current]') ?? nav?.querySelector<HTMLElement>('a');
+		target?.focus();
 	}
 
 	function onkeydown(event: KeyboardEvent): void {
-		if (event.key === 'Escape' && navOpen) closeNav(true);
+		if (event.key === 'Escape' && navOpen) void closeNav(true);
 	}
 </script>
 
 <svelte:window {onkeydown} />
 
 <div class="app">
-	<Sidebar id={SIDEBAR_ID} {currentPath} {role} open={navOpen} onnavigate={() => closeNav(false)} />
+	<Sidebar
+		id={SIDEBAR_ID}
+		{currentPath}
+		{role}
+		open={navOpen}
+		onnavigate={() => void closeNav(false)}
+	/>
 
 	{#if navOpen}
 		<button
 			type="button"
 			class="scrim"
 			aria-label={m.nav_menu_close()}
-			onclick={() => closeNav(true)}
+			onclick={() => void closeNav(true)}
 		></button>
 	{/if}
 
-	<main class="main">
+	<main class="main" inert={navOpen}>
 		<Toolbar
 			{title}
 			menuExpanded={navOpen}
 			menuControls={SIDEBAR_ID}
-			onmenu={() => (navOpen = !navOpen)}
+			onmenu={() => void toggleNav()}
 			bind:menuButton
 			{actions}
 		/>

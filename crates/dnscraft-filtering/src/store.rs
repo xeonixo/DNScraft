@@ -259,6 +259,9 @@ impl Default for ListMeta {
 /// Handle to the filtering directory below a data directory.
 #[derive(Clone, Debug)]
 pub struct ListStore {
+    /// The configured data directory: the base relative `File` list sources
+    /// resolve against (never the process working directory).
+    data_dir: PathBuf,
     lists_dir: PathBuf,
     services_dir: PathBuf,
     config: StoreConfig,
@@ -284,6 +287,7 @@ impl ListStore {
         create_private_dir(&lists_dir)?;
         create_private_dir(&services_dir)?;
         Ok(Self {
+            data_dir: data_dir.to_path_buf(),
             lists_dir,
             services_dir,
             config,
@@ -402,19 +406,20 @@ impl ListStore {
         read_capped(&self.body_path(id), self.config.max_body_bytes)
     }
 
-    /// Reads the line at `offset` in the cached body and returns
-    /// `(1-based line, text)`.
-    ///
-    /// Counts newlines from the start of the file up to `offset` (in large
-    /// positional reads), so the cost grows with `offset`; snapshots use the
-    /// pinned, checkpointed reader of [`StoreListBodies::open`] instead.
-    /// Missing or unreadable files yield `None` (never an error).
-    pub fn read_rule_at(&self, id: &ListId, offset: u32) -> Option<(u32, Arc<str>)> {
-        read_rule_at_path(&self.body_path(id), offset)
+    /// Resolves a local `File` list source: relative paths are relative to
+    /// the configured data directory (the documented base; never the process
+    /// working directory), absolute paths pass through unchanged.
+    pub fn resolve_file_source(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.data_dir.join(path)
+        }
     }
 
     /// Reads a local file list directly (same size cap, never copied).
     pub fn read_file_source(&self, path: &Path) -> Result<String, StoreError> {
+        let path = &self.resolve_file_source(path);
         read_capped(path, self.config.max_body_bytes)?.ok_or_else(|| {
             StoreError::io(
                 "read",

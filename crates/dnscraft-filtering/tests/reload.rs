@@ -378,6 +378,30 @@ async fn on_disk_rule_text_via_store() {
     assert_eq!(&*r.rule, "||ads.example^");
 }
 
+/// Relative `File` list sources resolve against the configured data
+/// directory, never the process working directory: the body exists only under
+/// `data_dir/lists/a.txt`, and a CWD-relative read would leave the set empty.
+#[tokio::test]
+async fn relative_file_source_resolves_against_the_data_dir() {
+    let dir = TempDir::new("relative-file");
+    let clock = Arc::new(ManualClock::new(t0()));
+    let store = ListStore::open_with(dir.path(), StoreConfig::default(), clock.clone()).unwrap();
+
+    write_file(&dir.path().join("lists/a.txt"), "||ads.example^\n");
+    let cfg = base_config(
+        vec![list_file("a", PathBuf::from("lists/a.txt"))],
+        vec![one_set(&["a"])],
+    );
+    let eng = FilterEngine::open_without_scheduler(cfg, store, clock).unwrap();
+    let v = eng
+        .match_name(&sid("default"), &dn("ads.example"), 1, t0())
+        .unwrap();
+    assert!(
+        matches!(v, Verdict::Blocked(_)),
+        "the data-dir copy must be the one loaded: {v:?}"
+    );
+}
+
 #[test]
 fn default_max_list_size_matches_the_store_default() {
     let cfg = FilterConfig::default();

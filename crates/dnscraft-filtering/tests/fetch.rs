@@ -463,6 +463,30 @@ async fn file_source_changed_and_unchanged() {
     assert_eq!(error.code(), "filter_fetch.io");
 }
 
+/// A relative `File` source resolves against the store's data directory, not
+/// the process working directory: the file exists only under the data dir, so
+/// a successful fetch proves the resolution base.
+#[tokio::test]
+async fn relative_file_source_resolves_against_the_data_dir() {
+    let e = env();
+    let relative = Path::new("custom/local.txt");
+    let absolute = e._dir.path().join(relative);
+    fs::create_dir_all(absolute.parent().unwrap()).unwrap();
+    fs::write(&absolute, "||data-dir.example^\n").unwrap();
+
+    assert_eq!(
+        e.store.resolve_file_source(relative),
+        absolute,
+        "relative sources must resolve under the data dir"
+    );
+    let src = ListSourceSpec::File(relative.to_path_buf());
+    let out = e.fetcher.fetch(&id(), &src, None).await;
+    let FetchOutcome::Updated { body, .. } = out else {
+        panic!("expected Updated, got {out:?}");
+    };
+    assert_eq!(body, "||data-dir.example^\n");
+}
+
 #[tokio::test]
 async fn http_url_rejected_without_test_hatch() {
     let dir = TempDir::new();

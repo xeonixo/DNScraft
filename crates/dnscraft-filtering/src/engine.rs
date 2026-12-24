@@ -948,7 +948,10 @@ impl Drop for BusyGuard<'_> {
 /// Each snapshot keeps the provider it was built with, so a failed build
 /// never changes what the serving snapshot reads.
 fn list_bodies(store: &ListStore, config: &FilterConfig) -> Arc<dyn ListBodies> {
-    Arc::new(StoreListBodies::new(store.clone(), file_fallbacks(config)))
+    Arc::new(StoreListBodies::new(
+        store.clone(),
+        file_fallbacks(store, config),
+    ))
 }
 
 fn load_catalog_offline(store: &ListStore) -> (Option<Arc<ServiceCatalog>>, Option<&'static str>) {
@@ -1013,11 +1016,13 @@ fn ids_from_snapshot(snapshot: &Snapshot) -> (Vec<SetId>, Vec<ListId>) {
     (set_ids, list_ids)
 }
 
-fn file_fallbacks(config: &FilterConfig) -> HashMap<ListId, PathBuf> {
+/// Local-file fallback paths, resolved against the data directory (relative
+/// `File` sources must never depend on the process working directory).
+fn file_fallbacks(store: &ListStore, config: &FilterConfig) -> HashMap<ListId, PathBuf> {
     let mut m = HashMap::new();
     for l in &config.lists {
         if let ListSourceSpec::File(path) = &l.source {
-            m.insert(l.id.clone(), path.clone());
+            m.insert(l.id.clone(), store.resolve_file_source(path));
         }
     }
     m

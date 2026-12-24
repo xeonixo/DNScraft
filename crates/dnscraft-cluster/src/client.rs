@@ -408,7 +408,13 @@ impl ClusterClient {
             .body(body)
             .send()
             .await
-            .map_err(master_unavailable)?;
+            .map_err(|error| {
+                // The retry loop stays silent on `MasterUnavailable`, so the
+                // cause (refused, expired certificate, …) is logged here.
+                // `Debug` prints the source chain, `Display` does not.
+                tracing::warn!(error = ?error, "cannot reach the cluster master; retrying");
+                master_unavailable(error)
+            })?;
         let mut response = ensure_success(response).await?;
 
         let mut buffer = Vec::new();

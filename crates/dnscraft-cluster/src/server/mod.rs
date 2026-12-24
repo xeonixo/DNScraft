@@ -277,12 +277,8 @@ impl ClusterServer {
                 message: format!("read cluster listener address: {error}"),
             })?;
 
-        let (server_cert_pem, server_key_pem) = issue_server_certificate(
-            &ca,
-            &config.server_name,
-            config.node_cert_ttl,
-            clock.as_ref(),
-        )?;
+        let (server_cert_pem, server_key_pem) =
+            issue_server_certificate(&ca, &config.server_name, clock.as_ref())?;
         let tls = server_tls_config(ca.cert_pem(), &server_cert_pem, &server_key_pem)?;
         let acceptor = TlsAcceptor::from(Arc::new(tls));
 
@@ -461,12 +457,8 @@ impl ClusterServer {
             });
         }
         let addr = SocketAddr::new(config.listen.bind, config.listen.port);
-        let (server_cert_pem, server_key_pem) = issue_server_certificate(
-            &ca,
-            &config.server_name,
-            config.node_cert_ttl,
-            clock.as_ref(),
-        )?;
+        let (server_cert_pem, server_key_pem) =
+            issue_server_certificate(&ca, &config.server_name, clock.as_ref())?;
         let (shutdown, shutdown_rx) = watch::channel(false);
         let config_sync = ConfigSync::start(clock.clone(), shutdown_rx);
         let config_apply_timeout = config.timing.config_apply_timeout;

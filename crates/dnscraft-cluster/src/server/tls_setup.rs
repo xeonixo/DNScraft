@@ -2,7 +2,6 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use dnscraft_common::clock::Clock;
 use rcgen::{
@@ -18,11 +17,15 @@ use time::OffsetDateTime;
 use crate::ca::ClusterCa;
 use crate::error::ClusterError;
 
+/// Lifetime of the master's own server certificate (10 years). It is issued only
+/// at startup, so it must outlive any uptime; its key exists only in memory and
+/// is replaced on every start.
+const SERVER_CERT_TTL: time::Duration = time::Duration::days(3650);
+
 /// Issues the master's own server certificate from the cluster CA.
 pub(super) fn issue_server_certificate(
     ca: &ClusterCa,
     server_name: &str,
-    ttl: Duration,
     clock: &dyn Clock,
 ) -> Result<(String, String), ClusterError> {
     let key =
@@ -44,16 +47,12 @@ pub(super) fn issue_server_certificate(
         ExtendedKeyUsagePurpose::ClientAuth,
     ];
     params.not_before = OffsetDateTime::from(clock.now());
-    let ttl = time::Duration::try_from(ttl).map_err(|_| ClusterError::Internal {
-        message: "master certificate lifetime is out of range".to_owned(),
-    })?;
-    params.not_after =
-        params
-            .not_before
-            .checked_add(ttl)
-            .ok_or_else(|| ClusterError::Internal {
-                message: "master certificate lifetime overflows".to_owned(),
-            })?;
+    params.not_after = params
+        .not_before
+        .checked_add(SERVER_CERT_TTL)
+        .ok_or_else(|| ClusterError::Internal {
+            message: "master certificate lifetime overflows".to_owned(),
+        })?;
     params.use_authority_key_identifier_extension = true;
 
     let cert = ca.sign(&params, &key)?;

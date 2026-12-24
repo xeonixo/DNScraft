@@ -2081,26 +2081,6 @@ async fn sub_node_retries_after_a_failed_config_apply_and_recovers() {
         "sub-node never connected"
     );
 
-    // Watch for the transient `master_reachable = false` the apply failure
-    // must set while the node tears down and reconnects.
-    let saw_disconnect = Arc::new(AtomicBool::new(false));
-    let watcher = {
-        let status = Arc::clone(&node_status);
-        let flag = Arc::clone(&saw_disconnect);
-        tokio::spawn(async move {
-            loop {
-                if status
-                    .status()
-                    .is_some_and(|status| !status.master_reachable)
-                {
-                    flag.store(true, Ordering::SeqCst);
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-    };
-
     // Version 1 carries a default view valid only on node-a, so node-b's
     // apply must fail.
     let mut invalid = snapshot("invalid");
@@ -2114,14 +2094,19 @@ async fn sub_node_retries_after_a_failed_config_apply_and_recovers() {
         .expect("master stores the invalid snapshot");
 
     for _ in 0..20_000 {
-        if saw_disconnect.load(Ordering::SeqCst) {
+        if node_status
+            .status()
+            .is_some_and(|status| status.last_apply_error.is_some())
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+    let failed = node_status.status().unwrap();
+    assert!(failed.last_apply_error.is_some(), "failure not reported");
     assert!(
-        saw_disconnect.load(Ordering::SeqCst),
-        "the failed apply never reported the master as unreachable"
+        failed.master_reachable,
+        "a rejected config is not a lost connection"
     );
 
     // A later healthy version must still reach the node: the loop retried
@@ -2145,7 +2130,6 @@ async fn sub_node_retries_after_a_failed_config_apply_and_recovers() {
         (Some(2), Some(snapshot("healthy"))),
         "the sub-node stayed stranded after a config apply failure"
     );
-    watcher.abort();
 
     node.shutdown().await;
     master.shutdown().await;
@@ -3391,6 +3375,37 @@ async fn master_pushes_its_certificate_on_connect_and_after_every_renewal() {
             .unwrap()
             .contains("PRIVATE KEY")
     );
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_rejected_config_does_not_hold_back_the_certificate() {
+    let c = tls_cluster("tls-after-reject", true).await;
+    c.node_serves(&leaf_of(&c.seed.0)).await;
+
+    // The default view exists only on node-a, so node-b refuses this version.
+    let mut invalid = snapshot("invalid");
+    invalid["policy"] = json!({
+        "views": [{ "id": "only-a", "is_default": true, "nodes": ["node-a"] }],
+    });
+    c.master_service
+        .replace(invalid, &ConfigActor::local(), None)
+        .await
+        .unwrap();
+    for _ in 0..20_000 {
+        if c.node_status
+            .status()
+            .is_some_and(|status| status.last_apply_error.is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(c.node_status.status().unwrap().last_apply_error.is_some());
+
+    c.master_engine.renew_now().await.expect("master renewal");
+    c.node_serves(&c.master_engine.resolver().leaf_der().unwrap())
+        .await;
     c.shutdown().await;
 }
 

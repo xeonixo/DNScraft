@@ -122,7 +122,9 @@ Join procedure:
    `master_url`, presents the join token and `node_id`, and — after the master
    verifies token, node id and CSR — receives the cluster CA certificate and its
    signed node certificate (SAN `node_id`, default TTL 90 days, renewed over the
-   established channel before expiry).
+   established channel before expiry). The master's own server certificate is
+   issued at every start with an in-memory key and is valid for 10 years, so it
+   cannot expire while the process runs.
 4. The master records `node_id`, certificate fingerprint, role, `joined_at`,
    `last_seen` and `applied_config_version` in `cluster_nodes`. Every subsequent
    connection is rejected unless the client certificate chains to the cluster CA
@@ -701,7 +703,8 @@ clock (ADR-0005) and loopback listeners only.
    - Join token: one-time use, expiry, wrong `node_id`, unknown token, revoked `node_id` re-join (old fingerprint rejected), replayed
      token.
    - Config snapshot digest/version handling; apply failure rolls back and keeps
-     the previous version.
+     the previous version. The stream stays open: certificates, tokens and runtime
+     commands still arrive, and the master re-sends the config with backoff.
    - Offline queue: FIFO order, `Idempotency-Key`/`If-Match` requirement,
      capacity, expiry, and head-of-line blocking on 409.
    - Log batch: seq ordering, gap detection, dedupe, payload `node_id` mismatch,

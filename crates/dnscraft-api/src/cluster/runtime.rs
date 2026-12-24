@@ -782,19 +782,9 @@ async fn run_sub_node_loop(
     // Set once a connection is lost, so the next successful connect logs as
     // a reconnect rather than the first connect.
     let mut lost_connection = false;
-    // Consecutive failed config applies; drives the reconnect backoff.
-    let mut apply_failures: u32 = 0;
     loop {
         if *shutdown.borrow() {
             return;
-        }
-        if apply_failures > 0 {
-            let wake = Notify::new();
-            let deadline = add_duration(clock.now(), apply_retry_delay(apply_failures));
-            tokio::select! {
-                () = wait_until(clock.as_ref(), deadline, &wake) => {}
-                _ = shutdown.changed() => return,
-            }
         }
         let last_acked = match state.query_log_arc() {
             Some(log) => log
@@ -866,7 +856,6 @@ async fn run_sub_node_loop(
                         spawn_replay(&mut replay_pending, &queue, &replay_executor);
                         match client.apply_push(&push, applier.as_ref()).await {
                             Ok(applied) => {
-                                apply_failures = 0;
                                 status.update(|status| {
                                     status.applied_version = Some(applied);
                                     status.lag = (push.config_version - applied).max(0);
@@ -875,23 +864,21 @@ async fn run_sub_node_loop(
                                 })
                             }
                             Err(error) => {
-                                apply_failures = apply_failures.saturating_add(1);
+                                // Stay connected: certificates, tokens and runtime
+                                // commands follow on this stream, and the master
+                                // re-sends an unacknowledged config by itself.
                                 tracing::warn!(
                                     error = %error,
                                     version = push.config_version,
-                                    retry_in_secs = apply_retry_delay(apply_failures).as_secs(),
                                     "cluster config apply failed"
                                 );
                                 let reason = error.to_string();
                                 status.update(|status| {
                                     status.last_apply_error = Some(reason);
-                                    status.master_reachable = false;
-                                    clear_transport(status);
                                     status.lag = (push.config_version
                                         - status.applied_version.unwrap_or(0))
                                     .max(0);
                                 });
-                                break;
                             }
                         }
                     }
@@ -1043,12 +1030,6 @@ async fn handle_reverse_rpc(
     }
 }
 
-/// Reconnect delay after `failures` consecutive config-apply failures:
-/// 2 s doubling, capped at 60 s.
-fn apply_retry_delay(failures: u32) -> Duration {
-    Duration::from_secs((2u64 << failures.saturating_sub(1).min(5)).min(60))
-}
-
 /// Spawns one offline-write replay pass if one is still pending.
 fn spawn_replay(
     pending: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -1065,15 +1046,4 @@ fn spawn_replay(
             tracing::warn!(error = %error, "offline write replay failed");
         }
     });
-}
-
-#[cfg(test)]
-mod apply_retry_tests {
-    use super::apply_retry_delay;
-
-    #[test]
-    fn apply_retry_delay_doubles_and_caps_at_a_minute() {
-        let secs: Vec<u64> = (1..=8).map(|n| apply_retry_delay(n).as_secs()).collect();
-        assert_eq!(secs, [2, 4, 8, 16, 32, 60, 60, 60]);
-    }
 }

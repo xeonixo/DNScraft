@@ -854,6 +854,15 @@ impl Shared {
     ) -> Result<Answer, ResolveError> {
         message.header.aa = false;
         message.header.ra = true;
+        // DNS 0x20: the upstream echoes the case-randomized wire form of the
+        // qname. Rewrite the question back to the canonical query, so the
+        // client answer, the cache entry and the query log never carry the
+        // wire case.
+        for q in &mut message.questions {
+            q.name = query.name.clone();
+            q.qtype = query.qtype;
+            q.qclass = query.qclass;
+        }
         // Never pass on an AD bit set by a server; only our own validation counts.
         message.header.ad = false;
         message.edns = None;

@@ -268,7 +268,12 @@ fn root_queries(h: &Hierarchy) -> Vec<(String, RecordType)> {
         .unwrap()
         .queries()
         .iter()
-        .map(|q| (q.name.to_string(), RecordType(u16::from(q.query_type))))
+        .map(|q| {
+            (
+                q.name.to_string().to_lowercase(),
+                RecordType(u16::from(q.query_type)),
+            )
+        })
         .collect()
 }
 

@@ -9,10 +9,14 @@ use dnscraft_resolver::server_selection::ServerStats;
 use dnscraft_resolver::transport::{
     TransportError, build_query, exchange, query_servers, query_servers_with,
 };
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 
 const TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Log of the qname wire forms a fake server received.
+type Log = Arc<Mutex<Vec<Vec<u8>>>>;
 
 fn qname() -> Name {
     Name::from_ascii("www.example.test.").unwrap()
@@ -37,6 +41,20 @@ fn first_ip(msg: &Message) -> Ipv4Addr {
     }
 }
 
+/// The same name with the case of every letter flipped; wire-distinct from any
+/// form that contains a letter.
+fn flip_case(name: &Name) -> Name {
+    let mut wire = name.as_wire().to_vec();
+    for byte in &mut wire {
+        if byte.is_ascii_uppercase() {
+            *byte = byte.to_ascii_lowercase();
+        } else if byte.is_ascii_lowercase() {
+            *byte = byte.to_ascii_uppercase();
+        }
+    }
+    Name::decode(&wire, 0).map(|(n, _)| n).unwrap()
+}
+
 #[derive(Clone, Copy)]
 enum Behavior {
     /// Answers 192.0.2.1 after `delay_ms`.
@@ -45,16 +63,31 @@ enum Behavior {
     Truncate,
     /// Wrong id, wrong question, response-flag-less echo, then the answer.
     Spoof,
+    /// Right id but wrong-case qname (would pass the old case-insensitive
+    /// match), then the answer.
+    SpoofCase,
+    /// Echoes the query with the case of every letter flipped: a middlebox
+    /// or load balancer mangling the qname case, so a byte-exact 0x20 match
+    /// can never succeed.
+    MangleCase,
+    /// Receives and logs queries, never answers (a dead-but-reachable
+    /// server).
+    Silent,
     /// Garbage datagrams, then (if `then_answer`) the answer.
     Garbage { then_answer: bool },
 }
 
-/// Fake server on 127.0.0.1 (same port for UDP and TCP); returns its address.
 async fn send(udp: &UdpSocket, peer: SocketAddr, m: &Message) -> std::io::Result<usize> {
     udp.send_to(&m.encode().unwrap(), peer).await
 }
 
+/// Fake server on 127.0.0.1 (same port for UDP and TCP); returns its address.
 async fn fake(behavior: Behavior) -> SocketAddr {
+    fake_logged(behavior, None).await
+}
+
+/// [`fake`] that also records the wire form of every question it receives.
+async fn fake_logged(behavior: Behavior, log: Option<Log>) -> SocketAddr {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap();
     let udp = UdpSocket::bind(addr).await.unwrap();
@@ -65,6 +98,11 @@ async fn fake(behavior: Behavior) -> SocketAddr {
             let Ok(q) = Message::decode(&buf[..len]) else {
                 continue;
             };
+            if let Some(log) = &log {
+                log.lock()
+                    .unwrap()
+                    .push(q.questions[0].name.as_wire().to_vec());
+            }
             let good = answer_for(&q, Ipv4Addr::new(192, 0, 2, 1));
             match behavior {
                 Behavior::Answer { delay_ms } => {
@@ -91,6 +129,18 @@ async fn fake(behavior: Behavior) -> SocketAddr {
                     send(&udp, peer, &not_response).await.unwrap();
                     send(&udp, peer, &good).await.unwrap();
                 }
+                Behavior::SpoofCase => {
+                    let mut wrong_case = answer_for(&q, Ipv4Addr::new(6, 6, 6, 6));
+                    wrong_case.questions[0].name = flip_case(&q.questions[0].name);
+                    send(&udp, peer, &wrong_case).await.unwrap();
+                    send(&udp, peer, &good).await.unwrap();
+                }
+                Behavior::MangleCase => {
+                    let mut mangled = good.clone();
+                    mangled.questions[0].name = flip_case(&q.questions[0].name);
+                    send(&udp, peer, &mangled).await.unwrap();
+                }
+                Behavior::Silent => {}
                 Behavior::Garbage { then_answer } => {
                     udp.send_to(&[0xde, 0xad, 0xbe, 0xef], peer).await.unwrap();
                     udp.send_to(&[], peer).await.unwrap();
@@ -216,8 +266,29 @@ async fn spoofed_datagrams_are_ignored() {
     assert_eq!(first_ip(&resp), Ipv4Addr::new(192, 0, 2, 1));
 }
 
+/// DNS 0x20: a reply with the right id and port but a qname in the wrong
+/// case is a forgery and must be ignored; the correctly echoed answer wins.
 #[tokio::test]
-async fn case_insensitive_question_is_accepted() {
+async fn wrong_case_qname_reply_is_ignored() {
+    let server = fake(Behavior::SpoofCase).await;
+    let q = build_query(&qname(), RecordType::A);
+    // The sent qname must carry at least one letter, so the flipped reply is
+    // guaranteed to differ on the wire.
+    assert!(
+        q.questions[0]
+            .name
+            .as_wire()
+            .iter()
+            .any(u8::is_ascii_alphabetic)
+    );
+    let resp = exchange(server, &q, TIMEOUT).await.unwrap();
+    assert_eq!(first_ip(&resp), Ipv4Addr::new(192, 0, 2, 1));
+}
+
+/// A query built from a mixed-case name is sent in its randomized wire form
+/// and the echo of that exact form is accepted.
+#[tokio::test]
+async fn echoed_randomized_case_is_accepted() {
     let server = fake(Behavior::Answer { delay_ms: 0 }).await;
     let q = build_query(
         &Name::from_ascii("WWW.Example.TEST.").unwrap(),
@@ -285,4 +356,138 @@ fn ipv6_is_deprioritised_while_marked_unavailable() {
     stats.record_io_error(v6, &err);
     assert!(!stats.ipv6_available());
     assert_eq!(stats.order(&[v6, v4]), vec![v4, v6]);
+}
+
+/// DNS 0x20 fallback: a server that mangles the qname case leaves the
+/// randomized exchange unanswered, the lowercase retry within the same call
+/// succeeds with case-insensitive matching, and the fallback engages for
+/// that server.
+#[tokio::test]
+async fn case_mangling_server_is_answered_by_lowercase_fallback() {
+    let server = fake(Behavior::MangleCase).await;
+    let stats = ServerStats::default().with_exploration(0.0);
+    let q = build_query(&qname(), RecordType::A);
+    let r = query_servers(&[server], &q, Duration::from_millis(150), &stats)
+        .await
+        .unwrap();
+    assert_eq!(r.server, server);
+    assert!(!r.lame);
+    assert_eq!(first_ip(&r.message), Ipv4Addr::new(192, 0, 2, 1));
+    assert!(!stats.uses_case_randomization(server), "fallback engaged");
+}
+
+/// Once the fallback has engaged, a fresh query to the server goes out in
+/// canonical lowercase directly — no wasted randomized round.
+#[tokio::test]
+async fn engaged_fallback_skips_the_randomized_round() {
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let server = fake_logged(Behavior::MangleCase, Some(log.clone())).await;
+    let stats = ServerStats::default().with_exploration(0.0);
+    // Engage the fallback: randomized round times out, lowercase retry answers.
+    let q = build_query(&qname(), RecordType::A);
+    query_servers(&[server], &q, Duration::from_millis(150), &stats)
+        .await
+        .unwrap();
+    let after_engage = log.lock().unwrap().len();
+    assert_eq!(after_engage, 2, "randomized attempt, then lowercase retry");
+
+    let q = build_query(&qname(), RecordType::A);
+    query_servers(&[server], &q, TIMEOUT, &stats).await.unwrap();
+    let forms = log.lock().unwrap().clone();
+    assert_eq!(
+        forms.len(),
+        after_engage + 1,
+        "one exchange only, no wasted randomized round"
+    );
+    assert_eq!(
+        forms.last().unwrap(),
+        &qname().as_wire().to_vec(),
+        "the canonical all-lowercase wire form"
+    );
+}
+
+/// The fallback for one server never weakens 0x20 elsewhere: healthy servers
+/// keep receiving case-randomized qnames.
+#[tokio::test]
+async fn healthy_servers_keep_case_randomization() {
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let healthy = fake_logged(Behavior::Answer { delay_ms: 0 }, Some(log.clone())).await;
+    let mangler = fake(Behavior::MangleCase).await;
+    let stats = ServerStats::default().with_exploration(0.0);
+    // Engage the fallback for the mangling server.
+    let q = build_query(&qname(), RecordType::A);
+    query_servers(&[mangler], &q, Duration::from_millis(150), &stats)
+        .await
+        .unwrap();
+    assert!(!stats.uses_case_randomization(mangler));
+
+    // The healthy server still gets randomized forms.
+    for _ in 0..5 {
+        let q = build_query(&qname(), RecordType::A);
+        query_servers(&[healthy], &q, TIMEOUT, &stats)
+            .await
+            .unwrap();
+    }
+    assert!(stats.uses_case_randomization(healthy));
+    let forms = log.lock().unwrap().clone();
+    assert_eq!(forms.len(), 5);
+    assert!(
+        forms.iter().any(|w| w.iter().any(u8::is_ascii_uppercase)),
+        "healthy servers keep receiving randomized wire forms"
+    );
+}
+
+/// A server that never answers is probed in lowercase once — after the
+/// probe goes unanswered too, later timeouts are not probed again (a dead
+/// server keeps costing a single timeout per query), and it is never marked
+/// as case-mangling.
+#[tokio::test]
+async fn silent_server_is_probed_in_lowercase_only_once() {
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let silent = fake_logged(Behavior::Silent, Some(log.clone())).await;
+    let stats = ServerStats::default().with_exploration(0.0);
+    let q = build_query(&qname(), RecordType::A);
+    let err = query_servers(&[silent], &q, Duration::from_millis(80), &stats)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TransportError::Timeout), "{err:?}");
+    assert_eq!(
+        log.lock().unwrap().len(),
+        2,
+        "randomized query + lowercase probe"
+    );
+    assert!(
+        stats.uses_case_randomization(silent),
+        "a silent server is not marked as case-mangling"
+    );
+
+    let q = build_query(&qname(), RecordType::A);
+    let err = query_servers(&[silent], &q, Duration::from_millis(80), &stats)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TransportError::Timeout), "{err:?}");
+    assert_eq!(
+        log.lock().unwrap().len(),
+        3,
+        "no second probe: one round per query after the first"
+    );
+}
+
+/// A fallback (case-insensitive) exchange still rejects spoofs: replies with
+/// a wrong TXID — or a wrong name, type or missing response flag — are
+/// ignored and only the genuine answer is taken.
+#[tokio::test]
+async fn fallback_exchange_still_rejects_wrong_id_spoofs() {
+    let server = fake(Behavior::Spoof).await;
+    let stats = ServerStats::default().with_exploration(0.0);
+    // The server mangled a case-randomized query earlier, so this exchange
+    // runs in the fallback and matches the question case-insensitively.
+    stats.record_case_mangling(server);
+    let q = build_query(&qname(), RecordType::A);
+    let r = query_servers(&[server], &q, TIMEOUT, &stats).await.unwrap();
+    assert_eq!(
+        first_ip(&r.message),
+        Ipv4Addr::new(192, 0, 2, 1),
+        "the spoofed 6.6.6.6 replies must be rejected"
+    );
 }

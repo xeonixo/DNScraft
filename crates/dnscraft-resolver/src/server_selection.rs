@@ -29,6 +29,13 @@ const DEFAULT_EXPLORATION: f64 = 0.05;
 /// Default time IPv6 stays disabled after a network-unreachable error.
 pub const DEFAULT_IPV6_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// Successful lowercase-fallback exchanges after which DNS 0x20 case
+/// randomization is probed again for a server that mangled the qname case
+/// (see [`ServerStats::record_case_mangling`]). Count-based, like the srtt
+/// state: in-memory per process, so a restart probes every server with 0x20
+/// again.
+const CASE20_REENABLE_SUCCESSES: u32 = 16;
+
 /// Most servers whose srtt is remembered. Addresses come from delegations,
 /// i.e. from the network, so an unbounded map would let a hostile zone grow
 /// it without limit. Past the bound the least recently used address is
@@ -40,6 +47,28 @@ struct Entry {
     ms: f64,
     /// Value of `Inner::tick` at the last use; the smallest is evicted first.
     used: u64,
+    /// DNS 0x20 state (see [`Case20`]). Forgotten with the entry, so an
+    /// evicted server starts over with 0x20 active.
+    case20: Case20,
+}
+
+/// DNS 0x20 state of one server: whether outgoing queries are
+/// case-randomized, and whether an unanswered randomized query is probed
+/// once in canonical lowercase (see `transport::query_servers_observed`).
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Case20 {
+    /// 0x20 active: queries are case-randomized, and a timeout triggers one
+    /// lowercase probe.
+    #[default]
+    Active,
+    /// The server mangles the qname case: queries go out in canonical
+    /// lowercase and replies are matched case-insensitively. The count of
+    /// successful fallback exchanges re-enables [`Case20::Active`].
+    Fallback(u32),
+    /// The lowercase probe went unanswered too — the server is silent, not
+    /// case-mangling. Queries stay randomized, but timeouts are not probed
+    /// again until the server answers once (which clears this).
+    Silent,
 }
 
 #[derive(Debug)]
@@ -52,9 +81,9 @@ struct Inner {
 }
 
 impl Inner {
-    /// The srtt slot of `server`, created with a random initial value. Marks
-    /// the server as used and keeps the map within [`MAX_TRACKED_SERVERS`].
-    fn slot(&mut self, server: SocketAddr) -> &mut f64 {
+    /// The entry of `server`, created with a random initial srtt. Marks the
+    /// server as used and keeps the map within [`MAX_TRACKED_SERVERS`].
+    fn entry(&mut self, server: SocketAddr) -> &mut Entry {
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
         if !self.srtt_ms.contains_key(&server) && self.srtt_ms.len() >= MAX_TRACKED_SERVERS {
@@ -70,9 +99,15 @@ impl Inner {
         let entry = self.srtt_ms.entry(server).or_insert_with(|| Entry {
             ms: rand::rng().random_range(INITIAL_RANGE_MS),
             used: tick,
+            case20: Case20::Active,
         });
         entry.used = tick;
-        &mut entry.ms
+        entry
+    }
+
+    /// The srtt slot of `server`, created with a random initial value.
+    fn slot(&mut self, server: SocketAddr) -> &mut f64 {
+        &mut self.entry(server).ms
     }
 }
 
@@ -163,6 +198,75 @@ impl ServerStats {
             self.mark_ipv6_unavailable();
         }
         self.record_failure(server);
+    }
+
+    /// Whether the next query to `server` should be sent with DNS 0x20 case
+    /// randomization. `false` while the server is in the lowercase fallback:
+    /// it once left a case-randomized query unanswered, so queries go out in
+    /// canonical lowercase and replies are matched case-insensitively (the
+    /// pre-0x20 entropy: TXID + ephemeral port). The fallback is per server
+    /// and temporary; see [`ServerStats::record_case_fallback_success`].
+    pub fn uses_case_randomization(&self, server: SocketAddr) -> bool {
+        self.lock()
+            .srtt_ms
+            .get(&server)
+            .is_none_or(|e| matches!(e.case20, Case20::Active | Case20::Silent))
+    }
+
+    /// Whether an unanswered case-randomized query to `server` should be
+    /// probed once in canonical lowercase: `false` once a probe went
+    /// unanswered too (the server is silent, not case-mangling) until it
+    /// answers again.
+    pub fn probes_case_mangling(&self, server: SocketAddr) -> bool {
+        self.lock()
+            .srtt_ms
+            .get(&server)
+            .is_none_or(|e| e.case20 == Case20::Active)
+    }
+
+    /// Records that `server` left a case-randomized query unanswered but
+    /// answered the same question in canonical lowercase: the server (or a
+    /// middlebox on the path) mangles the qname case. Puts the server in the
+    /// lowercase fallback.
+    pub fn record_case_mangling(&self, server: SocketAddr) {
+        self.lock().entry(server).case20 = Case20::Fallback(0);
+    }
+
+    /// Records one successful exchange in the lowercase fallback. After
+    /// [`CASE20_REENABLE_SUCCESSES`] of them, 0x20 is active for the server
+    /// again: the next query probes with a case-randomized qname.
+    pub fn record_case_fallback_success(&self, server: SocketAddr) {
+        let mut inner = self.lock();
+        let entry = inner.entry(server);
+        let mut reenable = false;
+        if let Case20::Fallback(count) = &mut entry.case20 {
+            *count += 1;
+            reenable = *count >= CASE20_REENABLE_SUCCESSES;
+        }
+        if reenable {
+            entry.case20 = Case20::Active;
+        }
+    }
+
+    /// Records that the lowercase probe of `server` went unanswered too:
+    /// the server is silent, not case-mangling, so later timeouts are not
+    /// probed again until the server answers once.
+    pub fn record_case_probe_failed(&self, server: SocketAddr) {
+        let mut inner = self.lock();
+        let entry = inner.entry(server);
+        if entry.case20 == Case20::Active {
+            entry.case20 = Case20::Silent;
+        }
+    }
+
+    /// Records that `server` answered a case-randomized query: if probes
+    /// were silenced for it, they are re-armed.
+    pub fn record_case_randomized_success(&self, server: SocketAddr) {
+        let mut inner = self.lock();
+        let entry = inner.entry(server);
+        if entry.case20 == Case20::Silent {
+            entry.case20 = Case20::Active;
+        }
     }
 
     /// Replaces the outcome of the sample taken at `at` for `target` with a
@@ -287,5 +391,48 @@ mod tests {
         for _ in 0..50 {
             assert_eq!(stats.order(&[dead, ok1, ok2]).last(), Some(&dead));
         }
+    }
+
+    #[test]
+    fn case_randomization_fallback_engages_per_server_and_re_enables() {
+        let stats = ServerStats::default();
+        let (mangler, other) = (addr(1), addr(2));
+        assert!(stats.uses_case_randomization(mangler), "0x20 by default");
+        // A randomized exchange went unanswered, the lowercase probe answered.
+        stats.record_case_mangling(mangler);
+        assert!(!stats.uses_case_randomization(mangler), "fallback engaged");
+        // The fallback is per server.
+        assert!(stats.uses_case_randomization(other));
+        // Successful fallback exchanges count toward re-enabling 0x20.
+        for _ in 0..CASE20_REENABLE_SUCCESSES - 1 {
+            stats.record_case_fallback_success(mangler);
+            assert!(!stats.uses_case_randomization(mangler));
+        }
+        stats.record_case_fallback_success(mangler);
+        assert!(stats.uses_case_randomization(mangler), "0x20 probed again");
+        // Successes for a 0x20-active server change nothing.
+        stats.record_case_fallback_success(other);
+        assert!(stats.uses_case_randomization(other));
+    }
+
+    #[test]
+    fn an_unanswered_probe_silences_further_probes_until_a_success() {
+        let stats = ServerStats::default();
+        let silent = addr(3);
+        assert!(stats.probes_case_mangling(silent), "probing by default");
+        // The lowercase probe went unanswered too: silent, not case-mangling.
+        stats.record_case_probe_failed(silent);
+        assert!(
+            stats.uses_case_randomization(silent),
+            "0x20 stays on for a silent server"
+        );
+        assert!(!stats.probes_case_mangling(silent), "no more probes");
+        // A randomized success re-arms probing.
+        stats.record_case_randomized_success(silent);
+        assert!(stats.probes_case_mangling(silent), "probing re-armed");
+        // A silenced state is not entered from the fallback.
+        stats.record_case_mangling(silent);
+        stats.record_case_probe_failed(silent);
+        assert!(!stats.uses_case_randomization(silent), "still in fallback");
     }
 }

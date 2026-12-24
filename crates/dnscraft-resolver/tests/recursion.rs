@@ -41,7 +41,12 @@ fn names(h: &Hierarchy, zone: &str) -> Vec<(String, RecordType)> {
         .unwrap()
         .queries()
         .iter()
-        .map(|q| (q.name.to_string(), RecordType(u16::from(q.query_type))))
+        .map(|q| {
+            (
+                q.name.to_string().to_lowercase(),
+                RecordType(u16::from(q.query_type)),
+            )
+        })
         .collect()
 }
 
@@ -851,7 +856,7 @@ async fn spawn_ent_nxdomain_server(
                 continue;
             };
             let qn = req.questions[0].name.clone();
-            log2.lock().unwrap().push(qn.to_string());
+            log2.lock().unwrap().push(qn.to_string().to_lowercase());
             let mut resp = Message::response_to(&req);
             resp.header.aa = true;
             if qn == full {
@@ -1011,7 +1016,9 @@ async fn spawn_silent_server() -> (
             if let Ok(req) = Message::decode(&buf[..len])
                 && let Some(question) = req.questions.first()
             {
-                log2.lock().unwrap().push(question.name.to_string());
+                log2.lock()
+                    .unwrap()
+                    .push(question.name.to_string().to_lowercase());
             }
         }
     });
@@ -1069,8 +1076,14 @@ async fn qname_timeout_at_minimised_name_moves_to_next_server() {
         .unwrap();
     let elapsed = start.elapsed();
     assert_eq!(rdatas(&ans), vec![RData::A(Ipv4Addr::new(192, 0, 2, 56))]);
-    // The dead server got one minimised query and no full-QNAME retry.
-    assert_eq!(*dead_log.lock().unwrap(), vec!["b.two.test.".to_owned()]);
-    // One timeout (200 ms) was spent on the dead server, not two.
-    assert!(elapsed < Duration::from_millis(400), "{elapsed:?}");
+    // The dead server got the minimised question twice — the case-randomized
+    // query and the DNS 0x20 fallback probe in lowercase — and no full-QNAME
+    // retry. The unanswered probe silences further probes, so after this
+    // first contact a dead server costs a single timeout per query again.
+    assert_eq!(
+        *dead_log.lock().unwrap(),
+        vec!["b.two.test.".to_owned(), "b.two.test.".to_owned()]
+    );
+    // Two timeouts (2 × 200 ms) on the first contact, then the live server.
+    assert!(elapsed < Duration::from_millis(600), "{elapsed:?}");
 }

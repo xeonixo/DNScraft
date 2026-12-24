@@ -243,8 +243,10 @@ fn interface_ipv6(interfaces: &[String]) -> Option<Ipv6Addr> {
     }
 }
 
-/// Parses `/proc/net/if_inet6`, preferring the configured interface order and
-/// skipping link-local addresses.
+/// Parses `/proc/net/if_inet6`, preferring the configured interface order.
+///
+/// Only global unicast (`2000::/3`) addresses are publishable: ULA has global
+/// scope too, but nobody outside can reach it.
 #[cfg(any(target_os = "linux", test))]
 fn parse_if_inet6(text: &str, interfaces: &[String]) -> Option<Ipv6Addr> {
     for iface in interfaces {
@@ -253,12 +255,14 @@ fn parse_if_inet6(text: &str, interfaces: &[String]) -> Option<Ipv6Addr> {
             if fields.len() < 6 || !fields[5].eq_ignore_ascii_case(iface) {
                 continue;
             }
-            let scope = u32::from_str_radix(fields[3], 16).unwrap_or(0);
-            // 0x20 = link-local; skip it so we publish a routable address.
-            if scope & 0x20 != 0 {
+            // temporary 0x01, DAD failed 0x08, deprecated 0x20, tentative 0x40
+            let flags = u32::from_str_radix(fields[4], 16).unwrap_or(0);
+            if flags & 0x69 != 0 {
                 continue;
             }
-            if let Some(addr) = parse_hex_ipv6(fields[0]) {
+            if let Some(addr) = parse_hex_ipv6(fields[0])
+                && addr.segments()[0] & 0xe000 == 0x2000
+            {
                 return Some(addr);
             }
         }
@@ -344,56 +348,30 @@ pub(crate) async fn dyndns_pass(
     }
 
     let outcome: Result<(), TlsError> = async {
+        // One family failing must not keep the other one's record stale: note
+        // the error, publish what was found, then report it.
+        let mut failure = None;
         if cfg.ipv4 {
-            match echo.discover(&cfg.echo_url, true).await? {
-                Some(IpAddr::V4(v4)) => result.ipv4 = Some(v4),
-                Some(IpAddr::V6(_)) => unreachable!("discover validates family"),
-                None => result.skipped_no_route.push("ipv4"),
+            match echo.discover(&cfg.echo_url, true).await {
+                Ok(Some(IpAddr::V4(v4))) => result.ipv4 = Some(v4),
+                Ok(Some(IpAddr::V6(_))) => unreachable!("discover validates family"),
+                Ok(None) => result.skipped_no_route.push("ipv4"),
+                Err(e) => failure = Some(e),
             }
         }
         if cfg.ipv6 {
-            match cfg.ipv6_identifier.mode {
-                Ipv6IdentifierMode::Static => {
-                    let addr = cfg
-                        .ipv6_identifier
-                        .static_address
-                        .as_deref()
-                        .and_then(|s| s.trim().parse::<Ipv6Addr>().ok())
-                        .ok_or_else(|| TlsError::DyndnsIpv6 {
-                            message: "static IPv6 identifier is missing or invalid".into(),
-                        })?;
-                    result.ipv6 = Some(addr);
-                }
-                // Named interfaces: read the OS-assigned (EUI-64 / stable-privacy)
-                // global address instead of asking the echo service.
-                Ipv6IdentifierMode::Eui64 | Ipv6IdentifierMode::StablePrivacy
-                    if !cfg.interfaces.is_empty() =>
-                {
-                    match interface_ipv6(&cfg.interfaces) {
-                        Some(addr) => result.ipv6 = Some(addr),
-                        None => {
-                            return Err(TlsError::DyndnsIpv6 {
-                                message: format!(
-                                    "no global IPv6 address on interfaces {:?}",
-                                    cfg.interfaces
-                                ),
-                            });
-                        }
-                    }
-                }
-                Ipv6IdentifierMode::Eui64 | Ipv6IdentifierMode::StablePrivacy => {
-                    match echo.discover(&cfg.echo_url, false).await? {
-                        Some(IpAddr::V6(v6)) => result.ipv6 = Some(v6),
-                        Some(IpAddr::V4(_)) => unreachable!("discover validates family"),
-                        None => result.skipped_no_route.push("ipv6"),
-                    }
+            match discover_ipv6(cfg, echo).await {
+                Ok(Some(v6)) => result.ipv6 = Some(v6),
+                Ok(None) => result.skipped_no_route.push("ipv6"),
+                Err(e) => {
+                    failure.get_or_insert(e);
                 }
             }
         }
 
         if result.ipv4.is_none() && result.ipv6.is_none() {
-            // All enabled families skipped (no route) — not an error.
-            return Ok(());
+            // Without an error all enabled families were skipped (no route).
+            return failure.map_or(Ok(()), Err);
         }
 
         let _guard = cloudflare.write_guard().await;
@@ -413,11 +391,47 @@ pub(crate) async fn dyndns_pass(
             ensure_cname(cloudflare, &name, &cfg.hostname, &mut result).await?;
         }
 
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
     .await;
 
     (result, outcome)
+}
+
+/// This node's public IPv6 address; `None` when the host has no IPv6 route.
+async fn discover_ipv6(
+    cfg: &DynDnsConfig,
+    echo: &EchoClient,
+) -> Result<Option<Ipv6Addr>, TlsError> {
+    match cfg.ipv6_identifier.mode {
+        Ipv6IdentifierMode::Static => cfg
+            .ipv6_identifier
+            .static_address
+            .as_deref()
+            .and_then(|s| s.trim().parse::<Ipv6Addr>().ok())
+            .map(Some)
+            .ok_or_else(|| TlsError::DyndnsIpv6 {
+                message: "static IPv6 identifier is missing or invalid".into(),
+            }),
+        // Named interfaces: read the OS-assigned (EUI-64 / stable-privacy)
+        // global address instead of asking the echo service.
+        Ipv6IdentifierMode::Eui64 | Ipv6IdentifierMode::StablePrivacy
+            if !cfg.interfaces.is_empty() =>
+        {
+            interface_ipv6(&cfg.interfaces)
+                .map(Some)
+                .ok_or_else(|| TlsError::DyndnsIpv6 {
+                    message: format!("no global IPv6 address on interfaces {:?}", cfg.interfaces),
+                })
+        }
+        Ipv6IdentifierMode::Eui64 | Ipv6IdentifierMode::StablePrivacy => {
+            match echo.discover(&cfg.echo_url, false).await? {
+                Some(IpAddr::V6(v6)) => Ok(Some(v6)),
+                Some(IpAddr::V4(_)) => unreachable!("discover validates family"),
+                None => Ok(None),
+            }
+        }
+    }
 }
 
 async fn ensure_address(
@@ -570,6 +584,13 @@ fe800000000000000020cafffe9f3f0a 02 40 20 80 eth1
             Some("2001:db8::10".parse().unwrap())
         );
         assert_eq!(parse_if_inet6(text, &["eth9".to_owned()]), None);
+        // ULA, deprecated and temporary addresses are never published.
+        let unusable = "\
+fd000000000000000000000000000010 02 40 00 80 eth0
+20010db8000000000000000000000030 02 40 00 20 eth0
+20010db8000000000000000000000031 02 40 00 01 eth0
+";
+        assert_eq!(parse_if_inet6(unusable, &["eth0".to_owned()]), None);
         assert_eq!(parse_hex_ipv6("nothex"), None);
     }
 

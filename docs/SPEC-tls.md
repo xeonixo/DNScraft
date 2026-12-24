@@ -372,7 +372,8 @@ codes are the cross-crate contract (`tasks/plan-tls-api-gaps.md` § B–E).
     is not Cloudflare.
 22. **IP discovery details (Q22).** Config `dyndns.interfaces = []` (empty =
     public-IP echo). When non-empty, the first global IPv6 address on those
-    interfaces is used (Linux `/proc/net/if_inet6`; link-local skipped).
+    interfaces is used (Linux `/proc/net/if_inet6`; only `2000::/3`; temporary, deprecated,
+    tentative and DAD-failed addresses skipped).
     Interface names are trimmed and deduplicated; an empty name is a config
     error. If no address is found the pass fails with `tls.dyndns.ipv6`.
 23. **TLS protocol/cipher policy for DNS listeners (Q23).** Owned by

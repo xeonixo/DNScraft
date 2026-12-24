@@ -382,6 +382,23 @@ async fn dual_stack_updates_a_and_aaaa() {
     );
 }
 
+#[tokio::test]
+async fn failing_ipv6_discovery_still_updates_ipv4() {
+    // The second (IPv6) lookup gets a body without an address.
+    let echo = MockEcho::start([trace_body("203.0.113.10")]).await;
+    let (cf_mock, cf) = mock_cf().await;
+    let mut dyndns = cfg(&echo.url());
+    dyndns.ipv6 = true;
+
+    let err = dyndns_once(&dyndns, DOMAIN, &EchoClient::unbound().unwrap(), &cf)
+        .await
+        .expect_err("the IPv6 failure is still reported");
+    assert_eq!(err.code(), "tls.dyndns.echo");
+    let recs = cf_mock.records().await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].content, "203.0.113.10");
+}
+
 fn temp_data_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "dnscraft-tls-dyndns-{tag}-{}-{}",

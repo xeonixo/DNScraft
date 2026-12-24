@@ -824,7 +824,7 @@ async fn checkpoint_c_public_admission_matrix_and_shared_ban() {
 }
 
 #[tokio::test]
-async fn checkpoint_c_local_listener_public_source_id_optional() {
+async fn checkpoint_c_local_listener_public_source_needs_id() {
     if !skip_unless_public_peer_bindable() {
         return;
     }
@@ -834,7 +834,7 @@ async fn checkpoint_c_local_listener_public_source_id_optional() {
     let certs = Arc::new(CertResolver::new());
     certs.install(&pem, &key).unwrap();
 
-    // Local exposure: even a classifier-Public source may omit Client ID.
+    // Local exposure does not exempt a classifier-Public source from the Client ID.
     let set = EncryptedSet::spawn(
         engine,
         Exposure::Local,
@@ -845,13 +845,28 @@ async fn checkpoint_c_local_listener_public_source_id_optional() {
     .await;
 
     let name = "lan.example.test.";
-    let ok = dot_query(set.dot, "localhost", name, PUBLIC_PEER).await;
+    // Registered Client ID → answered on all three.
+    let ok = dot_query(set.dot, "phone.dns.example.com", name, PUBLIC_PEER).await;
     assert_eq!(ok.rcode(), Rcode::NOERROR);
-    let (s, _, m) = doh_query(set.doh, "/dns-query", name, &[ALPN_H2], PUBLIC_PEER).await;
+    let (s, _, m) = doh_query(set.doh, "/dns-query/phone", name, &[ALPN_H2], PUBLIC_PEER).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(m.rcode(), Rcode::NOERROR);
-    let ok = doq_query(set.doq, "localhost", name, PUBLIC_PEER).await;
+    let ok = doq_query(set.doq, "phone.dns.example.com", name, PUBLIC_PEER).await;
     assert_eq!(ok.rcode(), Rcode::NOERROR);
+
+    // Without one → TLS handshake rejected (DoT, DoQ), 404 (DoH).
+    let (s, _, _) = doh_query(set.doh, "/dns-query", name, &[ALPN_H2], PUBLIC_PEER).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let tcp = bind_tcp_from(PUBLIC_PEER, set.dot).await;
+    assert!(
+        tls_connector(&[ALPN_DOT], Arc::new(AcceptAll::plain()))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .is_err()
+    );
+    let mut ep = Endpoint::client(SocketAddr::from((PUBLIC_PEER, 0))).unwrap();
+    ep.set_default_client_config(doq_client_config(Arc::new(AcceptAll::plain())));
+    assert!(ep.connect(set.doq, "localhost").unwrap().await.is_err());
 
     set.stop().await;
 }

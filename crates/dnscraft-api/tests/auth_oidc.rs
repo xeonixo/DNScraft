@@ -77,6 +77,8 @@ struct MockState {
     codes: Arc<Mutex<HashMap<String, PendingCode>>>,
     forced_token: Arc<Mutex<Option<String>>>,
     groups: Arc<Mutex<Vec<String>>>,
+    discovery_hits: Arc<Mutex<u64>>,
+    discovery_fail: Arc<Mutex<bool>>,
 }
 
 struct PendingCode {
@@ -126,6 +128,8 @@ impl MockProvider {
             codes: Arc::new(Mutex::new(HashMap::new())),
             forced_token: Arc::new(Mutex::new(None)),
             groups: Arc::new(Mutex::new(Vec::new())),
+            discovery_hits: Arc::new(Mutex::new(0)),
+            discovery_fail: Arc::new(Mutex::new(false)),
         };
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -141,6 +145,16 @@ impl MockProvider {
 
     fn set_groups(&self, groups: &[&str]) {
         *self.state.groups.lock().unwrap() = groups.iter().map(|g| (*g).to_owned()).collect();
+    }
+
+    /// How many discovery documents the provider has served.
+    fn discovery_hits(&self) -> u64 {
+        *self.state.discovery_hits.lock().unwrap()
+    }
+
+    /// Makes the provider's discovery endpoint fail (provider outage).
+    fn fail_discovery(&self) {
+        *self.state.discovery_fail.lock().unwrap() = true;
     }
 
     fn force_token(&self, spec: TokenSpec) {
@@ -209,7 +223,11 @@ fn new_key(rng: &SystemRandom) -> EcdsaKeyPair {
     EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), rng).unwrap()
 }
 
-async fn discovery(State(state): State<MockState>) -> axum::Json<Value> {
+async fn discovery(State(state): State<MockState>) -> Response {
+    *state.discovery_hits.lock().unwrap() += 1;
+    if *state.discovery_fail.lock().unwrap() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "discovery unavailable").into_response();
+    }
     axum::Json(json!({
         "issuer": state.issuer,
         "authorization_endpoint": format!("{}/authorize", state.issuer),
@@ -221,6 +239,7 @@ async fn discovery(State(state): State<MockState>) -> axum::Json<Value> {
         "token_endpoint_auth_methods_supported": ["client_secret_basic"],
         "scopes_supported": ["openid"],
     }))
+    .into_response()
 }
 
 async fn jwks(State(state): State<MockState>) -> axum::Json<Value> {
@@ -435,6 +454,7 @@ fn test_http() -> reqwest::Client {
 
 struct Harness {
     provider: MockProvider,
+    app: AppState,
     router: Router,
     sessions: SessionStore,
     clock: Arc<ManualClock>,
@@ -459,12 +479,21 @@ async fn harness() -> Harness {
         .unwrap()
         .expect("OIDC is configured");
     let app = AppState::new().with_auth(auth).with_oidc(Arc::new(oidc));
-    let router = app.router().layer(MockConnectInfo(test_addr()));
+    let router = app.clone().router().layer(MockConnectInfo(test_addr()));
     Harness {
         provider,
+        app: app.clone(),
         router,
         sessions,
         clock,
+    }
+}
+
+impl Harness {
+    /// A router sharing this harness's state whose requests arrive from
+    /// `peer` (per-source checks see a different client).
+    fn router_from(&self, peer: std::net::SocketAddr) -> Router {
+        self.app.clone().router().layer(MockConnectInfo(peer))
     }
 }
 
@@ -976,7 +1005,75 @@ async fn provider_error_response_is_reported_as_auth_oidc() {
     assert_oidc_rejection(status, &headers, &body);
 }
 
-// --- configuration and secret handling -------------------------------------
+// --- threat model: pending-login flood is capped per source address ---------
+
+/// One flooding peer must not lock out everyone else: the peer that exhausts
+/// its per-address budget of pending logins is refused while another peer
+/// still logs in.
+#[tokio::test]
+async fn pending_login_cap_blocks_one_peer_without_affecting_another() {
+    let harness = harness().await;
+    let blocked = harness.router_from(test_addr());
+    let other = harness.router_from(std::net::SocketAddr::from(([127, 0, 0, 2], 40_001)));
+
+    for _ in 0..10 {
+        authorize_url(&blocked).await;
+    }
+    // The eleventh authorize from the same peer is refused with auth.oidc.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/auth/oidc/authorize-url")
+        .header(header::HOST, HOST)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = send(blocked, req).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["error"]["code"], "control_api.auth.oidc");
+
+    // A different source address still starts (and finishes) a login.
+    let (url, state) = authorize_url(&other).await;
+    assert!(url.contains("/authorize"));
+    let code = fetch_authorize_code(&url).await;
+    let (status, headers, body) = callback(&other, &code, &state).await;
+    assert_login_redirect(status, &headers, &body);
+}
+
+// --- outbound-call amplification: discovery is cached -----------------------
+
+#[tokio::test]
+async fn discovery_is_cached_for_five_minutes() {
+    let harness = harness().await;
+    authorize_url(&harness.router).await;
+    assert_eq!(harness.provider.discovery_hits(), 1);
+
+    // Within the TTL every authorize/callback reuses the cached document
+    // instead of making another outbound discovery call.
+    authorize_url(&harness.router).await;
+    authorize_url(&harness.router).await;
+    assert_eq!(
+        harness.provider.discovery_hits(),
+        1,
+        "a second authorize within the TTL must hit the cache"
+    );
+
+    // After the TTL the next authorize refreshes the document.
+    harness.clock.advance(Duration::from_secs(5 * 60 + 1));
+    authorize_url(&harness.router).await;
+    assert_eq!(harness.provider.discovery_hits(), 2);
+
+    // A failing refresh falls back to the cached metadata instead of wedging
+    // login.
+    harness.provider.fail_discovery();
+    harness.clock.advance(Duration::from_secs(5 * 60 + 1));
+    let (nonce, state) = pending_login(&harness).await;
+    // The mock signs against BASE; keep the forced token valid at the
+    // advanced clock so only discovery can fail the login.
+    let mut spec = base_spec(&nonce);
+    spec.exp = BASE + 3600;
+    harness.provider.force_token(spec);
+    let (status, headers, body) = callback(&harness.router, "forced-code", &state).await;
+    assert_login_redirect(status, &headers, &body);
+}
 
 #[tokio::test]
 async fn disabled_or_unconfigured_oidc_yields_no_state() {

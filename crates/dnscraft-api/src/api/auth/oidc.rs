@@ -11,7 +11,9 @@
 //! Pending logins are keyed by the random `state` value, expire after ten
 //! minutes on the injected [`Clock`] (ADR-0005), and are removed when the
 //! callback arrives, so a `state` is single-use whether or not the exchange
-//! succeeds. The client secret lives in the crate's [`ClientSecret`] (its
+//! succeeds. Each source address may hold at most ten pending logins, so an
+//! unauthenticated flood of the public authorize route cannot lock out other
+//! users. The client secret lives in the crate's [`ClientSecret`] (its
 //! `Debug` is redacted) and is never logged or serialized.
 //!
 //! Authorization requests ask for `openid profile email` so Authentik's default
@@ -23,11 +25,10 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-
-use std::net::SocketAddr;
 
 use axum::extract::{ConnectInfo, Extension, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -70,6 +71,13 @@ const PENDING_TTL_SECS: i64 = 10 * 60;
 /// Most logins that may be awaiting a callback at once (bounds memory against
 /// an unauthenticated flood of `authorization_url` calls).
 const MAX_PENDING_LOGINS: usize = 1024;
+/// Most logins one source address may hold at once. The public
+/// `authorization_url` route lets an unauthenticated caller occupy pending
+/// slots, so the per-peer cap keeps one attacker from locking everyone out;
+/// [`MAX_PENDING_LOGINS`] stays as a global backstop. The peer address uses
+/// the trusted-proxy rule of the rate limiter, so a spoofed
+/// `X-Forwarded-For` can neither evade nor weaponize the cap.
+const MAX_PENDING_LOGINS_PER_PEER: usize = 10;
 /// Scopes requested for Authentik compatibility (`profile` carries `groups`).
 const OIDC_SCOPES: [&str; 2] = ["profile", "email"];
 /// JWS algorithms accepted for ID tokens. Deliberately asymmetric-only, so an
@@ -148,6 +156,8 @@ struct PendingAuth {
     redirect_url: RedirectUrl,
     /// Validated same-origin SPA path to open after login.
     return_to: String,
+    /// Source address that started the login (per-peer cap).
+    source: IpAddr,
     expires_at: i64,
 }
 
@@ -203,12 +213,18 @@ pub struct OidcState {
     pending: Mutex<HashMap<String, PendingAuth>>,
     /// Last discovery probe: `(unix seconds, reachable)`.
     probe: Mutex<Option<(i64, bool)>>,
+    /// Cached discovery document: `(fetched at, metadata)`.
+    discovery: Mutex<Option<(i64, Arc<CoreProviderMetadata>)>>,
 }
 
 /// How long a discovery probe result is reused (bounds outbound calls from the public status route).
 const PROBE_TTL_SECS: i64 = 30;
 /// Upper bound for one discovery probe.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a discovered provider document is reused. authorize/callback are
+/// public routes; without a cache each one performs an unauthenticated
+/// outbound discovery call.
+const DISCOVERY_TTL_SECS: i64 = 5 * 60;
 
 impl fmt::Debug for OidcState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -301,6 +317,7 @@ impl OidcState {
             },
             pending: Mutex::new(HashMap::new()),
             probe: Mutex::new(None),
+            discovery: Mutex::new(None),
         }))
     }
 
@@ -324,13 +341,15 @@ impl OidcState {
         ok
     }
 
-    /// Starts a login: discovers the provider, builds the authorization URL
-    /// with a fresh state, nonce and PKCE S256 challenge, records the pending
-    /// login, and returns `(authorization_url, state)`.
+    /// Starts a login: reuses (or fetches) the discovered provider metadata,
+    /// builds the authorization URL with a fresh state, nonce and PKCE S256
+    /// challenge, records the pending login (capped per `source`), and returns
+    /// `(authorization_url, state)`.
     pub async fn authorization_url(
         &self,
         redirect_url: RedirectUrl,
         return_to: String,
+        source: IpAddr,
     ) -> Result<(String, String), ControlApiError> {
         let client = self.discovered_client(redirect_url.clone()).await?;
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
@@ -356,6 +375,7 @@ impl OidcState {
                 code_verifier: verifier,
                 redirect_url,
                 return_to,
+                source,
                 expires_at: now.saturating_add(PENDING_TTL_SECS),
             },
             now,
@@ -462,16 +482,51 @@ impl OidcState {
         Ok((claims.subject().to_string(), role, return_to))
     }
 
-    /// Discovers the provider metadata and builds a client for one redirect URI.
+    /// Returns the discovered provider metadata, cached per issuer for
+    /// [`DISCOVERY_TTL_SECS`] on the injected [`Clock`].
+    ///
+    /// A refresh failure falls back to the last cached document — a provider
+    /// hiccup within the cache window must not wedge login — and only fails
+    /// when no document has ever been fetched.
+    async fn discovered_metadata(&self) -> Result<Arc<CoreProviderMetadata>, ControlApiError> {
+        let now = unix_seconds(self.clock.now());
+        let cached = self
+            .discovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some((at, metadata)) = cached.as_ref()
+            && now.saturating_sub(*at) < DISCOVERY_TTL_SECS
+        {
+            return Ok(metadata.clone());
+        }
+        match CoreProviderMetadata::discover_async(self.issuer.clone(), &self.http).await {
+            Ok(metadata) => {
+                let metadata = Arc::new(metadata);
+                *self
+                    .discovery
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some((now, metadata.clone()));
+                Ok(metadata)
+            }
+            Err(err) => match cached {
+                Some((_, metadata)) => {
+                    tracing::warn!(error = %err, "OIDC discovery refresh failed; using cached metadata");
+                    Ok(metadata)
+                }
+                None => Err(oidc_error(format!("OIDC discovery failed: {err}"))),
+            },
+        }
+    }
+
+    /// Builds a client for one redirect URI from the cached provider metadata.
     async fn discovered_client(
         &self,
         redirect_url: RedirectUrl,
     ) -> Result<OidcClient, ControlApiError> {
-        let metadata = CoreProviderMetadata::discover_async(self.issuer.clone(), &self.http)
-            .await
-            .map_err(|err| oidc_error(format!("OIDC discovery failed: {err}")))?;
+        let metadata = self.discovered_metadata().await?;
         Ok(OidcClient::from_provider_metadata(
-            metadata,
+            (*metadata).clone(),
             self.client_id.clone(),
             self.client_secret.clone(),
         )
@@ -490,6 +545,7 @@ pub(crate) struct OidcAuthorizeQuery {
 /// provider authorization URL and the matching `state` value.
 pub(crate) async fn oidc_authorize_url(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(query): Query<OidcAuthorizeQuery>,
 ) -> Result<Response, ControlApiError> {
@@ -502,7 +558,12 @@ pub(crate) async fn oidc_authorize_url(
     let return_to = validate_return_to(query.return_to.as_deref())
         .unwrap_or_else(|| DEFAULT_RETURN_TO.to_owned());
     let redirect_url = callback_url(&state, &headers)?;
-    let (authorization_url, csrf_state) = oidc.authorization_url(redirect_url, return_to).await?;
+    // Same trusted-proxy rule as the rate limiter, so XFF spoofing cannot
+    // evade or weaponize the per-peer pending-login cap.
+    let source = crate::api::rate_limit::client_source(&state, peer.ip().to_canonical(), &headers);
+    let (authorization_url, csrf_state) = oidc
+        .authorization_url(redirect_url, return_to, source)
+        .await?;
     let cookie = state_cookie(&state, &headers, &csrf_state, &csrf_state, PENDING_TTL_SECS)?;
     let mut response = crate::api::response::success(json!({
         "authorization_url": authorization_url,
@@ -867,15 +928,28 @@ fn oidc_error(message: impl Into<String>) -> ControlApiError {
     }
 }
 
-/// Records a pending login after pruning expired ones. When the map is still
-/// full of live logins the new one is refused, never evicting a live login.
+/// Records a pending login after pruning expired ones. Each source address
+/// may hold at most [`MAX_PENDING_LOGINS_PER_PEER`] live logins and the map at
+/// most [`MAX_PENDING_LOGINS`]; a refused login never evicts a live one.
 fn insert_pending(
     pending: &mut HashMap<String, PendingAuth>,
     state: String,
-    auth: PendingAuth,
+    mut auth: PendingAuth,
     now: i64,
 ) -> Result<(), ControlApiError> {
     pending.retain(|_, entry| entry.expires_at > now);
+    // Canonical form collapses IPv4-mapped IPv6 onto the IPv4 address, so a
+    // peer cannot double its budget by alternating address spellings.
+    auth.source = auth.source.to_canonical();
+    let per_peer = pending
+        .values()
+        .filter(|entry| entry.source == auth.source)
+        .count();
+    if per_peer >= MAX_PENDING_LOGINS_PER_PEER {
+        return Err(oidc_error(
+            "too many pending OIDC logins from this address; retry shortly",
+        ));
+    }
     if pending.len() >= MAX_PENDING_LOGINS {
         return Err(oidc_error("too many pending OIDC logins; retry shortly"));
     }
@@ -890,22 +964,76 @@ mod tests {
 
     #[test]
     fn pending_logins_are_capped_until_they_expire() {
-        let auth = |expires_at| PendingAuth {
+        let auth = |expires_at, source| PendingAuth {
             nonce: Nonce::new("n".to_owned()),
             code_verifier: PkceCodeChallenge::new_random_sha256().1,
             redirect_url: RedirectUrl::new("https://dns.example/cb".to_owned()).unwrap(),
             return_to: "/".to_owned(),
+            source,
             expires_at,
         };
         let mut pending = HashMap::new();
+        // Distinct sources, so only the global backstop can refuse these.
         for i in 0..MAX_PENDING_LOGINS {
-            insert_pending(&mut pending, format!("s{i}"), auth(100), 0).unwrap();
+            let source = IpAddr::from([10, (i >> 8) as u8, (i & 0xff) as u8, 1]);
+            insert_pending(&mut pending, format!("s{i}"), auth(100, source), 0).unwrap();
         }
-        assert!(insert_pending(&mut pending, "extra".into(), auth(100), 0).is_err());
+        assert!(
+            insert_pending(
+                &mut pending,
+                "extra".into(),
+                auth(100, IpAddr::from([10, 1, 0, 2])),
+                0
+            )
+            .is_err()
+        );
         assert_eq!(pending.len(), MAX_PENDING_LOGINS);
         // Once the live entries expire they are pruned and a login is accepted.
-        insert_pending(&mut pending, "extra".into(), auth(200), 100).unwrap();
+        insert_pending(
+            &mut pending,
+            "extra".into(),
+            auth(200, IpAddr::from([10, 1, 0, 3])),
+            100,
+        )
+        .unwrap();
         assert_eq!(pending.len(), 1);
+    }
+
+    /// One flooding peer must not lock out everyone else: the per-peer cap
+    /// refuses the flood while a different source address still logs in, and
+    /// the global cap stays as a memory backstop.
+    #[test]
+    fn pending_login_cap_is_per_peer_with_a_global_backstop() {
+        let auth = |source| PendingAuth {
+            nonce: Nonce::new("n".to_owned()),
+            code_verifier: PkceCodeChallenge::new_random_sha256().1,
+            redirect_url: RedirectUrl::new("https://dns.example/cb".to_owned()).unwrap(),
+            return_to: "/".to_owned(),
+            source,
+            expires_at: 100,
+        };
+        let flood = IpAddr::from([10, 0, 0, 1]);
+        let other = IpAddr::from([10, 0, 0, 2]);
+        let mut pending = HashMap::new();
+        for i in 0..MAX_PENDING_LOGINS_PER_PEER {
+            insert_pending(&mut pending, format!("flood{i}"), auth(flood), 0).unwrap();
+        }
+        // The flooding peer is refused, another peer is unaffected.
+        assert!(insert_pending(&mut pending, "flood-extra".into(), auth(flood), 0).is_err());
+        insert_pending(&mut pending, "other".into(), auth(other), 0).unwrap();
+        assert_eq!(pending.len(), MAX_PENDING_LOGINS_PER_PEER + 1);
+        // IPv4-mapped IPv6 cannot double a peer's budget.
+        assert!(
+            insert_pending(
+                &mut pending,
+                "flood-v6".into(),
+                auth(IpAddr::from([
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 1
+                ])),
+                0
+            )
+            .is_err()
+        );
     }
 
     /// Threat model: `alg=none` and HMAC algorithms (alg-confusion) must never

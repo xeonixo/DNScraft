@@ -220,8 +220,12 @@ where
 
     let challenge_name = challenge_txt_name(&default_identifiers(&cfg.public_domain)[0]);
 
-    // Orphan cleanup: drop any leftover `_acme-challenge` TXT from a prior run.
-    cleanup_if_cloudflare(cfg, cloudflare, &challenge_name).await;
+    // Orphan cleanup: drop only TXT values a previous run of this instance
+    // published (persisted in `state.json`). A second ACME client validating
+    // the same identifier owns other records under the same challenge name,
+    // and they must survive this order.
+    let leftovers = store.load_state().challenge_txt_values;
+    cleanup_if_cloudflare(cfg, cloudflare, &challenge_name, &leftovers).await;
 
     let mut started = acme
         .start_dns01_order(store, &cfg.acme, identifiers, replaces)
@@ -246,10 +250,16 @@ where
             return Err(e);
         }
     };
+    // The TXT values this order publishes (and nothing else) are cleaned up on
+    // every exit path below. Persist them before publishing so a crash mid-
+    // publish still leaves attributable values for the next run's orphan
+    // cleanup.
+    let published: Vec<String> = txts.iter().map(|t| t.value.clone()).collect();
+    persist_challenge_values(store, &published);
 
     if let Err(e) = publish_and_wait(cloudflare, &txts, &challenge_name, cfg, clock).await {
         acme.abort_order().await;
-        cleanup_if_cloudflare(cfg, cloudflare, &challenge_name).await;
+        cleanup_if_cloudflare(cfg, cloudflare, &challenge_name, &published).await;
         return Err(e);
     }
 
@@ -262,13 +272,13 @@ where
     };
     match finished {
         Ok(pair) => {
-            cleanup_if_cloudflare(cfg, cloudflare, &challenge_name).await;
+            cleanup_if_cloudflare(cfg, cloudflare, &challenge_name, &published).await;
             Ok(pair)
         }
         Err(e) => {
             acme.abort_order().await;
             let _guard = cloudflare.write_guard().await;
-            cleanup_challenge_txt(cloudflare, &challenge_name).await;
+            cleanup_challenge_txt(cloudflare, &challenge_name, &published).await;
             Err(e)
         }
     }
@@ -351,15 +361,24 @@ fn publish_manual(configured: &[ManualDns01Config], txts: &[Dns01Txt]) -> Result
     })
 }
 
-async fn cleanup_if_cloudflare(cfg: &TlsConfig, cloudflare: &CloudflareClient, name: &str) {
+async fn cleanup_if_cloudflare(
+    cfg: &TlsConfig,
+    cloudflare: &CloudflareClient,
+    name: &str,
+    ours: &[String],
+) {
     if !cfg.dns_provider.uses_cloudflare() {
         return;
     }
     let _guard = cloudflare.write_guard().await;
-    cleanup_challenge_txt(cloudflare, name).await;
+    cleanup_challenge_txt(cloudflare, name, ours).await;
 }
 
-async fn cleanup_challenge_txt(cloudflare: &CloudflareClient, name: &str) {
+/// Deletes the challenge TXT records at `name` whose content is one of
+/// `ours` — the values this instance published. Other TXT records under the
+/// same challenge name (a concurrent second ACME client validating the same
+/// identifier) are left alone.
+async fn cleanup_challenge_txt(cloudflare: &CloudflareClient, name: &str, ours: &[String]) {
     let zone = match cloudflare.zone_for_name(name).await {
         Ok(zone) => zone,
         Err(e) => {
@@ -373,11 +392,27 @@ async fn cleanup_challenge_txt(cloudflare: &CloudflareClient, name: &str) {
     match cloudflare.list_records(name, "TXT").await {
         Ok(recs) => {
             for r in recs {
+                if !ours.contains(&r.content) {
+                    continue;
+                }
                 if let Err(e) = cloudflare.delete_record_in(&zone.id, &r.id).await {
                     warn!(id = %r.id, "best-effort delete of ACME TXT failed: {e}");
                 }
             }
         }
         Err(e) => warn!("best-effort list of ACME TXT failed: {e}"),
+    }
+}
+
+/// Remembers the challenge TXT values of the running order in `state.json`
+/// so the next start can clean up exactly its own leftovers.
+fn persist_challenge_values(store: &CertStore, values: &[String]) {
+    let mut state = store.load_state();
+    state.challenge_txt_values = values.to_vec();
+    if let Err(e) = store.save_state(&state) {
+        warn!(
+            code = e.code(),
+            "could not persist challenge TXT values: {e}"
+        );
     }
 }

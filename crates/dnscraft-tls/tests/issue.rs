@@ -483,13 +483,23 @@ async fn first_issuance_failure_is_recorded_without_a_cert() {
     let _ = fs::remove_dir_all(&env.data);
 }
 
+/// Orphan cleanup still works, scoped to this instance's own leftovers: the
+/// values of a prior (simulated crashed) run are persisted in `state.json`,
+/// re-created here as leftovers, and deleted by the next order's orphan
+/// cleanup — before the new records are created.
 #[tokio::test]
-async fn stale_challenge_txt_is_deleted_before_new_ones_are_created() {
+async fn own_stale_challenge_txt_is_deleted_before_new_ones_are_created() {
     let env = setup(KeyType::EcdsaP256, Duration::from_secs(60)).await;
     let challenge = challenge_txt_name(&format!("dns.{DOMAIN}"));
+    issue_with_clock_drive(&FakeAcmeDirectory::new(), &env)
+        .await
+        .unwrap();
+
+    // Simulate a crashed prior run: one of its published values is still live.
+    let leftover_value = env.store.load_state().challenge_txt_values[0].clone();
     let stale = env
         .cf
-        .create_txt(&challenge, "stale-orphan-value", 120)
+        .create_txt(&challenge, &leftover_value, 120)
         .await
         .unwrap();
     // Setup traffic (zone lookup + seed) is not part of the ordering we check.
@@ -516,6 +526,40 @@ async fn stale_challenge_txt_is_deleted_before_new_ones_are_created() {
     assert!(
         delete_stale < first_create,
         "orphan cleanup must precede creation: delete@{delete_stale} create@{first_create}"
+    );
+    let _ = fs::remove_dir_all(&env.data);
+}
+
+/// A second ACME client validating the same identifier owns other TXT records
+/// under the shared challenge name. Cleanup deletes only the values this
+/// order published, so the foreign record survives the whole flow.
+#[tokio::test]
+async fn foreign_txt_at_the_challenge_name_survives_cleanup() {
+    let env = setup(KeyType::EcdsaP256, Duration::from_secs(60)).await;
+    let challenge = challenge_txt_name(&format!("dns.{DOMAIN}"));
+    let foreign = env
+        .cf
+        .create_txt(&challenge, "foreign-acme-client-value", 120)
+        .await
+        .unwrap();
+
+    issue_with_clock_drive(&FakeAcmeDirectory::new(), &env)
+        .await
+        .expect("issue");
+
+    let left = env.mock.txt_contents(&challenge).await;
+    assert_eq!(
+        left,
+        vec!["foreign-acme-client-value".to_owned()],
+        "only this order's TXT values may be deleted"
+    );
+    assert!(
+        !env.mock
+            .requests()
+            .await
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path.ends_with(&format!("/{}", foreign.id))),
+        "the foreign record must never be deleted"
     );
     let _ = fs::remove_dir_all(&env.data);
 }

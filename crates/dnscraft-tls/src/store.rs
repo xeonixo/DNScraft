@@ -101,6 +101,13 @@ pub struct IssueState {
     /// Bounded (last [`DYNDNS_AUDIT_LIMIT`]) DynDNS write audit trail.
     #[serde(default)]
     pub dyndns_audit: Vec<DynDnsAuditEntry>,
+    /// Challenge TXT values the most recent order published under
+    /// `_acme-challenge.<name>`. Cleanup deletes only these values, so a
+    /// concurrent second ACME client sharing the challenge name keeps its own
+    /// records; persisted before publishing so a crashed run's leftovers are
+    /// still attributable on the next start.
+    #[serde(default)]
+    pub challenge_txt_values: Vec<String>,
 }
 
 /// Material loaded from the store.

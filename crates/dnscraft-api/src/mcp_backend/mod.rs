@@ -5,25 +5,24 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use dnscraft_filtering::{DomainName, FilterEngine, TempAllow, Verdict};
+use dnscraft_filtering::{DomainName, FilterEngine, TempAllow};
 use dnscraft_listeners::ListenersStatus;
 use dnscraft_mcp::ProtectedDomains;
 use dnscraft_mcp::backend::{BackendError, McpBackend};
 use dnscraft_mcp::dto::{
     AddRuleParams, AddRuleResult, AuditEntry, AuditResult, CancelTempAllowParams,
     CancelTempAllowResult, ClassifyDomainResult, ClientListParams, ClientListResult,
-    DeleteZoneRecordParams, DeleteZoneRecordResult, DnssecCounts, DomainStatsParams,
-    DomainZoneSummary, ExplainBlockResult, FilterListSummary, FilterSetSummary, FilteringStatus,
-    FlushCacheParams, FlushCacheResult, ListAlertsResult, ListBlockedServicesResult,
-    ListDomainZonesResult, ListFilterListsResult, ListFilterSetsResult, ListListenersResult,
-    ListMcpProposalsResult, ListPolicyRecordsResult, ListPolicyViewsResult,
-    ListResolverUpstreamsResult, ListRulesParams, ListRulesResult, ListZoneRecordsResult,
-    NodeStatus, PauseDuration, PauseParams, PauseResult, PolicyViewSummary, QType, QueryDetail,
-    QueryLogResult, QueryLogSearch, RemoveRuleParams, RemoveRuleResult, ResolveClientParams,
-    ResolverStatus, ResumeResult, Selection, SetBlockedServiceParams, SetBlockedServiceResult,
-    StatsParams, StatsPeriod, StatsResult, StatsTimeseriesParams, TempAllowParams, TempAllowResult,
-    TestQueryResult, TlsStatus, TokenInfo, UpstreamStatusItem, ZoneRecord, ZoneRecordWriteParams,
-    ZoneRecordWriteResult,
+    DeleteZoneRecordParams, DeleteZoneRecordResult, DomainStatsParams, ExplainBlockResult,
+    FilterListSummary, FilterSetSummary, FilteringStatus, FlushCacheParams, FlushCacheResult,
+    ListAlertsResult, ListBlockedServicesResult, ListDomainZonesResult, ListFilterListsResult,
+    ListFilterSetsResult, ListListenersResult, ListMcpProposalsResult, ListPolicyRecordsResult,
+    ListPolicyViewsResult, ListResolverUpstreamsResult, ListRulesParams, ListRulesResult,
+    ListZoneRecordsResult, NodeStatus, PauseDuration, PauseParams, PauseResult, PolicyViewSummary,
+    QType, QueryDetail, QueryLogResult, QueryLogSearch, RemoveRuleParams, RemoveRuleResult,
+    ResolveClientParams, ResolverStatus, ResumeResult, Selection, SetBlockedServiceParams,
+    SetBlockedServiceResult, StatsParams, StatsResult, StatsTimeseriesParams, TempAllowParams,
+    TempAllowResult, TestQueryResult, TlsStatus, TokenInfo, UpstreamStatusItem,
+    ZoneRecordWriteParams, ZoneRecordWriteResult,
 };
 use dnscraft_mcp::tracker_kind::tracker_kind;
 use dnscraft_proto::Name;
@@ -34,36 +33,36 @@ use crate::api::clients_routes::{ClientDirectory, DirectoryClient};
 use crate::api::config_routes::array;
 use crate::api::filter_routes::ServiceCatalogProvider;
 use crate::audit::Audit;
-use crate::config_apply::{ConfigActor, ConfigService, MutationAudit};
+use crate::config_apply::{ConfigActor, ConfigService};
 use crate::error::ControlApiError;
 use crate::query_log::{QueryLog, QueryLogFilter};
 use crate::server::AppState;
-use crate::stats::{StatsScope, TopBy};
 use crate::tls::TlsAdmin;
 use crate::tls::TlsStatusProvider;
 use dnscraft_common::clock::Clock;
 
+mod rule_writes;
 mod rules;
 mod shared;
 mod snapshot;
+mod stats_tools;
+mod zones;
 
 pub(crate) use rules::{explain, list_mcp_rules, run_test_query};
 pub(crate) use shared::{rfc3339, stored_time};
 pub(crate) use snapshot::{
-    PROPOSAL_LIFETIME, add_proposal_to_snapshot, add_rule_to_snapshot, append_custom_rule,
-    canonical_allow_domain, canonical_block_rule, collect_live_proposals, duration_error,
-    duration_exceeds, engine_error, exception_rule_text, find_proposal, mcp_error, parse_set,
-    protected_for, reject_protected, remove_rule_from_snapshot, resolve_set_for_write, set_mut,
-    take_proposal, unknown_set,
+    add_rule_to_snapshot, append_custom_rule, canonical_allow_domain, canonical_block_rule,
+    collect_live_proposals, duration_error, duration_exceeds, engine_error, exception_rule_text,
+    mcp_error, parse_set, protected_for, reject_protected, remove_rule_from_snapshot,
+    take_proposal,
 };
 
 use rules::{find_stored_rule, stored_rule_info};
 use shared::{
-    backend_error, client_info, code_err, duration_secs, json_opt_str, json_str, listener_status,
-    map_mcp_scope, non_empty, parse_time, query_entry, query_log_error, query_order,
-    query_order_by,
+    backend_error, client_info, code_err, json_opt_str, json_str, listener_status, map_mcp_scope,
+    non_empty, parse_time, query_entry, query_log_error, query_order, query_order_by,
 };
-use snapshot::{prepare_add, prepare_remove, upstream_state_str};
+use snapshot::upstream_state_str;
 
 /// Master broadcast handle shared with [`AppState`](crate::AppState).
 ///
@@ -207,72 +206,6 @@ impl McpBackendInner {
     }
 }
 
-/// Zone records per page for the MCP reads and the update/delete lookups.
-const ZONE_PAGE_SIZE: u32 = 100;
-
-/// Reads a `u32` count from a zone-page body, `0` when absent.
-fn body_u32(body: &Value, key: &str) -> u32 {
-    body.get(key)
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(0)
-}
-
-/// The record type key: the TLS adapter emits `record_type`, older rows `type`.
-fn record_type_of(row: &Value) -> Option<&str> {
-    row.get("record_type")
-        .or_else(|| row.get("type"))
-        .and_then(Value::as_str)
-}
-
-/// The records of one zone page, skipping rows without an id.
-fn zone_record_rows(body: &Value) -> Vec<ZoneRecord> {
-    body.get("records")
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    Some(ZoneRecord {
-                        id: row.get("id")?.as_str()?.to_owned(),
-                        name: row.get("name")?.as_str()?.to_owned(),
-                        r#type: record_type_of(row)?.to_owned(),
-                        content: row.get("content")?.as_str()?.to_owned(),
-                        proxied: row.get("proxied").and_then(Value::as_bool).unwrap_or(false),
-                        ttl: body_u32(row, "ttl"),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Finds one zone record by id, reading pages until it appears or the zone ends.
-async fn find_zone_record(
-    admin: &dyn TlsAdmin,
-    zone_id: &str,
-    record_id: &str,
-) -> Result<Option<ZoneRecord>, BackendError> {
-    let mut page = 1;
-    loop {
-        let body = admin
-            .domain_zone_records(zone_id, page, ZONE_PAGE_SIZE, None)
-            .await
-            .map_err(|err| BackendError::Internal {
-                message: err.to_string(),
-            })?;
-        if let Some(found) = zone_record_rows(&body)
-            .into_iter()
-            .find(|record| record.id == record_id)
-        {
-            return Ok(Some(found));
-        }
-        if page >= body_u32(&body, "total_pages") {
-            return Ok(None);
-        }
-        page += 1;
-    }
-}
-
 pub(crate) struct ControlMcpBackend {
     inner: Arc<McpBackendInner>,
 }
@@ -290,79 +223,6 @@ impl ControlMcpBackend {
             .clients()
             .into_iter()
             .find(|client| client.id == id)
-    }
-
-    async fn write_zone_record(
-        &self,
-        params: ZoneRecordWriteParams,
-        update: bool,
-    ) -> Result<ZoneRecordWriteResult, BackendError> {
-        let admin = self
-            .inner
-            .tls_admin
-            .as_ref()
-            .ok_or(BackendError::Internal {
-                message: "domain zones not configured".into(),
-            })?;
-        // An update starts from the stored record, so omitted proxied/ttl keep
-        // their current values. A record that cannot be found is refused.
-        let before = match (update, params.record_id.as_deref()) {
-            (true, Some(record_id)) => Some(
-                find_zone_record(admin.as_ref(), &params.zone_id, record_id)
-                    .await?
-                    .ok_or_else(|| BackendError::NotFound {
-                        what: format!("record {record_id}"),
-                    })?,
-            ),
-            _ => None,
-        };
-        let body = json!({
-            "name": params.name,
-            "type": params.r#type,
-            "content": params.content,
-            "proxied": params.proxied.or(before.as_ref().map(|r| r.proxied)).unwrap_or(false),
-            "ttl": params.ttl.or(before.as_ref().map(|r| r.ttl)).unwrap_or(1),
-        });
-        let record = if update {
-            let record_id = params.record_id.as_deref().ok_or(BackendError::Internal {
-                message: "record_id required".into(),
-            })?;
-            admin
-                .update_domain_zone_record(&params.zone_id, record_id, body)
-                .await
-        } else {
-            admin.create_domain_zone_record(&params.zone_id, body).await
-        }
-        .map_err(|err| BackendError::Internal {
-            message: err.to_string(),
-        })?;
-        Ok(ZoneRecordWriteResult {
-            zone_id: params.zone_id,
-            before,
-            record: ZoneRecord {
-                id: record
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                name: record
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                r#type: record_type_of(&record).unwrap_or("").to_owned(),
-                content: record
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                proxied: record
-                    .get("proxied")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                ttl: record.get("ttl").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-            },
-        })
     }
 
     fn filter_engine(&self) -> Result<&Arc<FilterEngine>, BackendError> {
@@ -728,78 +588,7 @@ impl McpBackend for ControlMcpBackend {
     }
 
     async fn get_stats(&self, params: StatsParams) -> Result<StatsResult, BackendError> {
-        let log = self
-            .inner
-            .query_log
-            .as_ref()
-            .ok_or(BackendError::Internal {
-                message: "query log not configured".into(),
-            })?;
-        let from_us = parse_time(params.from.as_deref(), "from")?;
-        // The MCP bound is exclusive; the stats window is inclusive.
-        let to_us = parse_time(params.to.as_deref(), "to")?.map(|to| to.saturating_sub(1));
-        let stats_err = |what: &str, e: ControlApiError| BackendError::Internal {
-            message: format!("{what}: {}", e.code()),
-        };
-        // GM6: the optional profile filter scopes every stats block.
-        let scope = StatsScope {
-            node_id: None,
-            profile_id: params.profile_id.as_deref(),
-        };
-        let overview = log
-            .stats_overview_scoped(from_us, to_us, scope)
-            .await
-            .map_err(|e| stats_err("stats overview", e))?;
-        let top_clients = log
-            .top_clients_scoped(from_us, to_us, scope, 10, TopBy::Queries)
-            .await
-            .map_err(|e| stats_err("stats top clients", e))?;
-        let top_blocked = log
-            .top_blocked_domains_scoped(from_us, to_us, scope, 10)
-            .await
-            .map_err(|e| stats_err("stats top blocked domains", e))?;
-        let cache = log
-            .cache_stats_scoped(from_us, to_us, scope)
-            .await
-            .map_err(|e| stats_err("stats cache", e))?;
-        let count = |key: &str| overview.dnssec.get(key).copied().unwrap_or(0).max(0) as u64;
-        Ok(StatsResult {
-            period: StatsPeriod {
-                from: overview.from.clone(),
-                to: overview.to.clone(),
-            },
-            total_queries: overview.total.max(0) as u64,
-            blocked_queries: overview.blocked.max(0) as u64,
-            allowed_queries: overview.allowed.max(0) as u64,
-            blocked_ratio: if overview.total <= 0 {
-                0.0
-            } else {
-                overview.blocked as f64 / overview.total as f64
-            },
-            top_blocked_domains: top_blocked
-                .domains
-                .into_iter()
-                .map(|domain| dnscraft_mcp::dto::TopDomain {
-                    domain: domain.domain,
-                    count: domain.blocked.max(0) as u64,
-                })
-                .collect(),
-            top_clients: top_clients
-                .clients
-                .into_iter()
-                .map(|client| dnscraft_mcp::dto::TopClient {
-                    client_name: client.client_name,
-                    queries: client.queries.max(0) as u64,
-                })
-                .collect(),
-            cache_hit_ratio: cache.hit_ratio,
-            // Rollups keep no DNSSEC outcomes: unknown (None), not zero.
-            dnssec: (overview.source == "raw").then(|| DnssecCounts {
-                secure: count("secure"),
-                insecure: count("insecure"),
-                bogus: count("bogus"),
-            }),
-        })
+        stats_tools::get_stats(self, params).await
     }
 
     async fn list_clients(
@@ -944,297 +733,18 @@ impl McpBackend for ControlMcpBackend {
         &self,
         params: TempAllowParams,
     ) -> Result<TempAllowResult, BackendError> {
-        let filter = self.filter_engine()?;
-        if let Some(error) = duration_error(
-            params.duration.seconds(),
-            self.inner.mcp_config.max_temporary_allow_duration,
-        ) {
-            return Err(backend_error(error));
-        }
-        let domain = canonical_allow_domain(&params.domain).map_err(backend_error)?;
-
-        // Hold the config apply lock across the snapshot read, the protected
-        // check and the engine mutation, so a concurrent config replace cannot
-        // swap the snapshot between the check and the allow (TOCTOU).
-        let service = self.inner.config.as_ref();
-        let _guard = match service {
-            Some(service) => Some(service.apply_guard().await),
-            None => None,
-        };
-        let snapshot = match service {
-            Some(service) => {
-                service
-                    .current()
-                    .await
-                    .map_err(|e| BackendError::Internal {
-                        message: e.code().to_owned(),
-                    })?
-                    .1
-            }
-            None => None,
-        };
-        let set = resolve_set_for_write(snapshot.as_ref(), params.filter_set_id.as_deref())
-            .map_err(backend_error)?;
-        let protected = self.protected(snapshot.as_ref())?;
-        reject_protected(&protected, domain.as_str(), params.include_subdomains)
-            .map_err(backend_error)?;
-
-        let now = self.inner.clock.now();
-        let until = now + duration_secs(params.duration);
-        let rule = TempAllow {
-            domain: domain.clone(),
-            include_subdomains: params.include_subdomains,
-            until,
-            created_at: now,
-        };
-        filter
-            .allow_temporarily(&set, rule)
-            .map_err(|err| backend_error(engine_error(err, set.as_str())))?;
-
-        // Confirm the overlay is visible to match_name before reporting success.
-        let verified = filter
-            .match_name(&set, &domain, 1, self.inner.clock.now())
-            .map_err(|err| backend_error(engine_error(err, set.as_str())))?;
-        if matches!(verified, Verdict::Blocked(_)) {
-            return Err(backend_error(mcp_error(
-                "control_api.internal",
-                json!({
-                    "reason": "temporary_allow_not_effective",
-                    "domain": domain.as_str(),
-                    "filter_set_id": set.as_str(),
-                }),
-            )));
-        }
-
-        self.inner.broadcast_runtime_command(
-            "temporary_allow",
-            &json!({
-                "filter_set_id": set.as_str(),
-                "domain": domain.as_str(),
-                "include_subdomains": params.include_subdomains,
-                "expires_at": rfc3339(until),
-            }),
-        );
-        Ok(TempAllowResult {
-            created_at: rfc3339(now),
-            expires_at: rfc3339(until),
-            filter_set_id: set.as_str().to_owned(),
-        })
+        rule_writes::allow_temporarily(self, params).await
     }
 
     async fn add_custom_rule(&self, params: AddRuleParams) -> Result<AddRuleResult, BackendError> {
-        let service = self.config_service()?;
-        let actor = ConfigActor::new(params.token_id.clone(), "token");
-        let failure_after = json!({
-            "domain": params.domain.clone(),
-            "include_subdomains": params.include_subdomains,
-            "filter_set_id": params.filter_set_id.clone(),
-            "reason": params.reason.clone(),
-        });
-
-        // Everything before the mutation is validated up front so its failure
-        // can be audited; the mutation closure then only depends on the locked
-        // snapshot (protected coverage + cap).
-        let (set, domain, rule_text, lifetime) =
-            match prepare_add(&params, self.inner.mcp_config.max_block_rule_lifetime) {
-                Ok(prepared) => prepared,
-                Err(err) => {
-                    service
-                        .record_action(
-                            &actor,
-                            "mcp.add_rule",
-                            None,
-                            Some(&failure_after),
-                            Some(err.code()),
-                        )
-                        .await;
-                    return Err(backend_error(err));
-                }
-            };
-        let now = self.inner.clock.now();
-        let expires_at = now + lifetime;
-        let created_secs = dnscraft_common::clock::unix_seconds(now);
-        let expires_secs = dnscraft_common::clock::unix_seconds(expires_at);
-        let rule_id = crate::query_log::new_id().map_err(backend_error)?;
-        let cap = self.inner.mcp_config.max_custom_rules_per_set as usize;
-        let include = params.include_subdomains;
-        let token_id = params.token_id.clone();
-        let reason = params.reason.clone();
-        let issuer = self.inner.oidc_issuer.clone();
-        let extra = self.inner.mcp_config.protected_domains.clone();
-        let rule_id_for_audit = rule_id.clone();
-        let rule_text_for_audit = rule_text.clone();
-        let set_str = set.as_str().to_owned();
-        let set_for_audit = set_str.clone();
-        let domain_for_audit = domain.as_str().to_owned();
-        let created_for_audit = rfc3339(now);
-        let expires_for_audit = rfc3339(expires_at);
-
-        let version = service
-            .mutate_audited(
-                &actor,
-                "mcp.add_rule",
-                None,
-                Some(failure_after),
-                move |snapshot| {
-                    let protected = protected_for(Some(snapshot), issuer.as_deref(), extra)?;
-                    reject_protected(&protected, domain.as_str(), include)?;
-                    add_rule_to_snapshot(
-                        snapshot,
-                        &set,
-                        &domain,
-                        include,
-                        &rule_id_for_audit,
-                        created_secs,
-                        expires_secs,
-                        &token_id,
-                        cap,
-                        now,
-                    )?;
-                    Ok(Some(MutationAudit {
-                        before: None,
-                        after: json!({
-                            "domain": domain_for_audit,
-                            "include_subdomains": include,
-                            "filter_set_id": set_for_audit,
-                            "reason": reason,
-                            "rule_text": rule_text_for_audit,
-                            "rule_id": rule_id_for_audit,
-                            "created_at": created_for_audit,
-                            "expires_at": expires_for_audit,
-                            "config_version": Value::Null,
-                        }),
-                    }))
-                },
-            )
-            .await
-            .map_err(backend_error)?;
-        let version = version
-            .and_then(|version| u64::try_from(version).ok())
-            .ok_or_else(|| BackendError::Internal {
-                message: "custom-rule mutation stored no config version".into(),
-            })?;
-        Ok(AddRuleResult {
-            rule_id,
-            rule_text,
-            filter_set_id: set_str,
-            created_at: rfc3339(now),
-            expires_at: rfc3339(expires_at),
-            config_version: Some(version),
-        })
+        rule_writes::add_custom_rule(self, params).await
     }
 
     async fn propose_exception(
         &self,
         params: dnscraft_mcp::dto::ProposeExceptionParams,
     ) -> Result<dnscraft_mcp::dto::ProposeExceptionResult, BackendError> {
-        let service = self.config_service()?;
-        let actor = ConfigActor::new(params.token_id.clone(), "token");
-        let failure_after = json!({
-            "domain": params.domain.clone(),
-            "include_subdomains": params.include_subdomains,
-            "filter_set_id": params.filter_set_id.clone(),
-            "reason": params.reason.clone(),
-        });
-        let prepared = parse_set(params.filter_set_id.as_deref())
-            .and_then(|set| canonical_allow_domain(&params.domain).map(|domain| (set, domain)));
-        let (set, domain) = match prepared {
-            Ok(prepared) => prepared,
-            Err(err) => {
-                service
-                    .record_action(
-                        &actor,
-                        "mcp.propose_exception",
-                        None,
-                        Some(&failure_after),
-                        Some(err.code()),
-                    )
-                    .await;
-                return Err(backend_error(err));
-            }
-        };
-        let now = self.inner.clock.now();
-        let expires_at = now + PROPOSAL_LIFETIME;
-        let created_secs = dnscraft_common::clock::unix_seconds(now);
-        let expires_secs = dnscraft_common::clock::unix_seconds(expires_at);
-        let proposal_id = crate::query_log::new_id().map_err(backend_error)?;
-        let include = params.include_subdomains;
-        let issuer = self.inner.oidc_issuer.clone();
-        let extra = self.inner.mcp_config.protected_domains.clone();
-        let (set_for_mutation, domain_for_mutation) = (set.clone(), domain.clone());
-        let (id_for_mutation, reason, token_id) = (
-            proposal_id.clone(),
-            params.reason.clone(),
-            params.token_id.clone(),
-        );
-        let after = json!({
-            "proposal_id": proposal_id,
-            "domain": domain.as_str(),
-            "include_subdomains": include,
-            "filter_set_id": set.as_str(),
-            "reason": params.reason,
-            "created_at": rfc3339(now),
-            "expires_at": rfc3339(expires_at),
-        });
-
-        let version = service
-            .mutate_audited(
-                &actor,
-                "mcp.propose_exception",
-                None,
-                Some(failure_after),
-                move |snapshot| {
-                    let protected = protected_for(Some(snapshot), issuer.as_deref(), extra)?;
-                    reject_protected(&protected, domain_for_mutation.as_str(), include)?;
-                    let added = add_proposal_to_snapshot(
-                        snapshot,
-                        &set_for_mutation,
-                        &domain_for_mutation,
-                        include,
-                        &reason,
-                        &id_for_mutation,
-                        created_secs,
-                        expires_secs,
-                        &token_id,
-                        now,
-                    )?;
-                    Ok(added.then_some(MutationAudit {
-                        before: None,
-                        after,
-                    }))
-                },
-            )
-            .await
-            .map_err(backend_error)?;
-        if version.is_some() {
-            return Ok(dnscraft_mcp::dto::ProposeExceptionResult {
-                proposal_id,
-                filter_set_id: set.as_str().to_owned(),
-                created_at: rfc3339(now),
-                expires_at: rfc3339(expires_at),
-            });
-        }
-        // The same name was already pending: report that proposal.
-        let existing = self
-            .current_snapshot()
-            .await?
-            .and_then(|snapshot| find_proposal(&snapshot, &set, &domain, include, now))
-            .ok_or_else(|| BackendError::Internal {
-                message: "pending proposal vanished".into(),
-            })?;
-        let time = |key: &str| {
-            existing
-                .get(key)
-                .and_then(stored_time)
-                .map(rfc3339)
-                .unwrap_or_default()
-        };
-        Ok(dnscraft_mcp::dto::ProposeExceptionResult {
-            proposal_id: json_str(&existing, "id"),
-            filter_set_id: set.as_str().to_owned(),
-            created_at: time("created_at"),
-            expires_at: time("expires_at"),
-        })
+        rule_writes::propose_exception(self, params).await
     }
 
     async fn find_mcp_rule(
@@ -1256,135 +766,18 @@ impl McpBackend for ControlMcpBackend {
         &self,
         params: RemoveRuleParams,
     ) -> Result<RemoveRuleResult, BackendError> {
-        let service = self.config_service()?;
-        let actor = ConfigActor::new(params.token_id.clone(), "token");
-        let failure_after = json!({
-            "domain": params.domain.clone(),
-            "filter_set_id": params.filter_set_id.clone(),
-            "removed": false,
-            "config_version": Value::Null,
-        });
-        let (set, domain) = match prepare_remove(&params) {
-            Ok(prepared) => prepared,
-            Err(err) => {
-                service
-                    .record_action(
-                        &actor,
-                        "mcp.remove_rule",
-                        None,
-                        Some(&failure_after),
-                        Some(err.code()),
-                    )
-                    .await;
-                return Err(backend_error(err));
-            }
-        };
-        let set_str = set.as_str().to_owned();
-        let issuer = self.inner.oidc_issuer.clone();
-        let extra = self.inner.mcp_config.protected_domains.clone();
-        let version = service
-            .mutate_audited(
-                &actor,
-                "mcp.remove_rule",
-                None,
-                Some(failure_after),
-                move |snapshot| {
-                    let protected = protected_for(Some(snapshot), issuer.as_deref(), extra)?;
-                    let stored = find_stored_rule(snapshot, &set, &domain)?;
-                    let before = stored.map(|rule| {
-                        json!({
-                            "domain": rule
-                                .get("domain")
-                                .and_then(Value::as_str)
-                                .unwrap_or(domain.as_str()),
-                            "include_subdomains": rule
-                                .get("include_subdomains")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            "filter_set_id": set.as_str(),
-                            "rule_id": rule.get("id").and_then(Value::as_str).unwrap_or_default(),
-                        })
-                    });
-                    let removed = remove_rule_from_snapshot(snapshot, &set, &domain, &protected)?;
-                    if !removed {
-                        return Ok(None);
-                    }
-                    let rule_id = before
-                        .as_ref()
-                        .and_then(|before| before.get("rule_id"))
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    Ok(Some(MutationAudit {
-                        before,
-                        after: json!({
-                            "domain": domain.as_str(),
-                            "filter_set_id": set.as_str(),
-                            "removed": true,
-                            "rule_id": rule_id,
-                            "config_version": Value::Null,
-                        }),
-                    }))
-                },
-            )
-            .await
-            .map_err(backend_error)?;
-        let removed = version.is_some();
-        let config_version = version
-            .map(|version| {
-                u64::try_from(version).map_err(|_| BackendError::Internal {
-                    message: "negative config version".into(),
-                })
-            })
-            .transpose()?;
-        Ok(RemoveRuleResult {
-            removed,
-            filter_set_id: set_str,
-            config_version,
-        })
+        rule_writes::remove_custom_rule(self, params).await
     }
 
     async fn pause_filter_set(&self, params: PauseParams) -> Result<PauseResult, BackendError> {
-        if let Some(error) = duration_error(
-            params.duration.seconds(),
-            self.inner.mcp_config.max_pause_duration,
-        ) {
-            return Err(backend_error(error));
-        }
-        let set = parse_set(params.filter_set_id.as_deref()).map_err(backend_error)?;
-        let until = self.inner.clock.now() + duration_secs(params.duration);
-        self.filter_engine()?
-            .set_paused_until(&set, Some(until))
-            .map_err(|err| backend_error(engine_error(err, set.as_str())))?;
-        self.inner.broadcast_runtime_command(
-            "pause",
-            &json!({
-                "filter_set_id": set.as_str(),
-                "expires_at": rfc3339(until),
-            }),
-        );
-        Ok(PauseResult {
-            filter_set_id: set.as_str().to_owned(),
-            paused_until: rfc3339(until),
-        })
+        rule_writes::pause_filter_set(self, params).await
     }
 
     async fn resume_filter_set(
         &self,
         filter_set_id: Option<&str>,
     ) -> Result<ResumeResult, BackendError> {
-        let set = parse_set(filter_set_id).map_err(backend_error)?;
-        let filter = self.filter_engine()?;
-        let was = filter.paused_until(&set).map(rfc3339);
-        filter
-            .set_paused_until(&set, None)
-            .map_err(|err| backend_error(engine_error(err, set.as_str())))?;
-        self.inner
-            .broadcast_runtime_command("resume", &json!({ "filter_set_id": set.as_str() }));
-        Ok(ResumeResult {
-            filter_set_id: set.as_str().to_owned(),
-            resumed: was.is_some(),
-            was_paused_until: was,
-        })
+        rule_writes::resume_filter_set(self, filter_set_id).await
     }
 
     async fn classify_domain(&self, domain: &str) -> Result<ClassifyDomainResult, BackendError> {
@@ -1562,37 +955,7 @@ impl McpBackend for ControlMcpBackend {
     }
 
     async fn list_domain_zones(&self) -> Result<ListDomainZonesResult, BackendError> {
-        let admin = self
-            .inner
-            .tls_admin
-            .as_ref()
-            .ok_or(BackendError::Internal {
-                message: "domain zones not configured".into(),
-            })?;
-        let attached =
-            admin
-                .attached_domain_zones()
-                .await
-                .map_err(|err| BackendError::Internal {
-                    message: err.to_string(),
-                })?;
-        let zones = attached
-            .get("zones")
-            .and_then(Value::as_array)
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(|zone| {
-                        let name = zone.get("name")?.as_str()?;
-                        let id = zone.get("id").and_then(|v| v.as_str()).unwrap_or(name);
-                        Some(DomainZoneSummary {
-                            id: id.to_owned(),
-                            name: name.to_owned(),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(ListDomainZonesResult { zones })
+        zones::list_domain_zones(self).await
     }
 
     async fn list_zone_records(
@@ -1600,26 +963,7 @@ impl McpBackend for ControlMcpBackend {
         zone_id: &str,
         page: u32,
     ) -> Result<ListZoneRecordsResult, BackendError> {
-        let admin = self
-            .inner
-            .tls_admin
-            .as_ref()
-            .ok_or(BackendError::Internal {
-                message: "domain zones not configured".into(),
-            })?;
-        let body = admin
-            .domain_zone_records(zone_id, page, ZONE_PAGE_SIZE, None)
-            .await
-            .map_err(|err| BackendError::Internal {
-                message: err.to_string(),
-            })?;
-        Ok(ListZoneRecordsResult {
-            zone_id: zone_id.to_owned(),
-            records: zone_record_rows(&body),
-            page,
-            total_count: body_u32(&body, "total_count"),
-            total_pages: body_u32(&body, "total_pages"),
-        })
+        zones::list_zone_records(self, zone_id, page).await
     }
 
     async fn list_listeners(&self) -> Result<ListListenersResult, BackendError> {
@@ -1712,54 +1056,14 @@ impl McpBackend for ControlMcpBackend {
     }
 
     async fn get_domain_stats(&self, params: DomainStatsParams) -> Result<Value, BackendError> {
-        let log = self
-            .inner
-            .query_log
-            .as_ref()
-            .ok_or(BackendError::Internal {
-                message: "query log not configured".into(),
-            })?;
-        let domain = DomainName::parse(&params.domain).map_err(|_| {
-            backend_error(mcp_error(
-                "control_api.stats.invalid_domain",
-                json!({ "domain": params.domain }),
-            ))
-        })?;
-        let days = 7_u32;
-        let detail = log
-            .domain_detail(domain.as_str(), days)
-            .await
-            .map_err(|e| BackendError::Internal {
-                message: e.code().to_owned(),
-            })?;
-        detail.ok_or(BackendError::NotFound {
-            what: format!("domain {}", domain.as_str()),
-        })
+        stats_tools::get_domain_stats(self, params).await
     }
 
     async fn get_stats_timeseries(
         &self,
         params: StatsTimeseriesParams,
     ) -> Result<Value, BackendError> {
-        let log = self
-            .inner
-            .query_log
-            .as_ref()
-            .ok_or(BackendError::Internal {
-                message: "query log not configured".into(),
-            })?;
-        let from_us = parse_time(params.from.as_deref(), "from")?;
-        let to_us = parse_time(params.to.as_deref(), "to")?.map(|to| to.saturating_sub(1));
-        let scope = StatsScope {
-            node_id: None,
-            profile_id: params.profile_id.as_deref(),
-        };
-        log.timeseries_scoped(from_us, to_us, scope, "hour")
-            .await
-            .map_err(|e| BackendError::Internal {
-                message: e.code().to_owned(),
-            })
-            .map(|series| serde_json::to_value(series).unwrap_or(Value::Null))
+        stats_tools::get_stats_timeseries(self, params).await
     }
 
     async fn resolve_client(
@@ -1806,25 +1110,7 @@ impl McpBackend for ControlMcpBackend {
         &self,
         params: CancelTempAllowParams,
     ) -> Result<CancelTempAllowResult, BackendError> {
-        let filter = self.filter_engine()?;
-        let domain = canonical_allow_domain(&params.domain).map_err(backend_error)?;
-        let snapshot = self.current_snapshot().await?;
-        let set = resolve_set_for_write(snapshot.as_ref(), params.filter_set_id.as_deref())
-            .map_err(backend_error)?;
-        let removed = filter
-            .remove_temporary_allow(&set, &domain)
-            .map_err(|err| backend_error(engine_error(err, set.as_str())))?;
-        self.inner.broadcast_runtime_command(
-            "remove_temporary_allow",
-            &json!({
-                "filter_set_id": set.as_str(),
-                "domain": domain.as_str(),
-            }),
-        );
-        Ok(CancelTempAllowResult {
-            removed,
-            filter_set_id: set.as_str().to_owned(),
-        })
+        rule_writes::cancel_temporary_allow(self, params).await
     }
 
     async fn flush_cache(
@@ -1862,106 +1148,28 @@ impl McpBackend for ControlMcpBackend {
         &self,
         params: SetBlockedServiceParams,
     ) -> Result<SetBlockedServiceResult, BackendError> {
-        let service = self.config_service()?;
-        // Same check as PUT /api/v1/filtering/services/{id}: only catalog ids.
-        let catalog = self
-            .inner
-            .service_catalog
-            .as_ref()
-            .and_then(|provider| provider.catalog())
-            .ok_or_else(|| BackendError::Coded {
-                code: "filtering.catalog.unavailable".into(),
-                params: None,
-            })?;
-        if catalog.get(&params.service_id).is_none() {
-            return Err(BackendError::Coded {
-                code: "filtering.service.unknown".into(),
-                params: None,
-            });
-        }
-        let snapshot = self.current_snapshot().await?;
-        let set = resolve_set_for_write(snapshot.as_ref(), params.filter_set_id.as_deref())
-            .map_err(backend_error)?;
-        let set_id = set.as_str().to_owned();
-        let set_for_mut = set_id.clone();
-        let service_id = params.service_id.clone();
-        let enabled = params.enabled;
-        let actor = ConfigActor::new(params.token_id.clone(), "token");
-        let version = service
-            .mutate(&actor, "mcp.set_blocked_service", None, move |snapshot| {
-                let set =
-                    set_mut(snapshot, &set_for_mut).ok_or_else(|| unknown_set(&set_for_mut))?;
-                let list = set
-                    .as_object_mut()
-                    .ok_or_else(|| {
-                        mcp_error(
-                            "filtering.config.invalid",
-                            json!({ "reason": "set not object" }),
-                        )
-                    })?
-                    .entry("services")
-                    .or_insert_with(|| json!([]));
-                let list = list.as_array_mut().ok_or_else(|| {
-                    mcp_error(
-                        "filtering.config.invalid",
-                        json!({ "reason": "services not array" }),
-                    )
-                })?;
-                list.retain(|id| id.as_str() != Some(service_id.as_str()));
-                if enabled {
-                    list.push(json!(service_id));
-                }
-                Ok(true)
-            })
-            .await
-            .map_err(backend_error)?;
-        Ok(SetBlockedServiceResult {
-            service_id: params.service_id,
-            filter_set_id: set_id,
-            enabled: params.enabled,
-            config_version: version.map(|v| v as u64),
-        })
+        rule_writes::set_blocked_service(self, params).await
     }
 
     async fn create_zone_record(
         &self,
         params: ZoneRecordWriteParams,
     ) -> Result<ZoneRecordWriteResult, BackendError> {
-        self.write_zone_record(params, false).await
+        zones::write_zone_record(self, params, false).await
     }
 
     async fn update_zone_record(
         &self,
         params: ZoneRecordWriteParams,
     ) -> Result<ZoneRecordWriteResult, BackendError> {
-        self.write_zone_record(params, true).await
+        zones::write_zone_record(self, params, true).await
     }
 
     async fn delete_zone_record(
         &self,
         params: DeleteZoneRecordParams,
     ) -> Result<DeleteZoneRecordResult, BackendError> {
-        let admin = self
-            .inner
-            .tls_admin
-            .as_ref()
-            .ok_or(BackendError::Internal {
-                message: "domain zones not configured".into(),
-            })?;
-        // Read the record first so the audit keeps the old value.
-        let before = find_zone_record(admin.as_ref(), &params.zone_id, &params.record_id).await?;
-        admin
-            .delete_domain_zone_record(&params.zone_id, &params.record_id)
-            .await
-            .map_err(|err| BackendError::Internal {
-                message: err.to_string(),
-            })?;
-        Ok(DeleteZoneRecordResult {
-            deleted: true,
-            zone_id: params.zone_id,
-            record_id: params.record_id,
-            before,
-        })
+        zones::delete_zone_record(self, params).await
     }
 
     async fn record_audit(&self, entry: AuditEntry) -> Result<(), BackendError> {
@@ -2235,6 +1443,7 @@ fn json_opt_filter(opt: Option<&Value>) -> Option<dnscraft_mcp::dto::DecisionFil
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::shared::rdata_str;
+    use super::snapshot::resolve_set_for_write;
     use super::*;
 
     /// GM14: TXT strings are quoted and escaped; SOA and SRV show every field.

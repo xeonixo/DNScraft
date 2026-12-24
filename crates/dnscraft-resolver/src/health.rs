@@ -117,7 +117,7 @@ pub(crate) fn summarise(
         .collect();
     rtts.sort_by(f64::total_cmp);
     let samples = live.len();
-    let success_rate = (samples > 0).then(|| rtts.len() as f64 / samples as f64);
+    let success_rate = (samples > 0).then_some(rtts.len() as f64 / samples as f64);
     let p95 = percentile(&rtts, 0.95);
     let state = match success_rate {
         _ if samples < MIN_SAMPLES => UpstreamState::Unknown,

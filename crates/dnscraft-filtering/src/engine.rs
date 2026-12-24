@@ -260,15 +260,14 @@ impl FilterEngine {
 
     /// Configured update interval (default 24 h when matching-only).
     pub fn update_interval(&self) -> Duration {
-        self.inner.as_ref().map_or_else(
-            || crate::set::DEFAULT_UPDATE_INTERVAL,
-            |i| {
+        self.inner
+            .as_ref()
+            .map_or(crate::set::DEFAULT_UPDATE_INTERVAL, |i| {
                 i.config
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .update_interval
-            },
-        )
+            })
     }
 
     /// Applies a new config: rebuild on a blocking thread, swap atomically.

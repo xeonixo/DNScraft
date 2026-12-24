@@ -3,10 +3,10 @@
 //! Used by the control API and MCP crates; each wraps this with its own
 //! config/source resolution.
 
-use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::clock::{Clock, unix_seconds};
+use crate::lru::LruMap;
 
 /// Which rate-limit bucket a call falls into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,59 +95,29 @@ impl Buckets {
     }
 }
 
-struct Entry {
-    buckets: Buckets,
-    touched: u64,
-}
-
 struct LimiterState {
-    map: HashMap<String, Entry>,
-    order: VecDeque<(String, u64)>,
-    seq: u64,
-    max_keys: usize,
+    entries: LruMap<String, Buckets>,
 }
 
 impl LimiterState {
     fn check(&mut self, key: &str, class: BucketClass, now: i64, rates: Rates) -> Result<(), u64> {
-        self.seq += 1;
-        let seq = self.seq;
-        let entry = self.map.entry(key.to_owned()).or_insert_with(|| Entry {
-            buckets: Buckets::new(now, rates),
-            touched: seq,
-        });
-        entry.touched = seq;
-        self.order.push_back((key.to_owned(), seq));
-
         let rate = rates.for_class(class).max(1.0);
         let burst = rate * rates.burst_factor.max(1.0);
-        let result = entry
-            .buckets
-            .bucket_mut(class)
-            .try_consume(now, rate, burst);
-        self.evict();
-        result
-    }
-
-    fn evict(&mut self) {
-        while self.map.len() > self.max_keys {
-            let Some((key, seq)) = self.order.pop_front() else {
-                break;
-            };
-            if self.map.get(&key).map(|e| e.touched) == Some(seq) {
-                self.map.remove(&key);
-            }
-        }
-        if self.order.len() > self.max_keys * 2 {
-            self.order = self
-                .map
-                .iter()
-                .map(|(k, e)| (k.clone(), e.touched))
-                .collect();
-        }
+        let key = key.to_owned();
+        // One recency touch per call, hit or miss (see `get_or_insert_with`).
+        self.entries.get_or_insert_with(
+            &key,
+            || Buckets::new(now, rates),
+            |buckets| buckets.bucket_mut(class).try_consume(now, rate, burst),
+        )
     }
 }
 
 /// In-memory token-bucket limiter keyed by an opaque string.
+///
+/// Keys are capped with the crate's [`LruMap`](crate::lru::LruMap); the cap
+/// only bounds memory — which key is evicted once the cap is exceeded is an
+/// unspecified approximation (see that type's compaction modes).
 #[derive(Clone)]
 pub struct TokenRateLimiter {
     rates: Rates,
@@ -162,10 +132,7 @@ impl TokenRateLimiter {
             rates,
             clock,
             state: Arc::new(Mutex::new(LimiterState {
-                map: HashMap::new(),
-                order: VecDeque::new(),
-                seq: 0,
-                max_keys: max_keys.max(1),
+                entries: LruMap::new_unordered_compaction(max_keys),
             })),
         }
     }
@@ -184,7 +151,7 @@ impl TokenRateLimiter {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .map
+            .entries
             .len()
     }
 
@@ -194,9 +161,9 @@ impl TokenRateLimiter {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .map
-            .keys()
-            .cloned()
+            .entries
+            .iter()
+            .map(|(k, _)| k.clone())
             .collect();
         keys.sort();
         keys

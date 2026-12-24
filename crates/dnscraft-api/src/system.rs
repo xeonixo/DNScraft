@@ -39,6 +39,8 @@ pub(crate) const BACKUP_RETENTION_MAX: u32 = 365;
 const BACKUP_LAST_RUN_KEY: &str = "backups.last_run";
 const BACKUP_PREFIX: &str = "dnscraft-backup-";
 const BACKUP_SUFFIX: &str = ".sqlite";
+/// Appended while a copy is being written; such files never count as backups.
+const BACKUP_PARTIAL_SUFFIX: &str = ".partial";
 
 /// Whether the opt-in update check is enabled (`control_api_settings.update_check`).
 pub(crate) fn update_check_enabled(snapshot: &Value) -> bool {
@@ -242,13 +244,14 @@ pub(crate) async fn run_backup(
             message: "backup file for this second already exists".to_owned(),
         });
     }
-    let target_text = target.to_string_lossy().into_owned();
-    match db.path() {
+    remove_partial_backups(dir);
+    let tmp = dir.join(format!("{name}{BACKUP_PARTIAL_SUFFIX}"));
+    let written = match db.path() {
         // File-backed: VACUUM INTO from a dedicated side connection, so the
         // copy never holds the single writer mutex (it blocks WAL checkpoints
         // for its duration, but the API and the query-log ingest keep running).
         Some(path) => {
-            let path = path.to_owned();
+            let (path, tmp) = (path.to_owned(), tmp.clone());
             tokio::task::spawn_blocking(move || -> Result<(), ControlApiError> {
                 let conn = rusqlite::Connection::open_with_flags(
                     &path,
@@ -258,40 +261,71 @@ pub(crate) async fn run_backup(
                 .map_err(db_err)?;
                 conn.execute_batch("PRAGMA busy_timeout = 5000;")
                     .map_err(db_err)?;
-                conn.execute("VACUUM INTO ?1", [target_text])
-                    .map(|_| ())
-                    .map_err(db_err)
+                write_copy(&conn, &tmp)
             })
             .await
-            .map_err(|err| ControlApiError::Internal {
-                message: err.to_string(),
-            })??;
+            .unwrap_or_else(|err| {
+                Err(ControlApiError::Internal {
+                    message: err.to_string(),
+                })
+            })
         }
         // In-memory (tests): the writer connection is the only way to see the
         // database at all.
         None => {
-            db.with_conn(move |conn| {
-                conn.execute("VACUUM INTO ?1", [target_text])
-                    .map(|_| ())
-                    .map_err(db_err)
-            })
-            .await?;
+            let tmp = tmp.clone();
+            db.with_conn(move |conn| write_copy(conn, &tmp)).await
         }
+    };
+    // Only a complete copy gets the final name: retention counts files by name,
+    // so a partial one would push out a good backup.
+    let published = written.and_then(|()| {
+        std::fs::rename(&tmp, &target).map_err(|err| ControlApiError::Internal {
+            message: format!("backup rename: {err}"),
+        })
+    });
+    if let Err(err) = published {
+        remove_partial_backups(dir);
+        return Err(err);
     }
-    // Sessions are ephemeral bearer state: drop them from the copy. Credential
-    // hashes stay, so a restored backup can still sign in.
-    strip_sessions(&target)?;
-    restrict_file(&target);
     prune(dir, retention)?;
     Ok(name)
 }
 
-/// Removes the `sessions` rows from a freshly written backup file and rebuilds
-/// it so the deleted pages are not left behind.
-fn strip_sessions(target: &Path) -> Result<(), ControlApiError> {
-    let conn = rusqlite::Connection::open(target).map_err(db_err)?;
-    conn.execute_batch("DELETE FROM sessions; VACUUM;")
-        .map_err(db_err)
+/// Writes a complete, session-free copy of `source` to `tmp`. Blocking.
+fn write_copy(source: &rusqlite::Connection, tmp: &Path) -> Result<(), ControlApiError> {
+    source
+        .execute("VACUUM INTO ?1", [tmp.to_string_lossy()])
+        .map_err(db_err)?;
+    restrict_file(tmp);
+    // Sessions are ephemeral bearer state: drop them from the copy. Credential
+    // hashes stay, so a restored backup can still sign in. `secure_delete`
+    // zeroes the rows, which spares a second full VACUUM.
+    rusqlite::Connection::open(tmp)
+        .and_then(|copy| copy.execute_batch("PRAGMA secure_delete = ON; DELETE FROM sessions;"))
+        .map_err(db_err)?;
+    // VACUUM INTO does not fsync its output.
+    std::fs::File::open(tmp)
+        .and_then(|file| file.sync_all())
+        .map_err(|err| ControlApiError::Internal {
+            message: format!("backup file: {err}"),
+        })
+}
+
+/// Removes unfinished copies (and their SQLite journals) of this or an earlier run.
+fn remove_partial_backups(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(BACKUP_PREFIX)
+            && name.contains(BACKUP_PARTIAL_SUFFIX)
+            && let Err(error) = std::fs::remove_file(entry.path())
+        {
+            tracing::warn!(file = %name, %error, "cannot remove unfinished backup");
+        }
+    }
 }
 
 /// Keeps the newest `retention` backup files in `dir` and removes older ones.
@@ -451,6 +485,29 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(mode.mode() & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_backup_leaves_no_file_and_keeps_the_good_ones() {
+        let clock = std::sync::Arc::new(dnscraft_common::clock::ManualClock::new(UNIX_EPOCH));
+        let db = Db::open_in_memory(clock).await.unwrap();
+        let dir = std::env::temp_dir().join(format!("dnscraft-backup-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let good = run_backup(&db, &dir, 1, 1_700_000_000).await.unwrap();
+        // Left behind by a run that was killed half-way.
+        let stale = dir.join("dnscraft-backup-1600000000.sqlite.partial-journal");
+        std::fs::write(&stale, b"x").unwrap();
+        // The copy itself succeeds, dropping its sessions then fails.
+        db.with_conn(|conn| conn.execute_batch("DROP TABLE sessions").map_err(db_err))
+            .await
+            .unwrap();
+        run_backup(&db, &dir, 1, 1_700_000_001).await.unwrap_err();
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, [good]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

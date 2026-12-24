@@ -289,7 +289,10 @@ address, no redirects, 5 s connect and 10 s total timeout.
 | PUT | `/api/v1/backups/settings` | Admin. `{ "enabled", "retention_count" }` (1..=365), versioned config write. Invalid → `control_api.backups.invalid`. |
 
 Backups copy the database with `VACUUM INTO` into the backup directory (created
-`0700`, files `0600`), keeping the newest `retention_count`. The copy keeps
+`0700`, files `0600`), keeping the newest `retention_count`. A copy is written as
+`*.partial` and renamed when complete, so an aborted run neither stays on disk nor
+counts as a backup. It covers `dnscraft.db` only; for a full restore see
+[deploy/README.md](../deploy/README.md#backup-and-restore). The copy keeps
 credential hashes (so a restore can sign in) and drops the `sessions` rows. The
 "secrets excluded" rule applies to config exports, not to on-host backups. The
 binary must call `run_backup_if_due` periodically; it runs at most once per 24 h.

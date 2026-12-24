@@ -32,6 +32,7 @@ use crate::doh::{
 };
 use crate::doh_request::MAX_DOH_HEADER_LIST_SIZE;
 use crate::doh_request::parse_doh_path;
+use crate::doq::ENDPOINT_IDLE_WAIT;
 use crate::error::ListenersError;
 use crate::events::QueryEventSink;
 use crate::framing::MAX_MESSAGE_LEN;
@@ -176,6 +177,9 @@ where
                     // release their permits, then the endpoint is closed.
                     let _ = shared.conn_cap.acquire_many(conn_cap_n).await;
                     endpoint.close(VarInt::from_u32(0), b"shutdown");
+                    // The UDP socket is released only once every connection has
+                    // drained; a reload rebinds the same address right after.
+                    let _ = tokio::time::timeout(ENDPOINT_IDLE_WAIT, endpoint.wait_idle()).await;
                     return Ok(());
                 }
             }

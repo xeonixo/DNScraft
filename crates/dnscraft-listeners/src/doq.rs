@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dnscraft_policy::DnsProtocol;
 use dnscraft_proto::{Message, Rcode};
@@ -34,6 +34,10 @@ use crate::tls::{
     apply_sni_strike, apply_tls_handshake_strike, client_id_state_local, inspect_public_sni,
     quic_server_config,
 };
+
+/// Longest wait for a closed QUIC endpoint to release its UDP socket. Together
+/// with the drain it has to fit the reload budget of `ListenerSet::stop_one`.
+pub(crate) const ENDPOINT_IDLE_WAIT: Duration = Duration::from_secs(1);
 
 /// RFC 9250 §4.3: `DOQ_PROTOCOL_ERROR` (0x2).
 pub const DOQ_PROTOCOL_ERROR: VarInt = VarInt::from_u32(0x2);
@@ -221,6 +225,9 @@ where
                     // streams finish and release their permits.
                     let _ = shared.conn_cap.acquire_many(conn_cap_n).await;
                     endpoint.close(DOQ_NO_ERROR, b"shutdown");
+                    // The UDP socket is released only once every connection has
+                    // drained; a reload rebinds the same address right after.
+                    let _ = tokio::time::timeout(ENDPOINT_IDLE_WAIT, endpoint.wait_idle()).await;
                     return Ok(());
                 }
             }

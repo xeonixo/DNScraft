@@ -289,6 +289,29 @@ impl<H: QueryHandler + 'static> ListenerSet<H> {
     /// Serialized so concurrent reloads cannot interleave their stop/start phases.
     pub async fn apply_config(&self, cfg: ListenersConfig) -> Result<(), ListenersError> {
         let _apply = self.apply_lock.lock().await;
+        self.apply_locked(cfg).await
+    }
+
+    /// Starts listeners again whose last bind failed (address still in use, or
+    /// an interface that came up late). A no-op when all are bound.
+    pub async fn retry_failed_binds(&self) {
+        let _apply = self.apply_lock.lock().await;
+        let current = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inner.running.values().all(|r| r.bind_error.is_none()) {
+                return;
+            }
+            inner.config.clone()
+        };
+        if let Err(error) = self.apply_locked(current).await {
+            tracing::warn!(%error, "listener bind retry failed");
+        }
+    }
+
+    async fn apply_locked(&self, cfg: ListenersConfig) -> Result<(), ListenersError> {
         cfg.validate()?;
         let cfg = filter_listeners_for_node(cfg, self.node_id.as_ref());
 
@@ -313,7 +336,12 @@ impl<H: QueryHandler + 'static> ListenerSet<H> {
             for (id, running) in &inner.running {
                 match cfg.listeners.iter().find(|l| &l.id == id) {
                     None => to_stop.push(id.clone()),
-                    Some(new_cfg) if limits_changed || new_cfg != &running.config => {
+                    // A failed bind is retried even when its config is unchanged.
+                    Some(new_cfg)
+                        if limits_changed
+                            || new_cfg != &running.config
+                            || running.bind_error.is_some() =>
+                    {
                         to_stop.push(id.clone());
                         to_start.push(new_cfg.clone());
                     }

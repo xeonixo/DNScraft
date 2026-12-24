@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use dnscraft_listeners::{
-    Clock, DOQ_NO_ERROR, DOQ_PROTOCOL_ERROR, DoqServeParams, DoqStats, Exposure, FakeHandler,
-    Limits, ListenerConfig, ManualClock, PAD_BLOCK, PolicyClientIds, Protocol, PublicConfig,
-    SniGate, SystemClock, TcpServeParams, TcpStats, TlsStats, read_frame, serve_doq, serve_tcp,
+    ChannelSink, Clock, DOQ_NO_ERROR, DOQ_PROTOCOL_ERROR, DoqServeParams, DoqStats, EmptyClientIds,
+    Exposure, FakeHandler, Limits, ListenerConfig, ListenerSet, ListenerSetParams, ListenersConfig,
+    ManualClock, PAD_BLOCK, PolicyClientIds, Protocol, PublicConfig, SniGate, SystemClock,
+    TcpServeParams, TcpStats, TlsStats, default_classifier, read_frame, serve_doq, serve_tcp,
     write_frame,
 };
 use dnscraft_policy::ListenerId;
@@ -1044,4 +1045,49 @@ async fn reset_streams_are_not_protocol_violations() {
     assert_eq!(doq.stats.protocol_errors.load(Ordering::Relaxed), 0);
     connect_doq(doq.addr, "phone.dns.example.com").await;
     doq.stop().await;
+}
+
+/// A config change while a client holds a QUIC connection must rebind the same
+/// port, and a bind that failed must recover once the port is free again.
+#[tokio::test]
+async fn reload_rebinds_with_an_open_connection_and_retries_failed_binds() {
+    install_ring();
+    let (pem, key, _) = example_dns_cert();
+    let certs = Arc::new(CertResolver::new());
+    certs.install(&pem, &key).unwrap();
+    let port_holder = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = port_holder.local_addr().unwrap();
+    let mut config = ListenersConfig {
+        listeners: vec![listener_doq(addr, Exposure::Local)],
+        ..ListenersConfig::default()
+    };
+    let set = ListenerSet::start_with(ListenerSetParams {
+        node_id: None,
+        config: config.clone(),
+        handler: Arc::new(FakeHandler::new(fake_a_answer(Ipv4Addr::new(
+            192, 0, 2, 71,
+        )))),
+        certs: Some(certs),
+        sink: ChannelSink::new(16).0,
+        clock: Arc::new(SystemClock),
+        public_domain: DOMAIN.into(),
+        client_ids: Arc::new(EmptyClientIds),
+        classify: default_classifier(),
+        trusted_proxies: Vec::new(),
+    })
+    .await
+    .unwrap();
+    assert!(set.status().listeners[0].error.is_some(), "port is taken");
+
+    drop(port_holder);
+    set.retry_failed_binds().await;
+    assert_eq!(set.status().listeners[0].bound, Some(addr));
+
+    let conn = connect_doq(addr, "dns.example.com").await;
+    query_on_stream(&conn, &encode_a_query(0, "example.com.")).await;
+    config.limits.max_connections_per_source += 1;
+    set.apply_config(config).await.unwrap();
+    let status = &set.status().listeners[0];
+    assert_eq!(status.bound, Some(addr), "{:?}", status.error);
+    drop(conn);
 }

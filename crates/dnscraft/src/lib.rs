@@ -168,6 +168,9 @@ pub(crate) fn parse_config(text: &str, source: &str) -> Result<Config, Error> {
     })
 }
 
+/// How often listeners whose bind failed are started again.
+const BIND_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
 /// A running server: the listener set, the SQLite query-log consumer and the
 /// gated stdout debug writer.
 pub struct App {
@@ -187,6 +190,8 @@ pub struct App {
     cluster: Option<ClusterRuntime>,
     /// Hourly scheduled-backup check task; aborted on shutdown.
     backup: JoinHandle<()>,
+    /// Periodic retry of failed listener binds; aborted on shutdown.
+    bind_retry: JoinHandle<()>,
 }
 
 impl App {
@@ -218,6 +223,9 @@ impl App {
             cluster.shutdown().await;
         }
         self.backup.abort();
+        // Wait for it: a retry in progress holds a clone of the listener set.
+        self.bind_retry.abort();
+        let _ = self.bind_retry.await;
         if let Some(set) = Arc::into_inner(self.set) {
             set.shutdown(grace).await;
         } else {
@@ -450,6 +458,17 @@ pub async fn build_with_enrollment(
     )
     .await?;
 
+    let weak_set = Arc::downgrade(&set);
+    let bind_retry = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(BIND_RETRY_INTERVAL).await;
+            let Some(set) = weak_set.upgrade() else {
+                return;
+            };
+            set.retry_failed_binds().await;
+        }
+    });
+
     Ok(App {
         set,
         writer,
@@ -460,6 +479,7 @@ pub async fn build_with_enrollment(
         api: control_api.task,
         cluster: control_api.cluster,
         backup: control_api.backup,
+        bind_retry,
     })
 }
 

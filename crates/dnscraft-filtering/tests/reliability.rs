@@ -373,33 +373,31 @@ async fn failing_rounds_retry_with_backoff_before_the_interval() {
             .filter(|r| r.path == "/services.json")
             .count()
     };
-    let settle = |n: usize| async move {
-        for _ in 0..800 {
+    // Moves the clock in small steps until round `n` has started. One big jump
+    // would race the scheduler: a delay computed after the jump counts from the
+    // new time and never elapses.
+    let clock = &clock;
+    let round_within = |n: usize, minutes: u64| async move {
+        for _ in 0..minutes {
             if fetches() >= n {
-                break;
+                return;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            clock.advance(Duration::from_secs(60));
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        // The next delay is computed after the round finishes; let it settle
-        // before the test moves the clock again.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        // At-least: a late scheduler wake can add an extra fetch; the property
-        // under test is that failed rounds retry before the full interval.
         assert!(
             fetches() >= n,
-            "expected at least {n} update rounds, got {}",
+            "expected at least {n} update rounds within {minutes} min, got {}",
             fetches()
         );
     };
     // Regular round after one interval (jitter is at most 10 %).
     clock.advance(Duration::from_secs(4000));
-    settle(1).await;
-    // A failed round retries after 5 min, far earlier than the 1 h interval.
-    clock.advance(Duration::from_secs(360));
-    settle(2).await;
-    // The second consecutive failure doubles the retry delay to 10 min.
-    clock.advance(Duration::from_secs(720));
-    settle(3).await;
+    round_within(1, 50).await;
+    // Failed rounds retry after 5, then 10 min; 50 min stays below the
+    // shortest regular interval (54 min).
+    round_within(2, 50).await;
+    round_within(3, 50).await;
 }
 
 // ---- 6. update_now ------------------------------------------------------------

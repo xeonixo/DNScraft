@@ -17,7 +17,10 @@ async function login(page) {
 	await page.goto(`${BASE}/login`);
 	await page.getByLabel(/username|benutzername/i).fill('admin');
 	await page.getByLabel(/password|passwort/i).fill('any');
-	await page.locator('form').getByRole('button', { name: /sign in|anmelden/i }).click();
+	await page
+		.locator('form')
+		.getByRole('button', { name: /sign in|anmelden/i })
+		.click();
 	await page.waitForURL(`${BASE}/dashboard`);
 	await page.getByRole('heading', { level: 1 }).waitFor();
 }

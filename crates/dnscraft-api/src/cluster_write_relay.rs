@@ -80,7 +80,7 @@ pub(crate) async fn relay_config_write_if_sub_node(
 
     let master_reachable = state
         .cluster_status()
-        .and_then(|handle| handle.cluster_status())
+        .and_then(|handle| handle.status())
         .is_some_and(|status| status.master_reachable);
 
     if master_reachable {

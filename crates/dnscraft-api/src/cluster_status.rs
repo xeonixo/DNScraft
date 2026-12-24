@@ -65,12 +65,6 @@ impl ClusterStatus {
     }
 }
 
-/// Live source of [`ClusterStatus`] for `GET /api/v1/status`.
-pub trait ClusterStatusProvider: Send + Sync {
-    /// The current cluster status, or `None` when this node is standalone.
-    fn cluster_status(&self) -> Option<ClusterStatus>;
-}
-
 /// Shared mutable [`ClusterStatus`] updated by the cluster runtime.
 ///
 /// Attach it to [`AppState::with_cluster_status`](crate::AppState::with_cluster_status)
@@ -113,12 +107,6 @@ impl ClusterStatusHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-    }
-}
-
-impl ClusterStatusProvider for ClusterStatusHandle {
-    fn cluster_status(&self) -> Option<ClusterStatus> {
-        self.status()
     }
 }
 

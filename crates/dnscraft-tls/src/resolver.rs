@@ -109,11 +109,6 @@ impl CertResolver {
         store.save(chain_pem, key_pem, &meta)?;
         self.install(chain_pem, key_pem)
     }
-
-    /// Installs a certificate previously loaded from the store.
-    pub fn install_loaded(&self, loaded: &crate::store::LoadedCert) -> Result<(), TlsError> {
-        self.install(&loaded.chain_pem, loaded.key.as_bytes())
-    }
 }
 
 impl ResolvesServerCert for CertResolver {

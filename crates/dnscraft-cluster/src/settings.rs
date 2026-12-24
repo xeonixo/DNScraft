@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::compress::DEFAULT_LEVEL;
-use crate::config::{DEFAULT_CLUSTER_PORT, ListenConfig};
+use crate::config::DEFAULT_CLUSTER_PORT;
 use crate::error::ClusterError;
 use crate::rpc::{DEFAULT_CONNECT_PATH_PREFIXES, DEFAULT_RPC_METHODS};
 use crate::transport::{
@@ -263,17 +263,6 @@ impl ClusterSettings {
             protocol_version,
         });
         self
-    }
-
-    /// Effective listen from settings override or bootstrap.
-    pub fn effective_listen(&self, bootstrap: Option<&ListenConfig>) -> Option<ListenOverride> {
-        if let Some(listen) = &self.listen {
-            return Some(listen.clone());
-        }
-        bootstrap.map(|l| ListenOverride {
-            bind: l.bind.to_string(),
-            port: l.port,
-        })
     }
 }
 

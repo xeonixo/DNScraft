@@ -64,7 +64,7 @@ pub use cluster::{
     StateAuthApplier, StateRuntimeApplier, SyncedConfigApplier, backfill_logs,
     node_scoped_snapshot, node_scoped_views,
 };
-pub use cluster_status::{ClusterStatus, ClusterStatusHandle, ClusterStatusProvider};
+pub use cluster_status::{ClusterStatus, ClusterStatusHandle};
 pub use config::{
     AuthConfig, ControlApiConfig, DEFAULT_API_TOKEN_MAX_TTL, DEFAULT_AUTH_PER_SECOND, DEFAULT_BIND,
     DEFAULT_BURST_FACTOR, DEFAULT_LOCAL_LOGIN_LOCK_WINDOW, DEFAULT_LOCAL_LOGIN_MAX_ATTEMPTS,

@@ -124,16 +124,6 @@ pub fn ensure_method(method: &str, allowlist: &[String]) -> Result<(), ClusterEr
     Ok(())
 }
 
-/// Returns true when capabilities include reverse RPC.
-pub fn wants_reverse_rpc(capabilities: &[String]) -> bool {
-    capabilities.iter().any(|c| c == CAP_REVERSE_RPC)
-}
-
-/// Returns true when capabilities include reverse CONNECT.
-pub fn wants_reverse_connect(capabilities: &[String]) -> bool {
-    capabilities.iter().any(|c| c == CAP_REVERSE_CONNECT)
-}
-
 /// Default path prefixes allowed for loopback CONNECT proxy (read-only GETs).
 pub const DEFAULT_CONNECT_PATH_PREFIXES: &[&str] = &["/api/v1/status", "/api/v1/readyz", "/readyz"];
 

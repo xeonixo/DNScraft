@@ -296,7 +296,7 @@ fn push_filter_alerts(state: &AppState, items: &mut Vec<Value>) {
 async fn push_cluster_alerts(state: &AppState, items: &mut Vec<Value>) {
     let cluster = state
         .cluster_status()
-        .and_then(|provider| provider.cluster_status());
+        .and_then(|provider| provider.status());
 
     if let Some(cluster) = cluster.as_ref() {
         if cluster.role == "sub_node" && !cluster.master_reachable {

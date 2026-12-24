@@ -446,26 +446,6 @@ impl From<ViewRecordConfig> for RecordWire {
     }
 }
 
-impl ViewOverride {
-    /// Presentation text of a single-value override.
-    ///
-    /// A multi-value override returns its first value. Wire encoding of the
-    /// full list goes through the record serde, not this helper.
-    /// [`Self::Addresses`] returns the first A, else the first AAAA.
-    pub fn to_text(&self) -> String {
-        match self {
-            Self::Data(rdata) => rdata.first().map(format_rdata).unwrap_or_default(),
-            Self::NoAnswer => String::new(),
-            Self::Public => PUBLIC_OVERRIDE.to_owned(),
-            Self::Addresses { a, aaaa } => a
-                .first()
-                .map(ToString::to_string)
-                .or_else(|| aaaa.first().map(ToString::to_string))
-                .unwrap_or_default(),
-        }
-    }
-}
-
 impl ViewRecordConfig {
     /// Record data this record has in `view` when the type is unchanged.
     ///

@@ -13,9 +13,6 @@ use crate::error::ClusterError;
 /// Hello capability: peer accepts zstd envelopes.
 pub const CAP_COMPRESS_ZSTD: &str = "compress=zstd";
 
-/// Maximum zstd window size in bytes (RFC 9659 HTTP interoperability).
-#[allow(dead_code)] // documented contract for callers configuring encoders
-pub const MAX_WINDOW_SIZE: u32 = 8 * 1024 * 1024;
 /// Default maximum compressed payload accepted.
 pub const DEFAULT_MAX_COMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 /// Default maximum decompressed payload accepted.
@@ -112,11 +109,6 @@ impl ZstdEnvelope {
             reason: format!("invalid zstd envelope: {error}"),
         })
     }
-}
-
-/// Returns true when `capabilities` advertises [`CAP_COMPRESS_ZSTD`].
-pub fn wants_zstd(capabilities: &[String]) -> bool {
-    capabilities.iter().any(|c| c == CAP_COMPRESS_ZSTD)
 }
 
 /// True when `body` is a JSON object with `"encoding":"zstd"` (envelope shape).

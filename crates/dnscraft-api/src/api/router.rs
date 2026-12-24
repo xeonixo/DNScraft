@@ -448,7 +448,7 @@ async fn status(
     // standalone node omits them entirely (no `cluster` key).
     if let Some(cluster) = state
         .cluster_status()
-        .and_then(|provider| provider.cluster_status())
+        .and_then(|provider| provider.status())
     {
         body.insert("cluster".to_owned(), cluster.to_json());
     }

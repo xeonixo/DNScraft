@@ -28,9 +28,7 @@ mod transport;
 
 pub use ca::{ClusterCa, cert_fingerprint};
 pub use client::{ClusterClient, ClusterStream};
-pub use compress::{
-    CAP_COMPRESS_ZSTD, DEFAULT_LEVEL as ZSTD_DEFAULT_LEVEL, ZstdEnvelope, wants_zstd,
-};
+pub use compress::{CAP_COMPRESS_ZSTD, DEFAULT_LEVEL as ZSTD_DEFAULT_LEVEL, ZstdEnvelope};
 pub use config::{
     BootstrapCompression, BootstrapReverseRpc, BootstrapTransport, ClusterConfig, JoinConfig,
     ListenConfig, LogConfig, OfflineWritesConfig, QuotaConfig, Role, TimingConfig, TlsPaths,
@@ -56,7 +54,6 @@ pub use rpc::{
     RPC_CONFIG_REAPPLY, RPC_NODE_DIAGNOSTICS, RPC_NODE_STATUS, RPC_RUNTIME_EXEC, RpcErrorBody,
     RpcPending, RpcRequest, RpcResponse, SharedRpcPending, connect_host_is_loopback,
     connect_path_allowed, ensure_connect_request, ensure_method, method_allowed, wait_rpc,
-    wants_reverse_connect, wants_reverse_rpc,
 };
 pub use server::{
     AuthSnapshotSource, CloudflareTokenSource, ClusterBroadcast, ClusterColocation, ClusterServer,

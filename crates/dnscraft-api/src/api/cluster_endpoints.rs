@@ -150,10 +150,7 @@ pub(crate) async fn list_nodes(
     let (registered, meta) = store(&state)?.list_nodes_with_meta().await?;
     let meta_of = |id: &str| meta.get(id).cloned().unwrap_or_default();
     let mut nodes: Vec<Value> = Vec::new();
-    if let Some(status) = state
-        .cluster_status()
-        .and_then(|handle| handle.cluster_status())
-    {
+    if let Some(status) = state.cluster_status().and_then(|handle| handle.status()) {
         nodes.push(json!({
             "node_id": status.node_id,
             "role": status.role,
@@ -236,7 +233,7 @@ pub(crate) async fn update_node(
     let known_peer = store.get_node(&node_id).await?.is_some();
     let is_local = state
         .cluster_status()
-        .and_then(|handle| handle.cluster_status())
+        .and_then(|handle| handle.status())
         .is_some_and(|status| status.node_id == node_id);
     if !known_peer && !is_local {
         return Err(ControlApiError::NotFound {

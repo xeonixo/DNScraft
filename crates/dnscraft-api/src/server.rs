@@ -17,7 +17,7 @@ use crate::api::auth::{AuthState, LocalAccountStore, OidcState};
 use crate::api::clients_routes::ClientDirectory;
 use crate::api::filter_routes::ServiceCatalogProvider;
 use crate::api::rate_limit::RateLimiter;
-use crate::cluster_status::ClusterStatusProvider;
+use crate::cluster_status::ClusterStatusHandle;
 use crate::config::{ControlApiConfig, RateLimitConfig, is_internal_bind};
 use crate::config_apply::ConfigService;
 use crate::error::ControlApiError;
@@ -65,7 +65,7 @@ pub struct AppState {
     db: Option<Db>,
     query_log: Option<Arc<QueryLog>>,
     cluster_store: Option<Arc<ClusterStore>>,
-    cluster_status: Option<Arc<dyn ClusterStatusProvider>>,
+    cluster_status: Option<Arc<ClusterStatusHandle>>,
     cluster_broadcast: Arc<Mutex<Option<ClusterBroadcast>>>,
     /// Sub-node mTLS client used to uplink UniFi directories to the master.
     cluster_uplink: Arc<Mutex<Option<Arc<ClusterClient>>>>,
@@ -367,13 +367,13 @@ impl AppState {
     ///
     /// A standalone node leaves this unset, so the six cluster fields are
     /// omitted entirely.
-    pub fn with_cluster_status(mut self, status: Arc<dyn ClusterStatusProvider>) -> Self {
+    pub fn with_cluster_status(mut self, status: Arc<ClusterStatusHandle>) -> Self {
         self.cluster_status = Some(status);
         self
     }
 
     /// The configured cluster status source, if any.
-    pub(crate) fn cluster_status(&self) -> Option<&Arc<dyn ClusterStatusProvider>> {
+    pub(crate) fn cluster_status(&self) -> Option<&Arc<ClusterStatusHandle>> {
         self.cluster_status.as_ref()
     }
 
@@ -418,11 +418,6 @@ impl AppState {
     /// The cluster runtime attaches this after starting the master listener so
     /// the runtime-command endpoints can push to connected sub-nodes. A
     /// standalone or sub-node runtime leaves it unset and the push is a no-op.
-    pub fn with_cluster_broadcast(self, broadcast: ClusterBroadcast) -> Self {
-        self.attach_cluster_broadcast(broadcast);
-        self
-    }
-
     /// Attaches the broadcast handle on the shared state (interior mutability).
     pub(crate) fn attach_cluster_broadcast(&self, broadcast: ClusterBroadcast) {
         if let Some(inner) = self.mcp_backend.as_ref() {

@@ -409,16 +409,6 @@ impl TlsEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
     }
 
-    /// Certificate names and renew window, for a cluster sub-node that
-    /// requests its certificate from the master.
-    pub async fn cert_request_params(&self) -> (Vec<String>, Duration) {
-        let cfg = self.inner.config.read().await;
-        (
-            crate::default_identifiers(&cfg.public_domain).to_vec(),
-            cfg.renew_before,
-        )
-    }
-
     /// Validates `config`, swaps it in, and updates background flags.
     ///
     /// A change of `public_domain` triggers a renewal when ACME is enabled.

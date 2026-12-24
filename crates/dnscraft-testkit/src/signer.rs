@@ -43,8 +43,12 @@ pub enum SigAlgorithm {
     /// ECDSA P-256 with SHA-256 (algorithm 13), the default.
     #[default]
     EcdsaP256Sha256,
+    /// ECDSA P-384 with SHA-384 (algorithm 14).
+    EcdsaP384Sha384,
     /// RSA with SHA-256 (algorithm 8), 2048-bit embedded test key.
     RsaSha256,
+    /// RSA with SHA-512 (algorithm 10), 2048-bit embedded test key.
+    RsaSha512,
     /// Ed25519 (algorithm 15).
     Ed25519,
 }
@@ -54,7 +58,9 @@ impl SigAlgorithm {
     pub fn number(self) -> u8 {
         match self {
             Self::EcdsaP256Sha256 => 13,
+            Self::EcdsaP384Sha384 => 14,
             Self::RsaSha256 => 8,
+            Self::RsaSha512 => 10,
             Self::Ed25519 => 15,
         }
     }
@@ -62,7 +68,9 @@ impl SigAlgorithm {
     fn hickory(self) -> Algorithm {
         match self {
             Self::EcdsaP256Sha256 => Algorithm::ECDSAP256SHA256,
+            Self::EcdsaP384Sha384 => Algorithm::ECDSAP384SHA384,
             Self::RsaSha256 => Algorithm::RSASHA256,
+            Self::RsaSha512 => Algorithm::RSASHA512,
             Self::Ed25519 => Algorithm::ED25519,
         }
     }
@@ -100,20 +108,17 @@ impl ZoneKey {
 
     fn build(algorithm: SigAlgorithm, rsa_der: &'static [u8]) -> Result<Self, TestkitError> {
         let key: Box<dyn SigningKey> = match algorithm {
-            SigAlgorithm::EcdsaP256Sha256 => {
-                let der = EcdsaSigningKey::generate_pkcs8(Algorithm::ECDSAP256SHA256)
-                    .map_err(signing_error)?;
-                Box::new(
-                    EcdsaSigningKey::from_pkcs8(&der, Algorithm::ECDSAP256SHA256)
-                        .map_err(signing_error)?,
-                )
+            SigAlgorithm::EcdsaP256Sha256 | SigAlgorithm::EcdsaP384Sha384 => {
+                let alg = algorithm.hickory();
+                let der = EcdsaSigningKey::generate_pkcs8(alg).map_err(signing_error)?;
+                Box::new(EcdsaSigningKey::from_pkcs8(&der, alg).map_err(signing_error)?)
             }
             SigAlgorithm::Ed25519 => {
                 let der = Ed25519SigningKey::generate_pkcs8().map_err(signing_error)?;
                 Box::new(Ed25519SigningKey::from_pkcs8(&der).map_err(signing_error)?)
             }
-            SigAlgorithm::RsaSha256 => Box::new(
-                RsaSigningKey::from_pkcs8(&PrivatePkcs8KeyDer::from(rsa_der), Algorithm::RSASHA256)
+            SigAlgorithm::RsaSha256 | SigAlgorithm::RsaSha512 => Box::new(
+                RsaSigningKey::from_pkcs8(&PrivatePkcs8KeyDer::from(rsa_der), algorithm.hickory())
                     .map_err(signing_error)?,
             ),
         };

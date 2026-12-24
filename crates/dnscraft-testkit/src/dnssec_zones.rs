@@ -120,6 +120,8 @@ pub struct DnssecScenario {
     algorithm: SigAlgorithm,
     now: u32,
     validity: Option<(u32, u32)>,
+    nsec3_iterations: u16,
+    mixed_case: bool,
 }
 
 impl DnssecScenario {
@@ -130,6 +132,8 @@ impl DnssecScenario {
             algorithm: SigAlgorithm::default(),
             now: unix_now(),
             validity: None,
+            nsec3_iterations: 0,
+            mixed_case: false,
         }
     }
 
@@ -154,6 +158,22 @@ impl DnssecScenario {
     /// Overrides inception and expiration of every zone except `bogus-expired.test.`.
     pub fn with_validity(mut self, inception: u32, expiration: u32) -> Self {
         self.validity = Some((inception, expiration));
+        self
+    }
+
+    /// NSEC3 iterations for the `Nsec3` and `Nsec3OptOut` child zones
+    /// (default 0). Values above the validator's cap exercise the RFC 9276
+    /// downgrade to Insecure.
+    pub fn with_nsec3_iterations(mut self, iterations: u16) -> Self {
+        self.nsec3_iterations = iterations;
+        self
+    }
+
+    /// Adds a mixed-case owner (`MiXeD.<zone>`) with an A record to the
+    /// `Secure` and `Nsec3` child zones, to exercise canonical-form
+    /// validation (RFC 4034 section 6.2). Default off.
+    pub fn with_mixed_case(mut self, mixed_case: bool) -> Self {
+        self.mixed_case = mixed_case;
         self
     }
 
@@ -199,6 +219,9 @@ pub fn signed_servers(
             .with_a(&format!("www.{origin}"), variant.www_addr())?;
         if matches!(variant, ChildVariant::Secure | ChildVariant::Nsec3) {
             zone = zone.with_a(&format!("*.wild.{origin}"), Ipv4Addr::new(192, 0, 2, 99))?;
+            if scenario.mixed_case {
+                zone = zone.with_a(&format!("MiXeD.{origin}"), Ipv4Addr::new(192, 0, 2, 77))?;
+            }
         }
         if *variant == ChildVariant::Nsec3OptOut {
             let cut = format!("unsigned.{origin}");
@@ -226,8 +249,8 @@ pub fn signed_servers(
                 _ => scenario.options(DenialMode::Nsec),
             };
             options.denial = match variant {
-                ChildVariant::Nsec3 => nsec3(false),
-                ChildVariant::Nsec3OptOut => nsec3(true),
+                ChildVariant::Nsec3 => nsec3(false, scenario.nsec3_iterations),
+                ChildVariant::Nsec3OptOut => nsec3(true, scenario.nsec3_iterations),
                 _ => DenialMode::Nsec,
             };
             if *variant == ChildVariant::BogusSig {
@@ -262,10 +285,10 @@ pub fn signed_servers(
     Ok((all, anchor))
 }
 
-fn nsec3(opt_out: bool) -> DenialMode {
+fn nsec3(opt_out: bool, iterations: u16) -> DenialMode {
     DenialMode::Nsec3 {
         salt: NSEC3_SALT.to_vec(),
-        iterations: 0,
+        iterations,
         opt_out,
     }
 }

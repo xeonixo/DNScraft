@@ -63,19 +63,19 @@ pub enum TlsError {
         name: String,
     },
     /// ACME account create or load failed.
-    #[error("ACME account error: {message}")]
+    #[error("ACME account: {message}")]
     AcmeAccount {
         /// Detail for logs.
         message: String,
     },
     /// ACME new-order or finalize failed.
-    #[error("ACME order error: {message}")]
+    #[error("ACME order: {message}")]
     AcmeOrder {
         /// Detail for logs.
         message: String,
     },
     /// DNS-01 challenge ready/validation failed.
-    #[error("ACME challenge error: {message}")]
+    #[error("ACME challenge: {message}")]
     AcmeChallenge {
         /// Detail for logs.
         message: String,
@@ -92,7 +92,7 @@ pub enum TlsError {
     #[error("ACME DNS-01 propagation timed out")]
     AcmePropagation,
     /// Cloudflare API non-success (including 401/403/429).
-    #[error("Cloudflare API error: {message}")]
+    #[error("Cloudflare API: {message}")]
     CloudflareHttp {
         /// Detail for logs (must not include the API token).
         message: String,
@@ -131,13 +131,13 @@ pub enum TlsError {
         mode: u32,
     },
     /// Public IP echo failed or was unparseable.
-    #[error("DynDNS echo failed: {message}")]
+    #[error("DynDNS echo: {message}")]
     DyndnsEcho {
         /// Detail for logs.
         message: String,
     },
     /// A/AAAA upsert failed (node, wildcard, or apex).
-    #[error("DynDNS update failed: {message}")]
+    #[error("DynDNS update: {message}")]
     DyndnsUpdate {
         /// Detail for logs.
         message: String,
@@ -161,7 +161,7 @@ pub enum TlsError {
     #[error("certificate has been revoked")]
     CertRevoked,
     /// Forced certificate key rotation failed.
-    #[error("certificate key rotation failed: {message}")]
+    #[error("certificate key rotation: {message}")]
     CertRotateFailed {
         /// Detail for logs.
         message: String,
@@ -170,7 +170,7 @@ pub enum TlsError {
     #[error("no certificate is stored")]
     CertAbsent,
     /// External Account Binding is missing or rejected by the CA.
-    #[error("ACME external account binding error: {message}")]
+    #[error("ACME external account binding: {message}")]
     AcmeAccountEab {
         /// Detail for logs (no HMAC material).
         message: String,
@@ -182,7 +182,7 @@ pub enum TlsError {
         message: String,
     },
     /// ACME account key rollover failed or is unsupported by the CA.
-    #[error("ACME account key rollover failed: {message}")]
+    #[error("ACME account key rollover: {message}")]
     AcmeAccountRollover {
         /// Detail for logs.
         message: String,
@@ -194,7 +194,7 @@ pub enum TlsError {
         message: String,
     },
     /// Preflight / dry-run found one or more failing checks.
-    #[error("ACME preflight failed: {message}")]
+    #[error("ACME preflight: {message}")]
     AcmePreflightFailed {
         /// Failed check names.
         message: String,
@@ -206,13 +206,13 @@ pub enum TlsError {
         message: String,
     },
     /// DNS provider credentials are missing or unusable.
-    #[error("DNS provider auth error: {message}")]
+    #[error("DNS provider auth: {message}")]
     DnsProviderAuth {
         /// Detail for logs (never the token).
         message: String,
     },
     /// No configured DNS zone matches the record name.
-    #[error("DNS provider zone error: {message}")]
+    #[error("DNS provider zone: {message}")]
     DnsProviderZone {
         /// Detail for logs.
         message: String,
@@ -224,7 +224,7 @@ pub enum TlsError {
         message: String,
     },
     /// IPv6 stable-identifier / interface discovery failed.
-    #[error("DynDNS IPv6 error: {message}")]
+    #[error("DynDNS IPv6: {message}")]
     DyndnsIpv6 {
         /// Detail for logs.
         message: String,
@@ -233,7 +233,7 @@ pub enum TlsError {
     #[error("certificate fingerprint does not match trust pin")]
     PinMismatch,
     /// Webhook notification delivery failed.
-    #[error("notification delivery failed: {message}")]
+    #[error("notification delivery: {message}")]
     NotifyFailed {
         /// Detail for logs.
         message: String,

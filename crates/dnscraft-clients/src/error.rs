@@ -44,13 +44,13 @@ pub enum ClientsError {
         message: String,
     },
     /// Other TLS handshake failures (protocol, alert, …).
-    #[error("gateway TLS handshake failed: {message}")]
+    #[error("gateway TLS handshake: {message}")]
     TlsHandshake {
         /// Detail for logs.
         message: String,
     },
     /// TCP connect or DNS resolution of the gateway hostname failed.
-    #[error("gateway connect failed: {message}")]
+    #[error("gateway connect: {message}")]
     Connect {
         /// Detail for logs.
         message: String,
@@ -64,7 +64,7 @@ pub enum ClientsError {
         message: String,
     },
     /// Response body unusable (truncated, oversize, fatal JSON parse).
-    #[error("gateway HTTP body error: {message}")]
+    #[error("gateway HTTP body: {message}")]
     HttpBody {
         /// Detail for logs.
         message: String,

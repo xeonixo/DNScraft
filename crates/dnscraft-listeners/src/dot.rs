@@ -184,14 +184,12 @@ fn handle_accept<H>(
     tokio::spawn(async move {
         let _conn_permit = conn_permit;
         let source = peer.ip().to_canonical();
-        let exposure = shared.listener.exposure;
         let handshake_timeout = shared.limits.tls_handshake_timeout;
 
         let accepted = accept_encrypted(
             stream,
             AcceptEncrypted {
                 config: tls_config,
-                exposure,
                 gate: sni_gate.as_ref(),
                 certs: certs.as_ref(),
                 admission: shared.admission.as_ref(),

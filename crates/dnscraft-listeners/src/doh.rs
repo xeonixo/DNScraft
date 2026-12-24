@@ -300,7 +300,6 @@ fn handle_accept<H>(
         let _conn_permit = conn_permit;
         let source = peer.ip().to_canonical();
         let handshake_timeout = shared.limits.tls_handshake_timeout;
-        let exposure = shared.listener.exposure;
 
         if !certs.has_cert() {
             TlsStats::bump(&tls_stats.no_cert);
@@ -325,12 +324,7 @@ fn handle_accept<H>(
                     TlsStats::bump(&tls_stats.handshake_fail);
                 }
                 {
-                    apply_tls_handshake_strike(
-                        &shared.admission,
-                        exposure,
-                        peer.ip(),
-                        shared.clock.now(),
-                    );
+                    apply_tls_handshake_strike(&shared.admission, peer.ip(), shared.clock.now());
                 }
                 release_per_source(&shared.per_source, source);
                 DohStats::bump(&shared.stats.closed);
@@ -488,11 +482,10 @@ impl ConnActivity {
 
 /// Whether a QUIC connection attempt must be answered with a Retry (address validation).
 ///
-/// Only unvalidated sources on a public listener, where a spoofed source could otherwise hold
+/// Only unvalidated public sources, where a spoofed source could otherwise hold
 /// connection permits or trigger handshake strikes against a victim address.
 pub(crate) fn needs_address_validation(
     admission: &Admission,
-    exposure: Exposure,
     source: IpAddr,
     validated: bool,
 ) -> bool {
@@ -500,7 +493,7 @@ pub(crate) fn needs_address_validation(
         return false;
     }
     let class = admission.classify(source);
-    public_client_id_required(exposure, class)
+    public_client_id_required(class)
 }
 
 /// Decrements (and prunes at zero) the per-source connection counter.
@@ -964,10 +957,9 @@ pub(crate) fn resolve_path_client_id<H: ?Sized>(
     peer: IpAddr,
     path: &DohPath,
 ) -> Result<ClientIdState, StatusCode> {
-    let exposure = shared.listener.exposure;
     let class = { shared.admission.classify(peer) };
-    // Private source on a public listener → local path rules.
-    let effective = if public_client_id_required(exposure, class) {
+    // The source decides, not the listener: private → local path rules.
+    let effective = if public_client_id_required(class) {
         Exposure::Public
     } else {
         Exposure::Local

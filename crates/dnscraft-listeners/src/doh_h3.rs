@@ -298,7 +298,6 @@ where
     // permits or cause handshake strikes.
     if needs_address_validation(
         &shared.doh.admission,
-        shared.doh.listener.exposure,
         source,
         incoming.remote_address_validated(),
     ) {
@@ -350,12 +349,11 @@ where
     tokio::spawn(async move {
         let _conn_permit = conn_permit;
         let handshake_timeout = shared.doh.limits.tls_handshake_timeout;
-        let exposure = shared.doh.listener.exposure;
         let connecting = match incoming.accept() {
             Ok(c) => c,
             Err(_) => {
                 TlsStats::bump(&shared.tls_stats.handshake_fail);
-                strike_handshake(&shared, exposure, source);
+                strike_handshake(&shared, source);
                 release_per_source(&shared.doh.per_source, source);
                 DohStats::bump(&shared.doh.stats.closed);
                 return;
@@ -369,7 +367,7 @@ where
                 Ok(c) => c,
                 Err(_) => {
                     TlsStats::bump(&shared.tls_stats.handshake_fail);
-                    strike_handshake(&shared, exposure, source);
+                    strike_handshake(&shared, source);
                     release_per_source(&shared.doh.per_source, source);
                     DohStats::bump(&shared.doh.stats.closed);
                     return;
@@ -377,7 +375,7 @@ where
             },
             () = wait_until(shared.doh.clock.as_ref(), deadline, &wake) => {
                 TlsStats::bump(&shared.tls_stats.handshake_timeouts);
-                strike_handshake(&shared, exposure, source);
+                strike_handshake(&shared, source);
                 release_per_source(&shared.doh.per_source, source);
                 DohStats::bump(&shared.doh.stats.closed);
                 return;
@@ -408,17 +406,8 @@ where
     });
 }
 
-fn strike_handshake<H: ?Sized>(
-    shared: &DohH3Shared<H>,
-    exposure: crate::config::Exposure,
-    source: IpAddr,
-) {
-    apply_tls_handshake_strike(
-        &shared.doh.admission,
-        exposure,
-        source,
-        shared.doh.clock.now(),
-    );
+fn strike_handshake<H: ?Sized>(shared: &DohH3Shared<H>, source: IpAddr) {
+    apply_tls_handshake_strike(&shared.doh.admission, source, shared.doh.clock.now());
 }
 
 fn peer_cert_der(conn: &quinn::Connection) -> Option<Vec<u8>> {

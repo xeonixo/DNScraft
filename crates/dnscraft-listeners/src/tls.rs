@@ -27,7 +27,7 @@ use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 use crate::admission::{Admission, ClientIdState, public_client_id_required};
 use crate::bans::StrikeReason;
 use crate::clock::{Clock, add_duration, wait_until};
-use crate::config::{Exposure, Protocol, TlsPolicy};
+use crate::config::{Protocol, TlsPolicy};
 use crate::error::ListenersError;
 
 /// ALPN for DNS over TLS (RFC 7858).
@@ -219,15 +219,10 @@ pub fn apply_sni_strike(
     }
 }
 
-/// Strike a public source on a public listener for a failed / timed-out handshake.
-pub fn apply_tls_handshake_strike(
-    admission: &Admission,
-    exposure: Exposure,
-    peer: IpAddr,
-    now: SystemTime,
-) {
+/// Strike a public source for a failed / timed-out handshake.
+pub fn apply_tls_handshake_strike(admission: &Admission, peer: IpAddr, now: SystemTime) {
     let class = admission.classify(peer);
-    if public_client_id_required(exposure, class) {
+    if public_client_id_required(class) {
         admission.strike(peer, StrikeReason::TlsHandshake, now);
     }
 }
@@ -543,8 +538,6 @@ pub struct AcceptedTls<IO> {
 pub struct AcceptEncrypted<'a> {
     /// rustls server config (TCP family; ALPN already set).
     pub config: Arc<ServerConfig>,
-    /// Local vs public SNI rules.
-    pub exposure: Exposure,
     /// Domain / reserved / registry for SNI parsing.
     pub gate: &'a SniGate,
     /// Hot-reloadable cert store (`has_cert` checked before handshake).
@@ -563,10 +556,9 @@ pub struct AcceptEncrypted<'a> {
 
 /// Accepts TLS with SNI admission, optional strike, and a single handshake deadline.
 ///
-/// Prefer this over raw [`TlsAcceptor`] on public listeners so strikes are
-/// recorded with the peer IP. The public SNI gate applies only when both
-/// exposure and source class are Public; private sources on a public listener
-/// use local rules (id optional).
+/// Prefer this over raw [`TlsAcceptor`] so strikes are recorded with the peer
+/// IP. The SNI gate applies to every public source, whatever the listener's
+/// exposure; private sources use local rules (id optional).
 pub async fn accept_encrypted<IO>(
     stream: IO,
     params: AcceptEncrypted<'_>,
@@ -576,7 +568,6 @@ where
 {
     let AcceptEncrypted {
         config,
-        exposure,
         gate,
         certs,
         admission,
@@ -597,7 +588,7 @@ where
     {
         Ok(s) => s,
         Err(e) => {
-            record_handshake_failure(admission, exposure, peer, clock, stats, &e);
+            record_handshake_failure(admission, peer, clock, stats, &e);
             return Err(e);
         }
     };
@@ -610,7 +601,7 @@ where
     let sni_owned = start.client_hello().server_name().map(str::to_owned);
     let sni = sni_owned.as_deref();
     let source_class = { admission.classify(peer) };
-    let client_id = if public_client_id_required(exposure, source_class) {
+    let client_id = if public_client_id_required(source_class) {
         match inspect_public_sni(sni, gate) {
             PublicSniOutcome::Accept { client_id } => ClientIdState::Registered(client_id),
             outcome @ PublicSniOutcome::Reject { .. } => {
@@ -624,14 +615,14 @@ where
             }
         }
     } else {
-        // Local listener, or private source on a public listener.
+        // Private source.
         client_id_state_local(sni, gate)
     };
 
     let stream = match handshake_until(start.into_stream(config), clock, deadline).await {
         Ok(s) => s,
         Err(e) => {
-            record_handshake_failure(admission, exposure, peer, clock, stats, &e);
+            record_handshake_failure(admission, peer, clock, stats, &e);
             return Err(e);
         }
     };
@@ -641,7 +632,6 @@ where
 
 fn record_handshake_failure(
     admission: &Admission,
-    exposure: Exposure,
     peer: IpAddr,
     clock: &dyn Clock,
     stats: &TlsStats,
@@ -652,7 +642,7 @@ fn record_handshake_failure(
     } else {
         TlsStats::bump(&stats.handshake_fail);
     }
-    apply_tls_handshake_strike(admission, exposure, peer, clock.now());
+    apply_tls_handshake_strike(admission, peer, clock.now());
 }
 
 /// Convenience: [`TlsAcceptor`] from a server config (local / already gated).

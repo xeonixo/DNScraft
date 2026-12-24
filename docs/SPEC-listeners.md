@@ -87,14 +87,17 @@ Every query is admitted before policy sees it:
    limits, and ban strikes use the effective IP.
 2. **Do53 from a public source** (any listener): dropped silently (UDP) / connection closed (TCP);
    counted as `listeners.admission.public_do53`. Never answered (SPEC.md "Internet exposure").
-3. **Public listener, public source:** requires a registered Client ID.
+3. **Public source on an encrypted listener:** requires a registered Client ID, whatever the
+   listener's `exposure` is. A `local` listener whose port becomes reachable from outside (port
+   forward, global IPv6 without a firewall rule) is therefore not an open resolver. Home devices that
+   use a global IPv6 source address count as public here: give them the ULA address or a Client ID.
    - DoT / DoQ: Client ID from SNI `<id>.dns.<domain>` via `tls::accept_public_sni`; unknown or missing →
      the TLS handshake is rejected (ban strike). `SniKind::NodeHostname` / `Apex` → rejected without a
      strike.
    - DoH: path `/dns-query/<id>`; unknown id → `404` (ban strike); any other path → `404` (no strike);
      the web UI/API is never routed on a public listener.
-4. **Private source on a local listener:** Client ID optional (DoT SNI / DoH path may carry one; an
-   unknown id on a local listener is ignored, not rejected).
+4. **Private source on any listener:** Client ID optional (DoT SNI / DoH path may carry one; an
+   unknown id from a private source is ignored, not rejected).
 5. **Rate limit:** token bucket per source IP (all sources, private included — SPEC.md "Per-client rate
    limit") and per Client ID for public sources. Over limit → UDP: drop; TCP/DoT/DoQ: `REFUSED`;
    DoH: `429`. Defaults in the configuration excerpt.

@@ -197,14 +197,6 @@ fn admission_matrix() {
         assert_eq!(adm.check(&l, priv_ip, &reg, now), AdmitDecision::Admit);
     }
 
-    // Encrypted local + public: Client ID not required (not a public listener)
-    for proto in [Protocol::Dot, Protocol::Doh, Protocol::Doq] {
-        let l = listener(proto, Exposure::Local);
-        assert_eq!(adm.check(&l, pub_ip, &abs, now), AdmitDecision::Admit);
-        assert_eq!(adm.check(&l, pub_ip, &unk, now), AdmitDecision::Admit);
-        assert_eq!(adm.check(&l, pub_ip, &reg, now), AdmitDecision::Admit);
-    }
-
     // Encrypted public + private: Client ID optional
     for proto in [Protocol::Dot, Protocol::Doh, Protocol::Doq] {
         let l = listener(proto, Exposure::Public);
@@ -213,9 +205,13 @@ fn admission_matrix() {
         assert_eq!(adm.check(&l, priv_ip, &reg, now), AdmitDecision::Admit);
     }
 
-    // Encrypted public + public: registered only
-    for proto in [Protocol::Dot, Protocol::Doh, Protocol::Doq] {
-        let l = listener(proto, Exposure::Public);
+    // Encrypted + public source: registered only, on local listeners too
+    // (never an open resolver, SPEC.md "Internet exposure").
+    for (proto, exposure) in [Protocol::Dot, Protocol::Doh, Protocol::Doq]
+        .into_iter()
+        .flat_map(|p| [(p, Exposure::Local), (p, Exposure::Public)])
+    {
+        let l = listener(proto, exposure);
         assert_eq!(
             adm.check(&l, pub_ip, &abs, now),
             AdmitDecision::Refuse {

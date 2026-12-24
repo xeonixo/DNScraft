@@ -14,7 +14,7 @@ use std::time::SystemTime;
 use dnscraft_policy::ClientId;
 
 use crate::bans::{BanTable, StrikeReason};
-use crate::config::{Exposure, Limits, ListenerConfig, Protocol, PublicConfig, TokenRate};
+use crate::config::{Limits, ListenerConfig, Protocol, PublicConfig, TokenRate};
 use crate::ratelimit::{LruMap, TokenBucket};
 
 /// Number of per-source rate-limit shards (power of two for mask indexing).
@@ -122,10 +122,11 @@ pub enum AdmitDecision {
 
 /// Whether a public Client-ID gate (SNI / DoH path) applies.
 ///
-/// Only `(exposure Public, source Public)` requires a registered id. A private
-/// source on a public listener behaves like local (id optional, unknown ignored).
-pub fn public_client_id_required(exposure: Exposure, class: SourceClass) -> bool {
-    exposure == Exposure::Public && class == SourceClass::Public
+/// Every public source needs a registered id, whatever the listener's exposure:
+/// a `local` listener whose port is reachable from outside must not become an
+/// open resolver. For private sources the id is optional (unknown ignored).
+pub fn public_client_id_required(class: SourceClass) -> bool {
+    class == SourceClass::Public
 }
 
 fn shard_index(key: IpAddr) -> usize {
@@ -352,7 +353,7 @@ impl Admission {
             };
         }
 
-        if public_client_id_required(listener.exposure, class) {
+        if public_client_id_required(class) {
             match client_id {
                 ClientIdState::Registered(_) => {}
                 ClientIdState::Absent | ClientIdState::Unknown => {
@@ -418,6 +419,7 @@ fn drop_or_refuse(proto: Protocol, code: &'static str) -> AdmitDecision {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::config::Exposure;
     use std::sync::Barrier;
     use std::time::Duration;
 

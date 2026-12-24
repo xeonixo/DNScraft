@@ -194,7 +194,6 @@ impl ServerHarness {
                         tcp,
                         AcceptEncrypted {
                             config,
-                            exposure,
                             gate: gate.as_ref(),
                             certs: certs.as_ref(),
                             admission: adm.as_ref(),
@@ -522,7 +521,6 @@ async fn cert_hot_reload_keeps_open_connection() {
             tcp1,
             AcceptEncrypted {
                 config: Arc::clone(&config),
-                exposure: Exposure::Local,
                 gate: gate.as_ref(),
                 certs: certs_c.as_ref(),
                 admission: admission.as_ref(),
@@ -545,7 +543,6 @@ async fn cert_hot_reload_keeps_open_connection() {
             tcp2,
             AcceptEncrypted {
                 config: Arc::clone(&config),
-                exposure: Exposure::Local,
                 gate: gate.as_ref(),
                 certs: certs_c.as_ref(),
                 admission: admission.as_ref(),

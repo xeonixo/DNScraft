@@ -21,7 +21,7 @@ use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use crate::admission::{Admission, AdmitDecision, ClientIdState, public_client_id_required};
 use crate::bans::StrikeReason;
 use crate::clock::{Clock, add_duration, wait_until};
-use crate::config::{Exposure, Limits, ListenerConfig};
+use crate::config::{Limits, ListenerConfig};
 use crate::core::{QueryMeta, error_result_from_wire, handle_wire_with_log};
 use crate::doh::{ConnActivity, needs_address_validation, release_per_source};
 use crate::error::ListenersError;
@@ -258,13 +258,12 @@ where
             incoming.refuse();
             return;
         }
-        public_client_id_required(shared.listener.exposure, shared.admission.classify(source))
+        public_client_id_required(shared.admission.classify(source))
     };
 
     // Unvalidated public source: Retry before taking a permit or any per-source state.
     if needs_address_validation(
         &shared.admission,
-        shared.listener.exposure,
         source,
         incoming.remote_address_validated(),
     ) {
@@ -306,7 +305,6 @@ where
     tokio::spawn(async move {
         let _conn_permit = conn_permit;
         let handshake_timeout = shared.limits.tls_handshake_timeout;
-        let exposure = shared.listener.exposure;
 
         // Per-connection SNI gate: rejecting the ClientHello fails the QUIC
         // handshake instead of completing it and closing the connection later.
@@ -326,7 +324,7 @@ where
         let connecting = match incoming.accept_with(Arc::new(config)) {
             Ok(c) => c,
             Err(_) => {
-                record_handshake_failure(&shared, &resolver, exposure, source);
+                record_handshake_failure(&shared, &resolver, source);
                 return;
             }
         };
@@ -337,13 +335,13 @@ where
             r = connecting => match r {
                 Ok(c) => c,
                 Err(_) => {
-                    record_handshake_failure(&shared, &resolver, exposure, source);
+                    record_handshake_failure(&shared, &resolver, source);
                     return;
                 }
             },
             () = wait_until(shared.clock.as_ref(), deadline, &wake) => {
                 TlsStats::bump(&shared.tls_stats.handshake_timeouts);
-                strike_tls_handshake(&shared, exposure, source);
+                strike_tls_handshake(&shared, source);
                 release_per_source(&shared.per_source, source);
                 DoqStats::bump(&shared.stats.closed);
                 return;
@@ -388,7 +386,6 @@ fn connection_server_config<H: ?Sized>(
 fn record_handshake_failure<H: ?Sized>(
     shared: &DoqShared<H>,
     resolver: &GatedCertResolver,
-    exposure: Exposure,
     source: IpAddr,
 ) {
     match resolver.outcome() {
@@ -402,7 +399,7 @@ fn record_handshake_failure<H: ?Sized>(
         }
         _ => {
             TlsStats::bump(&shared.tls_stats.handshake_fail);
-            strike_tls_handshake(shared, exposure, source);
+            strike_tls_handshake(shared, source);
         }
     }
     release_per_source(&shared.per_source, source);
@@ -427,8 +424,8 @@ fn resolve_sni_client_id<H: ?Sized>(
 
     let class = { shared.admission.classify(peer) };
 
-    if !public_client_id_required(shared.listener.exposure, class) {
-        // Local, or private source on a public listener.
+    if !public_client_id_required(class) {
+        // Private source.
         return Ok(client_id_state_local(sni_ref, shared.sni_gate.as_ref()));
     }
 
@@ -743,6 +740,6 @@ fn strike_framing<H: ?Sized>(shared: &DoqShared<H>, peer: IpAddr) {
     );
 }
 
-fn strike_tls_handshake<H: ?Sized>(shared: &DoqShared<H>, exposure: Exposure, peer: IpAddr) {
-    apply_tls_handshake_strike(&shared.admission, exposure, peer, shared.clock.now());
+fn strike_tls_handshake<H: ?Sized>(shared: &DoqShared<H>, peer: IpAddr) {
+    apply_tls_handshake_strike(&shared.admission, peer, shared.clock.now());
 }

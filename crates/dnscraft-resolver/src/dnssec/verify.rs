@@ -141,6 +141,34 @@ pub fn is_supported_algorithm(alg: u8) -> bool {
     matches!(alg, 8 | 10 | 13 | 14 | 15)
 }
 
+/// Smallest RSA modulus (bits) trusted for validation (RFC 8624 section
+/// 3.3: validators SHOULD NOT accept 1024-bit RSA). Signatures by shorter
+/// keys still verify cryptographically, but a zone whose chain of trust
+/// rests on them is downgraded to Insecure, never Secure (see
+/// [`ValidatedKeys::weak_rsa`](crate::dnssec::ValidatedKeys::weak_rsa)).
+pub const MIN_TRUSTED_RSA_BITS: usize = 2048;
+
+/// Whether `dnskey` is an RSA key (algorithm 8 or 10) whose modulus is at
+/// least 1024 bits (shorter keys fail validation outright) but below
+/// [`MIN_TRUSTED_RSA_BITS`].
+pub fn is_legacy_rsa_key(dnskey: &Record) -> bool {
+    let RData::DNSKEY {
+        algorithm,
+        public_key,
+        ..
+    } = &dnskey.rdata
+    else {
+        return false;
+    };
+    if !matches!(algorithm, 8 | 10) {
+        return false;
+    }
+    match parse_rsa(public_key) {
+        Ok((_, n)) => (1024..MIN_TRUSTED_RSA_BITS).contains(&modulus_bits(n)),
+        Err(_) => false,
+    }
+}
+
 /// RFC 1982 serial arithmetic: `a < b` for 32-bit serials.
 pub fn serial_lt(a: u32, b: u32) -> bool {
     a != b && b.wrapping_sub(a) < 0x8000_0000
@@ -502,6 +530,42 @@ mod tests {
         assert!(parse_rsa(&[1, 3]).is_err());
         assert_eq!(modulus_bits(&[0x00, 0x80]), 8);
         assert_eq!(modulus_bits(&[0x01, 0x00]), 9);
+    }
+
+    #[test]
+    fn legacy_rsa_keys_are_recognised() {
+        let example = Name::from_ascii("example.").unwrap();
+        let key = |algorithm: u8, modulus_bits: usize| {
+            // 0x80 followed by zero bytes: a modulus of exactly `bits` bits.
+            let modulus = if modulus_bits == 0 {
+                Vec::new()
+            } else {
+                vec![0x80]
+                    .into_iter()
+                    .chain(std::iter::repeat_n(0, modulus_bits.div_ceil(8) - 1))
+                    .collect::<Vec<u8>>()
+            };
+            Record {
+                name: example.clone(),
+                class: dnscraft_proto::Class::IN,
+                ttl: 60,
+                rdata: RData::DNSKEY {
+                    flags: 256,
+                    protocol: 3,
+                    algorithm,
+                    public_key: Box::from([vec![1, 3], modulus].concat().as_slice()), // e = 3
+                },
+            }
+        };
+        // 1024- and 1536-bit RSA: weak; 2048-bit: trusted.
+        assert!(is_legacy_rsa_key(&key(8, 1024)));
+        assert!(is_legacy_rsa_key(&key(10, 1536)));
+        assert!(!is_legacy_rsa_key(&key(8, 2048)));
+        // Below 1024 bits or a non-RSA algorithm: not a legacy-RSA case.
+        assert!(!is_legacy_rsa_key(&key(8, 512)));
+        assert!(!is_legacy_rsa_key(&key(13, 1024)));
+        // A malformed key is not treated as weak either.
+        assert!(!is_legacy_rsa_key(&key(8, 0)));
     }
 
     #[test]

@@ -10,8 +10,10 @@
 //! Supported for validation: 8 (RSASHA256), 10 (RSASHA512), 13 (ECDSAP256SHA256),
 //! 14 (ECDSAP384SHA384) and 15 (ED25519). Algorithms 1, 3, 5, 6, 7, 12, 16 and
 //! unknown ones are unsupported: a zone whose DS set offers nothing else is
-//! treated as insecure, never bogus. RSA keys of 1024 to 2047 bits are accepted
-//! through ring's `*_FOR_LEGACY_USE_ONLY` verifiers; shorter keys are rejected.
+//! treated as insecure, never bogus. RSA keys of 1024 to 2047 bits verify
+//! through ring's `*_FOR_LEGACY_USE_ONLY` verifiers, but per RFC 8624
+//! section 3.3 a chain whose keys are that small is downgraded to Insecure
+//! (with EDE 1), not Secure; shorter keys are rejected.
 //!
 //! # DS digest policy
 //!
@@ -38,6 +40,6 @@ pub use chain::{
     validate_dnskey_rrset, validate_dnskey_rrset_budgeted, validate_rrset, validate_rrset_budgeted,
 };
 pub use verify::{
-    RrsetValidation, SIG_INCEPTION_SKEW, VerifyFailure, is_supported_algorithm, serial_lt,
-    signature_max_ttl, validity_window, verify_rrsig, wildcard_source,
+    RrsetValidation, SIG_INCEPTION_SKEW, VerifyFailure, is_legacy_rsa_key, is_supported_algorithm,
+    serial_lt, signature_max_ttl, validity_window, verify_rrsig, wildcard_source,
 };

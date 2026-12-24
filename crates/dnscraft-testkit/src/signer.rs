@@ -5,11 +5,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hickory_proto::dnssec::crypto::{EcdsaSigningKey, Ed25519SigningKey, RsaSigningKey};
+use hickory_proto::dnssec::crypto::{Digest, EcdsaSigningKey, Ed25519SigningKey, RsaSigningKey};
 use hickory_proto::dnssec::rdata::{
     DNSKEY, DNSSECRData, DS, NSEC, NSEC3, NSEC3PARAM, RRSIG, SigInput,
 };
-use hickory_proto::dnssec::{Algorithm, DigestType, Nsec3HashAlgorithm, SigningKey, TBS};
+use hickory_proto::dnssec::{
+    Algorithm, DigestType, DnsSecError, DnsSecResult, Nsec3HashAlgorithm, PublicKeyBuf, SigningKey,
+    TBS,
+};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber};
 use rustls_pki_types::PrivatePkcs8KeyDer;
 
@@ -49,6 +52,11 @@ pub enum SigAlgorithm {
     RsaSha256,
     /// RSA with SHA-512 (algorithm 10), 2048-bit embedded test key.
     RsaSha512,
+    /// RSA with SHA-256 (algorithm 8), 1024-bit embedded test key: below
+    /// the RFC 8624 validator policy floor of 2048 bits. ring refuses to
+    /// sign with such keys, so this uses a small self-contained signer; the
+    /// resolver must downgrade zones signed by it to Insecure, never Secure.
+    RsaSha256Weak,
     /// Ed25519 (algorithm 15).
     Ed25519,
 }
@@ -59,7 +67,7 @@ impl SigAlgorithm {
         match self {
             Self::EcdsaP256Sha256 => 13,
             Self::EcdsaP384Sha384 => 14,
-            Self::RsaSha256 => 8,
+            Self::RsaSha256 | Self::RsaSha256Weak => 8,
             Self::RsaSha512 => 10,
             Self::Ed25519 => 15,
         }
@@ -69,7 +77,7 @@ impl SigAlgorithm {
         match self {
             Self::EcdsaP256Sha256 => Algorithm::ECDSAP256SHA256,
             Self::EcdsaP384Sha384 => Algorithm::ECDSAP384SHA384,
-            Self::RsaSha256 => Algorithm::RSASHA256,
+            Self::RsaSha256 | Self::RsaSha256Weak => Algorithm::RSASHA256,
             Self::RsaSha512 => Algorithm::RSASHA512,
             Self::Ed25519 => Algorithm::ED25519,
         }
@@ -121,6 +129,7 @@ impl ZoneKey {
                 RsaSigningKey::from_pkcs8(&PrivatePkcs8KeyDer::from(rsa_der), algorithm.hickory())
                     .map_err(signing_error)?,
             ),
+            SigAlgorithm::RsaSha256Weak => Box::new(WeakRsaSigningKey::new()?),
         };
         let public = key.to_public_key().map_err(signing_error)?;
         let dnskey = DNSKEY::from_key(&public);
@@ -176,6 +185,257 @@ impl ZoneKey {
             DNSSEC_TTL,
             RData::DNSSEC(DNSSECRData::DS(self.ds(owner)?)),
         ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1024-bit RSA signing (test-only)
+// ---------------------------------------------------------------------------
+
+/// 1024-bit RSA test modulus (hex, big-endian; test-only, generated with
+/// OpenSSL, not secret). ring will not sign with keys below 2048 bits, so a
+/// weakly-signed zone needs this small signer.
+const WEAK_RSA_N_HEX: &str = "c5a94961b355a46eec14b78b1a6c3fc3ee658666091da5f04ff6276a4eaf28248d1a2ebd283227e554fc1e98bdb0d90e408d113ecfe4afcfe160d865a230b063fb250f2bc00638533f05fefa31eb3c5a73108a6203f5a7a97e5a8c95cd33d65797e2c38012aae5edbaba82c074e8c173d0d5197b5a1ace13b37456220ca0dc4d";
+
+/// Private exponent of the same key.
+const WEAK_RSA_D_HEX: &str = "6e804b53e14bf9974147fbac3a6355ea953610c2ae49f2e0bbf322e9dd7f3273eca63c86e717d311f446d65c117ff2787341e9e83194e96ccfd4b2656f1cc51ec3fbabe5796a870102d588723b5b34e5115e7a8872730148caae9f8a432daa019d1dc7ed7235a2884b4323e4fd322dd742c06cf5de92785b8959034de07f3949";
+
+/// Public exponent of the same key (65537).
+const WEAK_RSA_E: u32 = 65537;
+
+/// RSA word size in u64 limbs of the 1024-bit test key.
+const RSA_LIMBS: usize = 16;
+
+fn bad_hex() -> TestkitError {
+    TestkitError::Signing("bad embedded RSA key".to_string())
+}
+
+/// `[u64; 16]` little-endian limbs from 256 big-endian hex characters.
+fn limbs_from_hex(hex: &str) -> Result<[u64; RSA_LIMBS], TestkitError> {
+    if hex.len() != RSA_LIMBS * 16 {
+        return Err(bad_hex());
+    }
+    let mut out = [0u64; RSA_LIMBS];
+    for (limb, slot) in out.iter_mut().enumerate() {
+        let at = (RSA_LIMBS - 1 - limb) * 16;
+        *slot = u64::from_str_radix(&hex[at..at + 16], 16).map_err(|_| bad_hex())?;
+    }
+    Ok(out)
+}
+
+/// Whether `a >= b` (little-endian limbs).
+fn cmp_ge(a: &[u64; RSA_LIMBS], b: &[u64; RSA_LIMBS]) -> bool {
+    for i in (0..RSA_LIMBS).rev() {
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    true
+}
+
+/// `a - b` (little-endian limbs; caller guarantees `a >= b`).
+fn sub_n(a: &[u64; RSA_LIMBS], b: &[u64; RSA_LIMBS]) -> [u64; RSA_LIMBS] {
+    let mut out = [0u64; RSA_LIMBS];
+    let mut borrow = 0u64;
+    for i in 0..RSA_LIMBS {
+        let (d, b1) = a[i].overflowing_sub(b[i]);
+        let (d2, b2) = d.overflowing_sub(borrow);
+        out[i] = d2;
+        borrow = u64::from(b1 || b2);
+    }
+    out
+}
+
+/// Montgomery multiplication `a * b * R^-1 mod n` with `R = 2^1024`
+/// (CIOS, HAC algorithm 14.36); `n0inv` is `-n^-1 mod 2^64`.
+fn mont_mul(
+    a: &[u64; RSA_LIMBS],
+    b: &[u64; RSA_LIMBS],
+    n: &[u64; RSA_LIMBS],
+    n0inv: u64,
+) -> [u64; RSA_LIMBS] {
+    let mut t = [0u64; RSA_LIMBS + 2];
+    for bi in b {
+        // t += a * b[i]
+        let mut carry = 0u128;
+        for j in 0..RSA_LIMBS {
+            let sum = u128::from(t[j]) + u128::from(a[j]) * u128::from(*bi) + carry;
+            t[j] = sum as u64;
+            carry = sum >> 64;
+        }
+        let sum = u128::from(t[RSA_LIMBS]) + carry;
+        t[RSA_LIMBS] = sum as u64;
+        t[RSA_LIMBS + 1] = (sum >> 64) as u64;
+        // reduce one limb
+        let m = t[0].wrapping_mul(n0inv);
+        let mut carry = (u128::from(t[0]) + u128::from(m) * u128::from(n[0])) >> 64;
+        for j in 1..RSA_LIMBS {
+            let sum = u128::from(t[j]) + u128::from(m) * u128::from(n[j]) + carry;
+            t[j - 1] = sum as u64;
+            carry = sum >> 64;
+        }
+        let sum = u128::from(t[RSA_LIMBS]) + carry;
+        t[RSA_LIMBS - 1] = sum as u64;
+        t[RSA_LIMBS] = t[RSA_LIMBS + 1] + ((sum >> 64) as u64);
+        t[RSA_LIMBS + 1] = 0;
+    }
+    let mut out = [0u64; RSA_LIMBS];
+    out.copy_from_slice(&t[0..RSA_LIMBS]);
+    if t[RSA_LIMBS] != 0 || cmp_ge(&out, n) {
+        out = sub_n(&out, n);
+    }
+    out
+}
+
+/// `-n^-1 mod 2^64` by Newton iteration (`n[0]` is odd).
+fn mont_n0inv(n: &[u64; RSA_LIMBS]) -> u64 {
+    let mut x = 1u64;
+    for _ in 0..6 {
+        x = x.wrapping_mul(2u64.wrapping_sub(n[0].wrapping_mul(x)));
+    }
+    x.wrapping_neg()
+}
+
+/// `R^2 mod n` for `R = 2^1024`, by 2048 modular doublings of 1.
+fn r2_mod_n(n: &[u64; RSA_LIMBS]) -> [u64; RSA_LIMBS] {
+    let mut x = [0u64; RSA_LIMBS];
+    x[0] = 1;
+    for _ in 0..2048 {
+        let mut carry = 0u64;
+        for limb in x.iter_mut() {
+            let (d, c) = limb.overflowing_add(*limb);
+            let (d2, c2) = d.overflowing_add(carry);
+            *limb = d2;
+            carry = u64::from(c || c2);
+        }
+        if carry != 0 || cmp_ge(&x, n) {
+            x = sub_n(&x, n);
+        }
+    }
+    x
+}
+
+/// `m^e mod n` in Montgomery form; `e` is little-endian limbs.
+fn mont_mod_exp(
+    m: &[u64; RSA_LIMBS],
+    e: &[u64],
+    n: &[u64; RSA_LIMBS],
+    n0inv: u64,
+    r2: &[u64; RSA_LIMBS],
+) -> [u64; RSA_LIMBS] {
+    let mut one = [0u64; RSA_LIMBS];
+    one[0] = 1;
+    let m_mont = mont_mul(m, r2, n, n0inv);
+    let mut result = mont_mul(&one, r2, n, n0inv);
+    let mut started = false;
+    for limb in e.iter().rev() {
+        for bit in (0..64).rev() {
+            let set = (limb >> bit) & 1 == 1;
+            if !started {
+                if !set {
+                    continue;
+                }
+                started = true;
+            } else {
+                result = mont_mul(&result, &result, n, n0inv);
+            }
+            if set {
+                result = mont_mul(&result, &m_mont, n, n0inv);
+            }
+        }
+    }
+    mont_mul(&result, &one, n, n0inv)
+}
+
+/// DER DigestInfo prefix for SHA-256 (RSASSA-PKCS1-v1_5).
+const SHA256_DIGEST_INFO: &[u8] = &[
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+    0x00, 0x04, 0x20,
+];
+
+/// The 128-byte RSASSA-PKCS1-v1_5 encoding of `hash` for a 1024-bit modulus.
+fn pkcs1_em(hash: &[u8]) -> Vec<u8> {
+    let ps = 128 - 3 - SHA256_DIGEST_INFO.len() - hash.len();
+    let mut em = vec![0x00, 0x01];
+    em.extend(std::iter::repeat_n(0xff, ps));
+    em.push(0x00);
+    em.extend_from_slice(SHA256_DIGEST_INFO);
+    em.extend_from_slice(hash);
+    em
+}
+
+/// Little-endian limbs of a big-endian byte slice (padded to 16 limbs).
+fn limbs_from_be(bytes: &[u8]) -> [u64; RSA_LIMBS] {
+    let mut out = [0u64; RSA_LIMBS];
+    for (i, chunk) in bytes.rchunks(8).enumerate() {
+        let mut v = 0u64;
+        for &b in chunk {
+            v = (v << 8) | u64::from(b);
+        }
+        out[i] = v;
+    }
+    out
+}
+
+/// The 1024-bit test key as limbs.
+fn weak_rsa_limbs() -> Result<([u64; RSA_LIMBS], [u64; RSA_LIMBS]), TestkitError> {
+    Ok((
+        limbs_from_hex(WEAK_RSA_N_HEX)?,
+        limbs_from_hex(WEAK_RSA_D_HEX)?,
+    ))
+}
+
+/// An RSA-SHA256 signing key with a 1024-bit modulus (RFC 8624 policy: weak).
+///
+/// Signatures are RSASSA-PKCS1-v1_5 over SHA-256, computed with the
+/// Montgomery ladder above; the public key is the RFC 3110 form of the
+/// embedded key. Test-only: a resolver verifying these signatures must
+/// downgrade the zone to Insecure.
+struct WeakRsaSigningKey {
+    n: [u64; RSA_LIMBS],
+    d: [u64; RSA_LIMBS],
+    n0inv: u64,
+    r2: [u64; RSA_LIMBS],
+}
+
+impl WeakRsaSigningKey {
+    fn new() -> Result<Self, TestkitError> {
+        let (n, d) = weak_rsa_limbs()?;
+        Ok(Self {
+            n0inv: mont_n0inv(&n),
+            r2: r2_mod_n(&n),
+            n,
+            d,
+        })
+    }
+}
+
+impl SigningKey for WeakRsaSigningKey {
+    fn sign(&self, tbs: &TBS) -> DnsSecResult<Vec<u8>> {
+        let hash = Digest::new(tbs.as_ref(), DigestType::SHA256)
+            .map_err(|e| DnsSecError::Msg(e.to_string()))?;
+        let em = pkcs1_em(hash.as_ref());
+        let sig = mont_mod_exp(&limbs_from_be(&em), &self.d, &self.n, self.n0inv, &self.r2);
+        let mut out = vec![0u8; RSA_LIMBS * 8];
+        for (i, limb) in sig.iter().rev().enumerate() {
+            out[i * 8..i * 8 + 8].copy_from_slice(&limb.to_be_bytes());
+        }
+        Ok(out)
+    }
+
+    fn to_public_key(&self) -> DnsSecResult<PublicKeyBuf> {
+        // RFC 3110: length-prefixed exponent, then the modulus.
+        let mut buf = Vec::with_capacity(3 + RSA_LIMBS * 8);
+        buf.push(3);
+        buf.extend_from_slice(&WEAK_RSA_E.to_be_bytes()[1..]);
+        for limb in self.n.iter().rev() {
+            buf.extend_from_slice(&limb.to_be_bytes());
+        }
+        Ok(PublicKeyBuf::new(buf, Algorithm::RSASHA256))
+    }
+
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::RSASHA256
     }
 }
 
@@ -427,4 +687,62 @@ pub fn sign_zone(
         .fold(Zone::new(&origin.to_ascii())?, Zone::with_record);
     signed = signed.with_chain(chain);
     Ok(signed)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    /// Signing must be a real RSASSA-PKCS1-v1_5 operation: raising the
+    /// signature to the public exponent recovers the padded DigestInfo block
+    /// over the exact to-be-signed bytes.
+    #[test]
+    fn weak_rsa_signs_pkcs1_v1_5() {
+        let key = WeakRsaSigningKey::new().unwrap();
+        let name = Name::from_ascii("www.weak.test.").unwrap();
+        let input = SigInput {
+            type_covered: RecordType::A,
+            algorithm: Algorithm::RSASHA256,
+            num_labels: 3,
+            original_ttl: 300,
+            sig_expiration: SerialNumber::new(u32::MAX - 1),
+            sig_inception: SerialNumber::new(0),
+            key_tag: 1234,
+            signer_name: name.clone(),
+        };
+        let record = Record::from_rdata(name.clone(), 300, RData::A("192.0.2.1".parse().unwrap()));
+        let tbs = TBS::from_input(&name, DNSClass::IN, &input, std::iter::once(&record)).unwrap();
+        let sig = key.sign(&tbs).unwrap();
+        assert_eq!(sig.len(), 128);
+        let em = pkcs1_em(
+            Digest::new(tbs.as_ref(), DigestType::SHA256)
+                .unwrap()
+                .as_ref(),
+        );
+        let recovered = mont_mod_exp(
+            &limbs_from_be(&sig),
+            &[u64::from(WEAK_RSA_E)],
+            &key.n,
+            key.n0inv,
+            &key.r2,
+        );
+        let mut bytes = vec![0u8; 128];
+        for (i, limb) in recovered.iter().rev().enumerate() {
+            bytes[i * 8..i * 8 + 8].copy_from_slice(&limb.to_be_bytes());
+        }
+        assert_eq!(bytes, em);
+    }
+
+    #[test]
+    fn weak_rsa_key_is_1024_bits() {
+        let key = WeakRsaSigningKey::new().unwrap();
+        let top = key.n[RSA_LIMBS - 1];
+        assert_eq!(RSA_LIMBS * 64 - top.leading_zeros() as usize, 1024);
+        // RFC 3110 public key: 3-byte exponent, then the modulus.
+        let pub_key = key.to_public_key().unwrap().into_inner();
+        let bytes = &pub_key;
+        assert_eq!(&bytes[..4], &[3, 0x01, 0x00, 0x01]);
+    }
 }

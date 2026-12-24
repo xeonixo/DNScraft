@@ -391,6 +391,11 @@ async fn validate_set(
         },
         None => zkeys.clone(),
     };
+    // A hidden signer zone whose chain rests on weak RSA keys proves
+    // nothing: the RRset is insecure, never Secure.
+    if keys.weak_rsa() {
+        return Ok(SetOutcome::Insecure);
+    }
     Ok(
         match validate_rrset_budgeted(set, sigs, &keys, ctx.config.clock.now(), &ctx.dnssec_budget)
         {
@@ -520,7 +525,15 @@ pub(crate) async fn assess_final(
         Trust::Off | Trust::Anchor | Trust::Ds(_) => return Ok(Status::Indeterminate),
         Trust::Insecure => return Ok(Status::Insecure),
         Trust::Bogus(r) => return Ok(Status::Bogus(*r)),
-        Trust::Secure(keys) => keys,
+        Trust::Secure(keys) => {
+            // RFC 8624 section 3.3: a chain resting on sub-2048-bit RSA
+            // keys is not trusted; treat the zone like an insecure one
+            // (the answer resolves, without AD and without bogus).
+            if keys.weak_rsa() {
+                return Ok(Status::InsecureRsaKey);
+            }
+            keys
+        }
     };
     let dnames: Vec<&Name> = message
         .answers

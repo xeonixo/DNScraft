@@ -11,7 +11,7 @@ use dnscraft_proto::{Name, RData, Record, RecordType};
 use super::anchors::{Anchor, TrustAnchors};
 use super::budget::{MAX_KEYS_PER_TAG, MAX_SIGS_PER_RRSET, ValidationBudget};
 use super::verify::{
-    RrsetValidation, VerifyFailure, is_supported_algorithm, signature_max_ttl,
+    RrsetValidation, VerifyFailure, is_legacy_rsa_key, is_supported_algorithm, signature_max_ttl,
     verify_rrsig_budgeted, wildcard_source,
 };
 
@@ -22,6 +22,9 @@ const ZONE_FLAG: u16 = 0x0100;
 pub struct ValidatedKeys {
     zone: Name,
     keys: Vec<Record>,
+    /// The RRset was authenticated only by RSA keys below the trusted size
+    /// (RFC 8624 section 3.3): the chain must not become Secure from it.
+    weak_rsa: bool,
 }
 
 impl ValidatedKeys {
@@ -33,6 +36,13 @@ impl ValidatedKeys {
     /// All DNSKEY records of the validated RRset.
     pub fn keys(&self) -> &[Record] {
         &self.keys
+    }
+
+    /// Whether the RRset was authenticated only by sub-2048-bit RSA keys:
+    /// a zone whose chain of trust rests on such keys is Insecure, not
+    /// Secure (RFC 8624 section 3.3), but still resolves without AD.
+    pub fn weak_rsa(&self) -> bool {
+        self.weak_rsa
     }
 }
 
@@ -341,6 +351,7 @@ pub fn validate_dnskey_rrset_budgeted(
     let mut best: Option<VerifyFailure> = None;
     let mut seen_sig = false;
     let mut tried = 0;
+    let mut weak_ok = false;
     for sig in rrsigs.iter().filter(|r| {
         r.name == *zone
             && matches!(&r.rdata, RData::RRSIG { type_covered, .. } if *type_covered == RecordType::DNSKEY)
@@ -364,10 +375,17 @@ pub fn validate_dnskey_rrset_budgeted(
         let mut input = None;
         for key in candidates {
             match verify_rrsig_budgeted(&rrset, sig, key, now, budget, &mut input) {
+                Ok(()) if is_legacy_rsa_key(key) => {
+                    // Cryptographically fine, but a weak key must not make
+                    // the chain Secure (RFC 8624 section 3.3); keep looking
+                    // for a strong key that also signs the RRset.
+                    weak_ok = true;
+                }
                 Ok(()) => {
                     return Ok(KeysOutcome::Secure(ValidatedKeys {
                         zone: zone.clone(),
                         keys: rrset,
+                        weak_rsa: false,
                     }));
                 }
                 Err(VerifyFailure::BudgetExhausted) => {
@@ -376,6 +394,15 @@ pub fn validate_dnskey_rrset_budgeted(
                 Err(e) => note(&mut best, e),
             }
         }
+    }
+    if weak_ok {
+        // Only weak RSA keys authenticated the RRset: the zone is treated
+        // as insecure (downgrade, not bogus).
+        return Ok(KeysOutcome::Secure(ValidatedKeys {
+            zone: zone.clone(),
+            keys: rrset,
+            weak_rsa: true,
+        }));
     }
     if !seen_sig {
         return Err(ChainFailure::Verify(VerifyFailure::NoSignatures));

@@ -557,6 +557,32 @@ async fn status_secure_ed25519() {
 }
 
 #[tokio::test]
+async fn status_weak_rsa_1024_is_insecure_not_secure() {
+    // RFC 8624 section 3.3: a chain resting on 1024-bit RSA keys is not
+    // trusted. The zone still resolves (Insecure, not Bogus), the AD bit
+    // stays clear and the answer carries an EDE.
+    let mut s = DnssecScenario::new(&[ChildVariant::Secure]);
+    s = s.with_algorithm(SigAlgorithm::RsaSha256Weak);
+    let h = Hierarchy::start_scenario(&s).await.unwrap();
+    let r = status_resolver(&h).await;
+    let ans = status_ask(&r, "www.secure.test.", DO).await;
+    assert_eq!(ans.dnssec, DnssecStatus::Insecure);
+    assert!(!ans.message.header.ad);
+    assert_eq!(ans.message.rcode(), dnscraft_proto::Rcode::NOERROR);
+    assert_eq!(
+        ans.message
+            .answers
+            .iter()
+            .filter(|r| r.rtype() == RecordType::A)
+            .count(),
+        1
+    );
+    let e = ans.ede.expect("EDE");
+    assert_eq!(e.code, 1);
+    assert_eq!(e.text.as_deref(), Some("dnssec.rsa_key_size"));
+}
+
+#[tokio::test]
 async fn status_insecure_child_has_no_ad() {
     let h = Hierarchy::start_signed(&[ChildVariant::Insecure])
         .await

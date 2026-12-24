@@ -885,7 +885,10 @@ impl Shared {
                 message.additionals.clear();
                 message.set_rcode(Rcode::SERVFAIL)?;
             }
-            Status::Insecure | Status::InsecureNsec3Iterations | Status::Indeterminate => {}
+            Status::Insecure
+            | Status::InsecureNsec3Iterations
+            | Status::InsecureRsaKey
+            | Status::Indeterminate => {}
         }
         // Store before DO stripping so a later client with DO still gets the
         // DNSSEC records. The TTL window starts when the answer is stored.

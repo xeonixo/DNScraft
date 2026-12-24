@@ -328,7 +328,14 @@ impl Shared {
             self.config.clock.now(),
             budget,
         ) {
-            Ok(KeysOutcome::Secure(keys)) => keys,
+            Ok(KeysOutcome::Secure(keys)) => {
+                // RFC 8624 section 3.3: weak RSA keys never make an answer
+                // Secure; the zone still resolves, without AD.
+                if keys.weak_rsa() {
+                    return Ok(Status::InsecureRsaKey);
+                }
+                keys
+            }
             Ok(KeysOutcome::Insecure(_)) => return Ok(Status::Insecure),
             Err(err) => return Ok(Status::Bogus(BogusReason::Chain(err))),
         };

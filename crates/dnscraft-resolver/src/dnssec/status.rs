@@ -101,6 +101,9 @@ pub(crate) enum Status {
     /// Insecure because the NSEC3 iteration count exceeds the limit
     /// (carries EDE 27).
     InsecureNsec3Iterations,
+    /// Insecure because the chain of trust rests on RSA keys below the
+    /// trusted size (RFC 8624 section 3.3; carries EDE 1).
+    InsecureRsaKey,
     Indeterminate,
     Bogus(BogusReason),
 }
@@ -112,7 +115,7 @@ impl Status {
             match s {
                 Status::Secure => 0,
                 Status::Indeterminate => 1,
-                Status::Insecure | Status::InsecureNsec3Iterations => 2,
+                Status::Insecure | Status::InsecureNsec3Iterations | Status::InsecureRsaKey => 2,
                 Status::Bogus(_) => 3,
             }
         }
@@ -137,6 +140,8 @@ impl Status {
             Self::Bogus(r) => Some((r.ede_code(), r.code())),
             // 27 Unsupported NSEC3 Iterations Value
             Self::InsecureNsec3Iterations => Some((27, "dnssec.nsec3_iterations")),
+            // 1 Unsupported DNSKEY Algorithm: the key is unusable by policy
+            Self::InsecureRsaKey => Some((1, "dnssec.rsa_key_size")),
             _ => None,
         }
     }
@@ -145,7 +150,9 @@ impl Status {
     pub fn public(&self) -> DnssecStatus {
         match self {
             Self::Secure => DnssecStatus::Secure,
-            Self::Insecure | Self::InsecureNsec3Iterations => DnssecStatus::Insecure,
+            Self::Insecure | Self::InsecureNsec3Iterations | Self::InsecureRsaKey => {
+                DnssecStatus::Insecure
+            }
             Self::Indeterminate => DnssecStatus::Indeterminate,
             Self::Bogus(_) => DnssecStatus::Bogus,
         }

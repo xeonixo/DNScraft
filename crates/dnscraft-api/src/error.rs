@@ -296,7 +296,13 @@ impl ControlApiError {
 
 impl From<dnscraft_cluster::ClusterError> for ControlApiError {
     /// Forwards a `cluster.*` error unchanged, like [`ControlApiError::from_tls`].
+    ///
+    /// The API carries only the code, so the text of an internal error (a missing
+    /// CA file, a failed bind) is logged here; it would be lost otherwise.
     fn from(error: dnscraft_cluster::ClusterError) -> Self {
+        if matches!(error, dnscraft_cluster::ClusterError::Internal { .. }) {
+            tracing::error!(%error, "internal cluster error");
+        }
         Self::Module {
             code: error.code(),
             params: None,

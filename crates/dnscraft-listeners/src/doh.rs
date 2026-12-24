@@ -34,7 +34,7 @@ use crate::cluster_slot::{
     ClusterAttachment, ClusterSlot, MuxCertResolver, colocated_tcp_server_config,
 };
 use crate::config::{Exposure, Limits, ListenerConfig};
-use crate::core::{QueryMeta, error_event_from_wire, error_result_from_wire, handle_wire};
+use crate::core::{QueryMeta, error_event_from_wire, error_result_from_wire, handle_wire_with_log};
 use crate::doh_request::{
     DNS_MESSAGE_TYPE, DohPath, DohWireError, MAX_DOH_HEADER_LIST_SIZE, content_type_of,
     extract_wire, parse_doh_path,
@@ -861,7 +861,12 @@ where
     let deadline = add_duration(shared.clock.now(), shared.limits.query_timeout);
     let wake = Notify::new();
     let out_bytes = tokio::select! {
-        r = handle_wire(&wire, meta.clone(), &*shared.handler) => match r {
+        r = handle_wire_with_log(
+            &wire,
+            meta.clone(),
+            &*shared.handler,
+            shared.event_sink.is_some(),
+        ) => match r {
             Some(out) => {
                 emit_optional(&shared.event_sink, shared.clock.as_ref(), out.event);
                 out.bytes

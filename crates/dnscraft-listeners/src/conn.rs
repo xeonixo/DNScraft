@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 use crate::admission::{Admission, AdmitDecision, ClientIdState};
 use crate::clock::{Clock, add_duration, wait_until};
 use crate::config::{Limits, ListenerConfig};
-use crate::core::{QueryMeta, error_result_from_wire, handle_wire};
+use crate::core::{QueryMeta, error_result_from_wire, handle_wire_with_log};
 use crate::ddr::DdrEndpoints;
 use crate::events::{QueryEventSink, emit_optional};
 use crate::framing::{self, FrameError, MAX_MESSAGE_LEN};
@@ -526,7 +526,12 @@ where
     let deadline = add_duration(shared.clock.now(), shared.limits.query_timeout);
     let wake = Notify::new();
     let out = tokio::select! {
-        r = handle_wire(&datagram, meta.clone(), &*shared.handler) => r,
+        r = handle_wire_with_log(
+            &datagram,
+            meta.clone(),
+            &*shared.handler,
+            shared.event_sink.is_some(),
+        ) => r,
         () = wait_until(shared.clock.as_ref(), deadline, &wake) => {
             let out = error_result_from_wire(
                 &datagram,

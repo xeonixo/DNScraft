@@ -178,11 +178,25 @@ pub struct HandleWireResult {
 ///
 /// Returns `None` when the datagram should be dropped (no usable header, or
 /// QR=1). Otherwise returns wire bytes (possibly a FORMERR/NOTIMP/…) and,
-/// when the handler ran, query-event fields for N11.
+/// when the handler ran, query-event fields for N11. Answer records are
+/// always summarized when the event is loggable.
 pub async fn handle_wire(
     bytes: &[u8],
     meta: QueryMeta,
     handler: &impl QueryHandler,
+) -> Option<HandleWireResult> {
+    handle_wire_with_log(bytes, meta, handler, true).await
+}
+
+/// [`handle_wire`] with an explicit answer-summary gate: `log_answers` is
+/// false when the caller has no event sink, so [`summarize_answers`]
+/// allocates nothing on transports whose query log is disabled. The event
+/// itself is still built (the caller decides what to do with it).
+pub async fn handle_wire_with_log(
+    bytes: &[u8],
+    meta: QueryMeta,
+    handler: &impl QueryHandler,
+    log_answers: bool,
 ) -> Option<HandleWireResult> {
     let started = Instant::now();
     let source = meta.source.to_canonical();
@@ -306,6 +320,7 @@ pub async fn handle_wire(
             ede: None,
             decision: ddr_decision_record(Rcode::NOERROR),
             loggable: true,
+            log_answers,
             meta: &meta,
             source,
             client_had_opt,
@@ -359,6 +374,7 @@ pub async fn handle_wire(
         ede: answer.ede.as_ref(),
         decision: answer.record,
         loggable: answer.loggable,
+        log_answers,
         meta: &meta,
         source,
         client_had_opt,
@@ -486,6 +502,10 @@ struct FinishArgs<'a> {
     ede: Option<&'a dnscraft_resolver::ExtendedError>,
     decision: DecisionRecord,
     loggable: bool,
+    /// Whether to summarize answer records for the event: false when the
+    /// transport has no event sink, so nothing is allocated for a disabled
+    /// query log.
+    log_answers: bool,
     meta: &'a QueryMeta,
     source: IpAddr,
     client_had_opt: bool,
@@ -499,6 +519,7 @@ fn finish_response(args: FinishArgs<'_>) -> Option<HandleWireResult> {
         ede,
         decision,
         loggable,
+        log_answers,
         meta,
         source,
         client_had_opt,
@@ -559,7 +580,7 @@ fn finish_response(args: FinishArgs<'_>) -> Option<HandleWireResult> {
         loggable,
     );
 
-    if loggable {
+    if loggable && log_answers {
         event.answers = summarize_answers(&resp.answers);
     }
     Some(HandleWireResult {

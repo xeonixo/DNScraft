@@ -22,7 +22,7 @@ use crate::admission::{Admission, AdmitDecision, ClientIdState, public_client_id
 use crate::bans::StrikeReason;
 use crate::clock::{Clock, add_duration, wait_until};
 use crate::config::{Exposure, Limits, ListenerConfig};
-use crate::core::{QueryMeta, error_result_from_wire, handle_wire};
+use crate::core::{QueryMeta, error_result_from_wire, handle_wire_with_log};
 use crate::doh::{ConnActivity, needs_address_validation, release_per_source};
 use crate::error::ListenersError;
 use crate::events::{QueryEventSink, emit_optional};
@@ -636,7 +636,12 @@ where
 
     DoqStats::bump(&shared.stats.queries);
     let out_bytes = tokio::select! {
-        r = handle_wire(&wire, meta.clone(), &*shared.handler) => match r {
+        r = handle_wire_with_log(
+            &wire,
+            meta.clone(),
+            &*shared.handler,
+            shared.event_sink.is_some(),
+        ) => match r {
             Some(out) => {
                 emit_optional(&shared.event_sink, shared.clock.as_ref(), out.event);
                 out.bytes

@@ -1,5 +1,7 @@
 //! DoH request parsing: path routing, GET `dns=`, POST body (RFC 8484).
 
+use std::borrow::Cow;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::{Method, Uri, header};
@@ -77,12 +79,15 @@ pub fn parse_doh_path(path: &str) -> DohPath {
 }
 
 /// Extracts the DNS wire message from a DoH GET or POST.
-pub fn extract_wire(
+///
+/// POST bodies are returned borrowed (hyper's `Bytes` need no copy); GET
+/// payloads are base64-decoded into an owned buffer.
+pub fn extract_wire<'b>(
     method: &Method,
     uri: &Uri,
     content_type: Option<&str>,
-    body: &[u8],
-) -> Result<Vec<u8>, DohWireError> {
+    body: &'b [u8],
+) -> Result<Cow<'b, [u8]>, DohWireError> {
     match *method {
         Method::GET => decode_get_dns(uri),
         Method::POST => decode_post(content_type, body),
@@ -90,7 +95,7 @@ pub fn extract_wire(
     }
 }
 
-fn decode_get_dns(uri: &Uri) -> Result<Vec<u8>, DohWireError> {
+fn decode_get_dns(uri: &Uri) -> Result<Cow<'static, [u8]>, DohWireError> {
     let query = uri.query().ok_or(DohWireError::BadRequest)?;
     let mut dns_val: Option<&str> = None;
     for pair in query.split('&') {
@@ -121,10 +126,13 @@ fn decode_get_dns(uri: &Uri) -> Result<Vec<u8>, DohWireError> {
     if wire.len() > MAX_DOH_PAYLOAD {
         return Err(DohWireError::PayloadTooLarge);
     }
-    Ok(wire)
+    Ok(Cow::Owned(wire))
 }
 
-fn decode_post(content_type: Option<&str>, body: &[u8]) -> Result<Vec<u8>, DohWireError> {
+fn decode_post<'b>(
+    content_type: Option<&str>,
+    body: &'b [u8],
+) -> Result<Cow<'b, [u8]>, DohWireError> {
     let ct = content_type.ok_or(DohWireError::UnsupportedMediaType)?;
     // Allow optional parameters after the type (e.g. charset — still require the DNS type).
     let media = ct.split(';').next().unwrap_or(ct).trim();
@@ -137,7 +145,9 @@ fn decode_post(content_type: Option<&str>, body: &[u8]) -> Result<Vec<u8>, DohWi
     if body.is_empty() {
         return Err(DohWireError::BadRequest);
     }
-    Ok(body.to_vec())
+    // The body is already a single contiguous hyper buffer: hand the slice
+    // through instead of copying it into a fresh Vec.
+    Ok(Cow::Borrowed(body))
 }
 
 /// Reads `Content-Type` from request headers.
@@ -172,7 +182,12 @@ mod tests {
         let raw = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
         let enc = URL_SAFE_NO_PAD.encode(raw);
         let uri: Uri = format!("/dns-query?dns={enc}").parse().unwrap();
-        assert_eq!(extract_wire(&Method::GET, &uri, None, b"").unwrap(), raw);
+        assert_eq!(
+            extract_wire(&Method::GET, &uri, None, b"")
+                .unwrap()
+                .as_ref(),
+            raw.as_slice()
+        );
 
         let padded = format!("{enc}=");
         let uri_pad: Uri = format!("/dns-query?dns={padded}").parse().unwrap();
@@ -213,6 +228,19 @@ mod tests {
             ),
             Err(DohWireError::PayloadTooLarge)
         );
+    }
+
+    #[test]
+    fn post_borrows_the_body_without_copying() {
+        let body = [0u8; 12];
+        let wire = extract_wire(
+            &Method::POST,
+            &"/dns-query".parse().unwrap(),
+            Some(DNS_MESSAGE_TYPE),
+            &body,
+        )
+        .unwrap();
+        assert!(matches!(wire, Cow::Borrowed(b) if b.as_ptr() == body.as_ptr()));
     }
 
     #[test]

@@ -119,8 +119,8 @@ Every query is admitted before policy sees it:
   the 65 535 limit.
 - **Padding:** on DoT/DoH/DoQ responses pad to a multiple of 468 bytes when the client sent OPT
   (RFC 8467 recommended policy).
-- **Deadline:** every query has an overall deadline (`query_timeout`, default 5 s matching the binary's resolver
-  deadline); on expiry → `SERVFAIL` (UDP: drop).
+- **Deadline:** every query has an overall deadline (`query_timeout`, default 5 s: room for a silent
+  nameserver, i.e. two resolver exchanges of 1.5 s, plus one to the next server); on expiry → `SERVFAIL` (UDP: drop).
 - **Concurrency caps:** in-flight queries per listener, connections per listener and per source IP,
   streams per QUIC connection — all configurable, with defaults below.
 

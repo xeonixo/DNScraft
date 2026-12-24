@@ -6,7 +6,6 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use dnscraft_api::{
     ClientEnricher, ClientView, ControlApiError, DirectoryClient, DirectoryExport, SyncSummary,
@@ -23,14 +22,10 @@ use dnscraft_policy::{
     ViewConfig, ViewId,
 };
 use dnscraft_proto::Name;
-use dnscraft_resolver::{Resolver, ResolverConfig};
+use dnscraft_resolver::Resolver;
 use dnscraft_tls::TlsEngine;
 
 use crate::{Config, Error};
-
-/// Query timeout kept for configs that leave [`ResolverConfig::query_timeout`]
-/// at its default (the binary used 5 s before the resolver was configurable).
-const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Runtime engines assembled from config.
 ///
@@ -244,10 +239,8 @@ pub(crate) async fn build_engines(
     config: &Config,
     clock: Arc<dyn Clock>,
 ) -> Result<Engines, Error> {
-    // AS3: real resolver. A config that leaves `query_timeout` at the module
-    // default keeps the binary's historical 5 s; an explicit value wins.
     let resolver = Arc::new(
-        Resolver::new(resolver_config(&config.resolver))
+        Resolver::new(config.resolver.clone())
             .await
             .map_err(|e| Error::startup("dnscraft.startup.resolver", format!("resolver: {e}")))?,
     );
@@ -331,16 +324,6 @@ pub(crate) async fn build_engines(
     })
 }
 
-/// Applies the binary's query-timeout rule: a value equal to the module
-/// default is treated as "not configured" and keeps the historical 5 s.
-fn resolver_config(config: &ResolverConfig) -> ResolverConfig {
-    let mut config = config.clone();
-    if config.query_timeout == ResolverConfig::default().query_timeout {
-        config.query_timeout = DEFAULT_QUERY_TIMEOUT;
-    }
-    config
-}
-
 /// Persistent engine directory: `data_dir` when configured, otherwise a
 /// per-process directory under the system temp dir so a minimal config still
 /// boots and two instances never fight over the same SQLite file.
@@ -412,23 +395,11 @@ pub(crate) fn default_filter_and_policy(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
+    /// A silent nameserver costs two exchanges (0x20 query, then the lowercase
+    /// probe). The next server must still get its turn before the listener gives up.
     #[test]
-    fn resolver_timeout_keeps_five_seconds_only_at_the_module_default() {
-        let default = ResolverConfig::default();
-        assert_eq!(
-            resolver_config(&default).query_timeout,
-            DEFAULT_QUERY_TIMEOUT
-        );
-
-        let explicit = ResolverConfig {
-            query_timeout: Duration::from_secs(2),
-            ..ResolverConfig::default()
-        };
-        assert_eq!(
-            resolver_config(&explicit).query_timeout,
-            Duration::from_secs(2)
-        );
+    fn a_silent_nameserver_leaves_time_for_the_next_one() {
+        let exchange = dnscraft_resolver::ResolverConfig::default().query_timeout;
+        assert!(exchange * 3 <= dnscraft_listeners::DEFAULT_QUERY_TIMEOUT);
     }
 }

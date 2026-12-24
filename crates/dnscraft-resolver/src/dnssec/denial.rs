@@ -19,6 +19,10 @@
 //!   their NXDOMAIN answers validate.
 //! - NSEC/NSEC3 records at a delegation point (NS without SOA) or below a
 //!   DNAME never prove anything about names below them.
+//! - An NSEC3 RR with a Flags value other than 0 or 1 is ignored entirely
+//!   (RFC 5155 section 8.2), and so is a SHA-1 NSEC3 RR whose owner hash or
+//!   next hashed owner is not 20 bytes (RFC 5155 section 3.1.1); neither
+//!   proves or covers anything, so with no other proof the answer is Bogus.
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -32,6 +36,27 @@ use super::status::BogusReason;
 
 /// NSEC3 opt-out flag (RFC 5155 section 3.1.2).
 const NSEC3_OPT_OUT: u8 = 0x01;
+
+/// Length of a SHA-1 NSEC3 hash (RFC 5155 section 3.1.1: 20 bytes).
+const NSEC3_SHA1_HASH_LEN: usize = 20;
+
+/// Whether an NSEC3 RR must be ignored and can never prove anything:
+/// RFC 5155 section 8.2 requires ignoring a Flags value other than 0 or 1, and
+/// for the SHA-1 hash (algorithm 1) an owner hash or next hashed owner that
+/// is not 20 bytes. Other algorithms keep the chain's insecure handling.
+fn nsec3_must_ignore(
+    hash_algorithm: u8,
+    flags: u8,
+    owner_hash: &[u8],
+    next_hashed_owner: &[u8],
+) -> bool {
+    if flags != 0 && flags != NSEC3_OPT_OUT {
+        return true;
+    }
+    hash_algorithm == NSEC3_HASH_SHA1
+        && (owner_hash.len() != NSEC3_SHA1_HASH_LEN
+            || next_hashed_owner.len() != NSEC3_SHA1_HASH_LEN)
+}
 
 /// Above this many additional NSEC3 iterations a zone is treated as insecure
 /// (RFC 9276 section 3.2: validators MAY, above their limit SHOULD). RFC 9276
@@ -426,7 +451,9 @@ struct Chain<'a> {
 }
 
 /// The NSEC3 records directly below `zone` sharing the parameters of the
-/// first usable one; records with other parameters are ignored.
+/// first usable one; records that must be ignored (RFC 5155 section 8.2, see
+/// [`nsec3_must_ignore`]) or that carry other parameters are skipped, so an
+/// ignored record never sets the chain's parameters.
 fn nsec3_chain<'a>(
     zone: &Name,
     records: &[&'a Record],
@@ -457,6 +484,9 @@ fn nsec3_chain<'a>(
         else {
             continue;
         };
+        if nsec3_must_ignore(*hash_algorithm, *flags, &owner_hash, next_hashed_owner) {
+            continue;
+        }
         let item = Nsec3 {
             owner_hash,
             next: next_hashed_owner,
@@ -556,6 +586,7 @@ pub(crate) fn relevant(zone: &Name, names: &[Name], r: &Record, budget: &Validat
         }
         RData::NSEC3 {
             hash_algorithm,
+            flags,
             iterations,
             salt,
             next_hashed_owner,
@@ -574,6 +605,10 @@ pub(crate) fn relevant(zone: &Name, names: &[Name], r: &Record, budget: &Validat
             else {
                 return false;
             };
+            // RFC 5155 section 8.2: an ignored record is not part of the answer.
+            if nsec3_must_ignore(*hash_algorithm, *flags, &owner_hash, next_hashed_owner) {
+                return false;
+            }
             let nsec3 = Nsec3 {
                 owner_hash: owner_hash.clone(),
                 next: next_hashed_owner,
@@ -1397,5 +1432,127 @@ mod tests {
             Denial::Insecure(InsecureWhy::Nsec3Iterations)
         );
         assert_eq!(budget.nsec3_hashes_used(), 0);
+    }
+
+    /// A covering record over the hash of `qname` with the given flags.
+    fn cover_of(qname: &str, flags: u8) -> Record {
+        let hq = h(qname, 0);
+        nsec3(
+            "example.",
+            &minus_one(hq.clone()),
+            &plus_one(hq),
+            flags,
+            0,
+            &[],
+        )
+    }
+
+    #[test]
+    fn nsec3_flags_other_than_0_or_1_are_ignored() {
+        // RFC 5155 section 8.2: a validator MUST ignore NSEC3 RRs whose Flags
+        // value is not 0 or 1; they must never prove anything.
+        let zone = n("example.");
+        let q = n("x.example.");
+        let budget = ValidationBudget::unlimited();
+        for flags in [2u8, 3, 0x80, 0x81] {
+            let bad = cover_of("x.example.", flags);
+            assert!(
+                matches!(
+                    prove_wildcard_answer_t(
+                        &zone,
+                        &q,
+                        &n("*.example."),
+                        std::slice::from_ref(&bad)
+                    ),
+                    Denial::Bogus(_)
+                ),
+                "flags {flags:#04x} must not prove anything"
+            );
+            assert!(
+                !relevant(&zone, std::slice::from_ref(&q), &bad, &budget),
+                "flags {flags:#04x} must not be relevant"
+            );
+        }
+        // The same geometry with a valid flag does prove.
+        assert_eq!(
+            prove_wildcard_answer_t(&zone, &q, &n("*.example."), &[cover_of("x.example.", 0)]),
+            Denial::Secure
+        );
+        assert!(relevant(
+            &zone,
+            std::slice::from_ref(&q),
+            &cover_of("x.example.", 0),
+            &budget
+        ));
+    }
+
+    #[test]
+    fn nsec3_sha1_hashes_must_be_20_bytes() {
+        // RFC 5155 section 3.1.1: with hash algorithm 1 (SHA-1) the owner hash
+        // and the next hashed owner are exactly 20 bytes; anything else is
+        // ignored and never covers or matches.
+        let zone = n("example.");
+        let q = n("x.example.");
+        let budget = ValidationBudget::unlimited();
+        let hq = h("x.example.", 0);
+        let bad_records = [
+            // Short/long next hashed owner.
+            nsec3("example.", &minus_one(hq.clone()), &[2u8; 19], 0, 0, &[]),
+            nsec3("example.", &minus_one(hq.clone()), &[2u8; 21], 0, 0, &[]),
+            // Short/long owner hash (in the owner label).
+            nsec3("example.", &[1u8; 19], &plus_one(hq.clone()), 0, 0, &[]),
+            nsec3("example.", &[1u8; 21], &plus_one(hq.clone()), 0, 0, &[]),
+        ];
+        for bad in &bad_records {
+            assert!(
+                matches!(
+                    prove_wildcard_answer_t(&zone, &q, &n("*.example."), std::slice::from_ref(bad)),
+                    Denial::Bogus(_)
+                ),
+                "bad hash length must not prove anything: {:?}",
+                bad.rdata
+            );
+            assert!(!relevant(&zone, std::slice::from_ref(&q), bad, &budget));
+        }
+        // 20 bytes on both sides is fine.
+        let good = nsec3("example.", &minus_one(hq.clone()), &plus_one(hq), 0, 0, &[]);
+        assert_eq!(
+            prove_wildcard_answer_t(&zone, &q, &n("*.example."), &[good]),
+            Denial::Secure
+        );
+    }
+
+    #[test]
+    fn nsec3_unknown_algorithm_keeps_insecure_even_with_bad_hash_length() {
+        // Only algorithm 1 gets the 20-byte check; unknown algorithms keep the
+        // chain's insecure classification (RFC 9276 section 3.2).
+        let zone = n("example.");
+        let mut r = nsec3("example.", &[1u8; 19], &[2u8; 19], 0, 0, &[RecordType::A]);
+        if let RData::NSEC3 { hash_algorithm, .. } = &mut r.rdata {
+            *hash_algorithm = 7;
+        }
+        assert_eq!(
+            prove_nodata_t(&zone, &n("x.example."), RecordType::A, &[r]),
+            Denial::Insecure(InsecureWhy::Nsec3Algorithm)
+        );
+    }
+
+    #[test]
+    fn nsec3_ignored_first_record_does_not_set_chain_parameters() {
+        // The first record is unusable (flags 2) and carries other parameters
+        // (iterations 5, salt 0xbb): it must be skipped before the chain
+        // parameters are taken, so the valid records with iterations 0 / salt
+        // 0xaa still prove NXDOMAIN.
+        let (recs, zone) = tiny_chain(false, 0);
+        let mut ignored = nsec3("example.", &[9u8; 20], &[10u8; 20], 2, 5, &[RecordType::A]);
+        if let RData::NSEC3 { salt, .. } = &mut ignored.rdata {
+            *salt = vec![0xbb].into();
+        }
+        let mut all = vec![ignored];
+        all.extend(recs);
+        assert_eq!(
+            prove_nxdomain_t(&zone, &n("nope.example."), &all),
+            Denial::Secure
+        );
     }
 }

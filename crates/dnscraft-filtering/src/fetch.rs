@@ -50,6 +50,7 @@ use reqwest::header::{
 use reqwest::redirect::Policy;
 use reqwest::{StatusCode, Url};
 
+use crate::parser::{ListSource, parse_list_each};
 use crate::store::{ListMeta, ListSourceSpec, ListStore, MetaError, StoreError};
 use crate::types::ListId;
 
@@ -120,6 +121,9 @@ pub enum FetchError {
     /// The body is empty or whitespace-only — never a usable list.
     #[error("body is empty")]
     EmptyBody,
+    /// Text without a single usable rule — an error message, not a list.
+    #[error("body contains no filter rules")]
+    NoRules,
     /// TLS handshake or certificate problem.
     #[error("TLS error: {0}")]
     Tls(String),
@@ -140,6 +144,7 @@ impl FetchError {
             Self::TooManyRedirects => "filter_fetch.too_many_redirects",
             Self::NotText => "filter_fetch.not_text",
             Self::EmptyBody => "filter_fetch.empty_body",
+            Self::NoRules => "filter_fetch.no_rules",
             Self::Tls(_) => "filter_fetch.tls",
             Self::Io(_) => "filter_fetch.io",
         }
@@ -173,7 +178,11 @@ impl FetchError {
             Self::Connect(d) | Self::Tls(d) | Self::Io(d) => {
                 params.insert("detail".to_owned(), d.clone());
             }
-            Self::Timeout | Self::TooManyRedirects | Self::NotText | Self::EmptyBody => {}
+            Self::Timeout
+            | Self::TooManyRedirects
+            | Self::NotText
+            | Self::EmptyBody
+            | Self::NoRules => {}
         }
         MetaError {
             code: self.list_code().to_owned(),
@@ -309,16 +318,20 @@ impl Fetcher {
         source: &ListSourceSpec,
         prev: Option<&ListMeta>,
     ) -> FetchOutcome {
-        self.fetch_capped(id, source, prev, self.max_body).await
+        self.fetch_capped(id, source, prev, self.max_body, check_has_rules)
+            .await
     }
 
-    /// [`Self::fetch`] with an explicit size cap for URL bodies.
+    /// [`Self::fetch`] with an explicit size cap and content check for URL
+    /// bodies. `check` runs before the new validators (ETag etc.) are adopted;
+    /// otherwise the next fetch would confirm a rejected body as "unchanged".
     async fn fetch_capped(
         &self,
         id: &ListId,
         source: &ListSourceSpec,
         prev: Option<&ListMeta>,
         max_body: u64,
+        check: fn(&str) -> Result<(), FetchError>,
     ) -> FetchOutcome {
         let now = self.store.now_unix();
         let mut meta = prev.cloned().unwrap_or_default();
@@ -331,7 +344,7 @@ impl Fetcher {
             return failed(meta, FetchError::Io(e.to_string()), None);
         }
         match source {
-            ListSourceSpec::Url(url) => self.fetch_url(url, prev, meta, now, max_body).await,
+            ListSourceSpec::Url(url) => self.fetch_url(url, prev, meta, now, max_body, check).await,
             ListSourceSpec::File(path) => self.fetch_file(id, path, meta, now, max_body).await,
         }
     }
@@ -376,7 +389,7 @@ impl Fetcher {
             }
         };
         let outcome = self
-            .fetch_capped(&id, &source, prev.as_ref(), max_body)
+            .fetch_capped(&id, &source, prev.as_ref(), max_body, |_| Ok(()))
             .await;
         let outcome = match outcome {
             FetchOutcome::Updated { body, meta } => match validate(&body) {
@@ -442,7 +455,13 @@ impl Fetcher {
         // current `FilterConfig` (`max_list_size_mb`), which may differ from
         // the cap this fetcher was built with.
         let outcome = self
-            .fetch_capped(id, source, prev.as_ref(), store.config().max_body_bytes)
+            .fetch_capped(
+                id,
+                source,
+                prev.as_ref(),
+                store.config().max_body_bytes,
+                check_has_rules,
+            )
             .await;
         let (result, outcome) = match outcome {
             FetchOutcome::Updated { body, meta } => {
@@ -472,6 +491,7 @@ impl Fetcher {
         mut meta: ListMeta,
         now: u64,
         max_body: u64,
+        check: fn(&str) -> Result<(), FetchError>,
     ) -> FetchOutcome {
         let mut req = self.client.get(url);
         if let Some(prev) = prev {
@@ -518,7 +538,7 @@ impl Fetcher {
         }
         match decode_text(bytes) {
             Ok(body) => {
-                if let Err(e) = check_list_body(&body) {
+                if let Err(e) = check_list_body(&body).and_then(|()| check(&body)) {
                     return failed(meta, e, Some(status));
                 }
                 meta.etag = etag;
@@ -765,6 +785,25 @@ fn check_list_body(body: &str) -> Result<(), FetchError> {
     Ok(())
 }
 
+/// Rejects a body whose lines are all unusable: a JSON, XML or plain-text error
+/// answered with 200. Comments alone are fine (a list its author emptied).
+fn check_has_rules(body: &str) -> Result<(), FetchError> {
+    let mut skipped = false;
+    // Line by line, so a real list stops at its first rule.
+    for line in body.lines() {
+        let stats = parse_list_each(line, ListSource::List, |_| {});
+        if stats.rules_parsed > 0 {
+            return Ok(());
+        }
+        skipped |= stats.skipped.total() > 0;
+    }
+    if skipped {
+        Err(FetchError::NoRules)
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -781,6 +820,7 @@ mod tests {
             FetchError::TooManyRedirects,
             FetchError::NotText,
             FetchError::EmptyBody,
+            FetchError::NoRules,
             FetchError::Tls("t".into()),
             FetchError::Io("i".into()),
         ];

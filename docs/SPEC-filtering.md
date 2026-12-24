@@ -160,6 +160,11 @@ Every error exposes a stable `code()` for API and i18n (`filter_list.fetch_faile
 `filter_list.too_large`, `filter_rule.invalid_regex`,
 `filter_index.unknown_source`, `filter_index.too_large`, `filter_index.too_many_sources`, …).
 
+A downloaded body replaces the stored list only if it can be one. An empty body
+(`filter_fetch.empty_body`), an HTML page (`filter_fetch.not_text`) or text in which every
+line is unusable, such as a JSON error answered with 200 (`filter_fetch.no_rules`), counts as
+a failed fetch: the last good list and its ETag stay. A body of comments only is accepted.
+
 ### Budgets (from SPEC.md, reference set ≈ 2.25 M rules, 19 lists)
 
 | Metric | Target |

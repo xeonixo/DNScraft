@@ -269,6 +269,48 @@ async fn html_body_is_not_a_list_and_keeps_last_good_body() {
 }
 
 #[tokio::test]
+async fn error_message_with_status_200_keeps_last_good_body_and_etag() {
+    let e = env();
+    let srv = TestServer::start(vec![
+        ("/l.txt", Route::ok("||ads.example^\n")),
+        ("/json", Route::ok("{\"error\": \"rate limit exceeded\"}")),
+        (
+            "/xml",
+            Route::ok(
+                "<?xml version=\"1.0\"?>\n<Error><Code>AccessDenied</Code>\n\
+                 <Message>Access Denied</Message></Error>",
+            ),
+        ),
+        ("/text", Route::ok("Service is temporarily unavailable.\n")),
+        ("/comments", Route::ok("! emptied by its author\n")),
+    ])
+    .await;
+    e.fetcher
+        .fetch_and_store(&e.store, &id(), &url(&srv, "/l.txt"))
+        .await;
+    let etag = e.store.read_meta(&id()).unwrap().unwrap().etag;
+    for path in ["/json", "/xml", "/text"] {
+        let out = e
+            .fetcher
+            .fetch_and_store(&e.store, &id(), &url(&srv, path))
+            .await;
+        let (meta, error) = failed(out);
+        assert_eq!(error, FetchError::NoRules, "{path}");
+        assert_eq!(meta.etag, etag, "{path}");
+        assert_eq!(
+            e.store.read_body(&id()).unwrap().unwrap(),
+            "||ads.example^\n",
+            "{path}"
+        );
+    }
+    let out = e
+        .fetcher
+        .fetch_and_store(&e.store, &id(), &url(&srv, "/comments"))
+        .await;
+    assert!(matches!(out, FetchOutcome::Updated { .. }));
+}
+
+#[tokio::test]
 async fn oversize_content_length_aborts_immediately() {
     let e = env_with(1000, Duration::from_secs(10));
     let srv = TestServer::start(vec![("/big", Route::ok(vec![b'a'; 5000]))]).await;

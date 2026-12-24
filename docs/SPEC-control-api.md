@@ -982,8 +982,8 @@ Limits/defaults:
 | `local_login_lock_window` | 15m | 1m–24h |
 | `oidc_token_skew` | 30s | 5–300 |
 | `api_token_max_ttl` | 365d | 1–3650d |
-| `session_idle_timeout` | 30m | 5m–24h |
-| `session_absolute_timeout` | 24h | 1h–7d |
+| `session_idle_timeout` | 60m | 5m–30d |
+| `session_absolute_timeout` | 12h | 1h–30d |
 
 ### MCP mount
 

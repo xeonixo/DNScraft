@@ -57,9 +57,9 @@ const MAX_OIDC_TOKEN_SKEW: Duration = Duration::from_secs(300);
 const MIN_API_TOKEN_MAX_TTL: Duration = Duration::from_secs(24 * 3600);
 const MAX_API_TOKEN_MAX_TTL: Duration = Duration::from_secs(3650 * 24 * 3600);
 const MIN_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-const MAX_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
+const MAX_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 24 * 3600);
 const MIN_SESSION_ABSOLUTE_TIMEOUT: Duration = Duration::from_secs(3600);
-const MAX_SESSION_ABSOLUTE_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 3600);
+const MAX_SESSION_ABSOLUTE_TIMEOUT: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// IP truncation level for persisted query-log records.
 ///
@@ -148,9 +148,9 @@ pub struct AuthConfig {
     pub local_login_lock_window: Duration,
     /// Maximum lifetime of a newly issued API token (1–3650 d).
     pub api_token_max_ttl: Duration,
-    /// Idle timeout for a browser session (5 m–24 h).
+    /// Idle timeout for a browser session (5 m–30 d).
     pub session_idle_timeout: Duration,
-    /// Absolute lifetime for a browser session (1 h–7 d).
+    /// Absolute lifetime for a browser session (1 h–30 d).
     pub session_absolute_timeout: Duration,
 }
 
@@ -591,6 +591,18 @@ mod tests {
             c.validate().unwrap_err().code(),
             "control_api.config.invalid"
         );
+    }
+
+    #[test]
+    fn sessions_may_last_up_to_thirty_days() {
+        let thirty_days = Duration::from_secs(30 * 24 * 3600);
+        let mut c = ControlApiConfig::default();
+        c.auth.session_idle_timeout = thirty_days;
+        c.auth.session_absolute_timeout = thirty_days;
+        assert!(c.validate().is_ok());
+
+        c.auth.session_absolute_timeout = thirty_days + Duration::from_secs(1);
+        assert!(c.validate().is_err());
     }
 
     #[test]

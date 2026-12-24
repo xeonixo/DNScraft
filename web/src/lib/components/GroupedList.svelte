@@ -50,9 +50,10 @@
 		box-shadow: var(--shadow);
 	}
 
-	/* Hairline between rows; the rows themselves are child components. */
+	/* Hairline between rows; inset from the leading edge like an iOS grouped list. */
 	.group > :global(* + *) {
-		border-top: 1px solid var(--separator);
+		border-top: 1px solid;
+		border-image: linear-gradient(to right, transparent 1rem, var(--separator) 1rem) 1;
 	}
 
 	.foot {

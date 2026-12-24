@@ -2,7 +2,7 @@
 	<defs>
 		<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
 			<stop offset="0" stop-color="#5eb0ff" />
-			<stop offset="1" stop-color="#0060df" />
+			<stop offset="1" stop-color="#007aff" />
 		</linearGradient>
 	</defs>
 	<rect width="1024" height="1024" rx="0" fill="url(#bg)" />

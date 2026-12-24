@@ -97,12 +97,14 @@
 <style>
 	.alerts {
 		display: grid;
-		gap: 1rem;
-		padding: 0 0 2rem;
+		gap: var(--space-4);
+		/* Bottom clearance above the compact tab-bar chrome (safe area comes from the shell). */
+		padding: 0 0 var(--space-7);
 	}
 
 	.lead {
 		margin: 0;
+		max-width: 46rem;
 		font-size: 0.9375rem;
 		color: var(--label-2);
 	}
@@ -116,7 +118,7 @@
 
 	.group {
 		display: grid;
-		gap: 0.5rem;
+		gap: var(--space-2);
 	}
 
 	.symbol {

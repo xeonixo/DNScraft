@@ -130,11 +130,29 @@
 		max-width: 32.5rem;
 		max-height: 90dvh;
 		overflow-y: auto;
-		padding: 1rem 1.25rem max(1.5rem, env(safe-area-inset-bottom));
+		padding: 0.5rem 1.25rem max(1.5rem, env(safe-area-inset-bottom));
 		background: var(--surface);
-		border-radius: var(--r-card) var(--r-card) 0 0;
+		border-radius: 1rem 1rem 0 0;
 		box-shadow: var(--shadow-sheet);
 		pointer-events: auto;
+		animation: sheet-in var(--duration-slow) var(--ease);
+	}
+
+	@keyframes sheet-in {
+		from {
+			transform: translateY(1.5rem);
+			opacity: 0;
+		}
+	}
+
+	.sheet-scrim {
+		animation: scrim-in var(--duration-slow) var(--ease);
+	}
+
+	@keyframes scrim-in {
+		from {
+			opacity: 0;
+		}
 	}
 
 	.sheet:focus {
@@ -145,7 +163,7 @@
 	.sheet.has-footer {
 		display: flex;
 		flex-direction: column;
-		padding: 1rem 1.25rem 0;
+		padding: 0.5rem 1.25rem 0;
 		overflow: hidden;
 	}
 
@@ -178,21 +196,48 @@
 
 		.sheet-layer.centered-on-wide .sheet {
 			max-width: 32rem;
-			border-radius: var(--r-card);
-		}
-
-		.sheet-layer.centered-on-wide .grab {
-			display: none;
+			border-radius: 1rem;
 		}
 	}
 
+	/* Grabber (HIG sheets): a sheet affordance on compact widths and touch devices. */
 	.grab {
 		display: block;
 		width: 2.25rem;
 		height: 0.3125rem;
-		margin: 0 auto 0.875rem;
+		margin: 0 auto 1.375rem;
 		border-radius: 0.1875rem;
 		background: var(--label-3);
+		opacity: 0.35;
+	}
+
+	@media (min-width: 55rem) {
+		/* No grabber up here, so the title keeps its full top inset. */
+		.sheet {
+			padding-top: 1rem;
+		}
+
+		.sheet.has-footer {
+			padding-top: 1rem;
+		}
+
+		.grab {
+			display: none;
+		}
+	}
+
+	@media (min-width: 55rem) and (pointer: coarse) {
+		.sheet {
+			padding-top: 0.5rem;
+		}
+
+		.sheet.has-footer {
+			padding-top: 0.5rem;
+		}
+
+		.grab {
+			display: block;
+		}
 	}
 
 	h2 {

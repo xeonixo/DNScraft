@@ -710,7 +710,7 @@
 	.dash {
 		display: flex;
 		flex-direction: column;
-		gap: 1.125rem;
+		gap: var(--gap-stack);
 		container: dash / inline-size;
 	}
 
@@ -725,8 +725,20 @@
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
-		gap: 0.5rem;
+		gap: var(--space-2);
 		margin-inline-end: auto;
+	}
+
+	/* Compact: the toolbar stacks — one control group per row, never three side by side. */
+	@media (max-width: 54.99rem) {
+		.page-head {
+			flex-direction: column;
+			align-items: flex-start;
+		}
+
+		.pause {
+			margin-inline-end: 0;
+		}
 	}
 
 	.pause-label {
@@ -790,6 +802,7 @@
 		flex: 1 1 100%;
 		flex-wrap: wrap;
 		gap: 0.25rem 1rem;
+		max-width: 46rem;
 		margin: 0;
 		padding: 0 0 0 1.875rem;
 		list-style: none;
@@ -832,8 +845,9 @@
 
 	.tiles {
 		display: grid;
-		grid-template-columns: repeat(3, minmax(0, 1fr));
-		gap: 0.75rem;
+		/* One column on phones; two only while every tile keeps a 10rem readable minimum. */
+		grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+		gap: var(--space-3);
 	}
 
 	/* Healthy upstreams fold into a disclosure: the latency numbers are detail, not status. */
@@ -998,7 +1012,8 @@
 	.note,
 	.version {
 		margin: 0;
-		padding: 0 0.25rem;
+		max-width: 46rem;
+		padding: 0 var(--space-1);
 		font-size: 0.8125rem;
 		color: var(--label-3);
 	}
@@ -1045,7 +1060,7 @@
 		}
 	}
 
-	/* Phones keep the three headline numbers in one row; only the tile chrome gets smaller. */
+	/* Phones: the tiles already collapsed above; only the tile chrome gets smaller. */
 	@media (max-width: 32.49rem) {
 		.tiles {
 			gap: 0.5rem;

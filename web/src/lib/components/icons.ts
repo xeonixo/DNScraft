@@ -61,6 +61,7 @@ export const ICON_SHAPES = {
 	lock: [rect(3, 11, 18, 11, 2), path('M7 11V7a5 5 0 0 1 10 0v4')],
 	menu: [line(3, 6, 21, 6), line(3, 12, 21, 12), line(3, 18, 21, 18)],
 	moon: [path('M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z')],
+	more: [circle(5, 12, 1), circle(12, 12, 1), circle(19, 12, 1)],
 	network: [
 		path('M2 12h20M6 12v6M18 12v6M12 12v6'),
 		circle(4, 4, 2),

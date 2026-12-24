@@ -72,7 +72,7 @@
 		max-width: 100%;
 		gap: 0.125rem;
 		padding: 0.125rem;
-		background: var(--surface);
+		background: var(--surface-2);
 		border: 1px solid var(--separator);
 		border-radius: 0.5625rem;
 	}
@@ -90,11 +90,27 @@
 		font-size: 0.84375rem;
 		white-space: nowrap;
 		cursor: pointer;
+		transition:
+			background-color var(--duration-fast) var(--ease),
+			box-shadow var(--duration-fast) var(--ease),
+			opacity var(--duration-fast) var(--ease);
 	}
 
+	/* The selected segment is a raised thumb over the recessed track. */
 	.segment[aria-checked='true'] {
-		background: var(--label);
-		color: var(--canvas);
+		background: var(--surface);
+		color: var(--label);
 		font-weight: 600;
+		box-shadow: var(--shadow-thumb);
+	}
+
+	.segment:not([aria-checked='true']):active {
+		opacity: 0.6;
+	}
+
+	@media (pointer: fine) {
+		.segment:not([aria-checked='true']):hover {
+			color: var(--accent);
+		}
 	}
 </style>

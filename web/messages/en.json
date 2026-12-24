@@ -1,6 +1,7 @@
 {
 	"app_name": "DNScraft",
 	"navigation_label": "Navigation",
+	"tab_bar_label": "Tab bar",
 	"nav_section_overview": "Overview",
 	"nav_section_filtering": "Filtering",
 	"nav_section_dns_rules": "DNS rules",
@@ -25,6 +26,7 @@
 	"nav_nodes": "Nodes",
 	"nav_settings": "Settings",
 	"nav_help_feedback": "Help & feedback",
+	"nav_more": "More",
 	"feedback_title": "Help & feedback",
 	"feedback_lead": "Describe what went wrong. DNScraft never posts to GitHub for you. You open a pre-filled issue or copy the markdown.",
 	"feedback_summary_label": "Summary",

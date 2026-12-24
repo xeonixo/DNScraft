@@ -85,11 +85,17 @@
 		color: var(--label);
 		text-decoration: none;
 		position: relative;
+		transition: background-color var(--duration-fast) var(--ease);
 	}
 
 	a.row:hover,
 	.row.interactive:hover {
 		background: var(--surface-2);
+	}
+
+	a.row:active,
+	.row.interactive:active {
+		background: color-mix(in srgb, var(--label) 8%, transparent);
 	}
 
 	.row.interactive {

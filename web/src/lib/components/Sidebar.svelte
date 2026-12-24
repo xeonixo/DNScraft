@@ -28,6 +28,8 @@
 		sections?: NavSection[];
 		/** Drawer state on compact widths; always visible from the wide breakpoint. */
 		open?: boolean;
+		/** Active alert count; bindable so the mobile tab bar can badge its Alerts tab. */
+		alertCount?: number;
 		id?: string;
 		onnavigate?: () => void;
 	}
@@ -37,6 +39,7 @@
 		role = 'viewer',
 		sections = navSections,
 		open = false,
+		alertCount = $bindable(0),
 		id,
 		onnavigate,
 	}: Props = $props();
@@ -44,7 +47,6 @@
 	let nodeLabel = $state<string>(m.sidebar_node_unknown());
 	let nodeDot = $state<NodeDot>('unknown');
 	let softwareVersion = $state<string | null>(null);
-	let alertCount = $state(0);
 
 	function applyNodeStatus(cluster: StatusCluster): void {
 		if (cluster.role === 'master') {
@@ -233,11 +235,11 @@
 	.nav-section {
 		margin: 0;
 		padding: 0.875rem 0.625rem 0.25rem;
-		font-size: 0.71875rem;
+		font-size: 0.6875rem;
 		font-weight: 600;
-		letter-spacing: 0.02em;
+		letter-spacing: 0.03em;
 		text-transform: uppercase;
-		color: var(--label-3);
+		color: var(--label-2);
 	}
 
 	.nav-item {
@@ -246,7 +248,7 @@
 		gap: 0.5625rem;
 		min-height: 2.75rem;
 		padding: 0.375rem 0.625rem;
-		border-radius: 0.4375rem;
+		border-radius: 0.5rem;
 		color: var(--label);
 		font-size: 0.9375rem;
 		text-decoration: none;
@@ -266,22 +268,18 @@
 	}
 
 	.nav-item:not([aria-current='page']):hover {
-		background: var(--surface);
+		background: var(--surface-2);
 	}
 
 	.nav-item[aria-current='page'] {
-		/* Label color (not accent) so text stays ≥4.5:1 on accent-fill. */
 		background: var(--accent-fill);
+		/* --label, not --accent: keeps AA contrast on the tinted fill (iOS list-selection style). */
 		color: var(--label);
-		font-weight: 500;
+		font-weight: 600;
 	}
 
 	.nav-icon {
 		display: inline-flex;
-		color: var(--label-2);
-	}
-
-	.nav-item[aria-current='page'] .nav-icon {
 		color: var(--accent);
 	}
 

@@ -45,6 +45,25 @@ const REQUIRED_TOKENS = [
 	'--ease',
 ];
 
+const REQUIRED_TYPE_TOKENS = [
+	'--text-caption',
+	'--text-caption-weight',
+	'--text-footnote',
+	'--text-footnote-weight',
+	'--text-body',
+	'--text-body-weight',
+	'--text-headline',
+	'--text-headline-weight',
+	'--text-title-3',
+	'--text-title-3-weight',
+	'--text-title-2',
+	'--text-title-2-weight',
+	'--text-title-2-tracking',
+	'--text-large-title',
+	'--text-large-title-weight',
+	'--text-large-title-tracking',
+];
+
 interface Frame {
 	selector: string;
 	ancestors: string[];
@@ -155,7 +174,7 @@ describe('design tokens', () => {
 		'defines every required token in the %s mode',
 		(mode) => {
 			const map = resolveMode(mode);
-			for (const token of REQUIRED_TOKENS) {
+			for (const token of [...REQUIRED_TOKENS, ...REQUIRED_TYPE_TOKENS]) {
 				expect(map.has(token), `${token} missing in ${mode}`).toBe(true);
 			}
 		},
@@ -183,20 +202,59 @@ describe('design tokens', () => {
 		);
 	});
 
-	const pairs: [string, string, string][] = [
+	// Apple HIG system colors (UIColor systemBlue/Red/Orange/Green, light and dark).
+	// Hues that double as small text on light surfaces (accent, danger, warn, ok)
+	// use AA-safe variants from the same Apple hue family; the pure HIG values
+	// fail WCAG AA at body sizes (systemGreen #34c759 is 2.2:1 on white).
+	it.each([
+		['light', '--accent', '#0069d9'],
+		['light', '--accent-solid', '#0069d9'],
+		['light', '--ok', '#18803a'],
+		['light', '--danger', '#d70015'],
+		['light', '--danger-fill', '#d70015'],
+		['light', '--warn', '#b55a00'],
+		['dark', '--accent', '#0a84ff'],
+		['dark', '--accent-solid', '#0071e3'],
+		['dark', '--ok', '#30d158'],
+		['dark', '--danger', '#ff453a'],
+		['dark', '--danger-fill', '#d70015'],
+		['dark', '--warn', '#ff9f0a'],
+	] as const)('uses the Apple system color for %s %s', (mode, token, expected) => {
+		expect(value(resolveMode(mode), token).toLowerCase()).toBe(expected);
+	});
+
+	// Text-bearing pairs: WCAG AA 4.5:1. Every token that doubles as small text
+	// (labels, links, status colors) is held to the full text bar against every
+	// surface it can appear on, and filled-control labels must pass with white.
+	const textPairs: [string, string, string][] = [
 		['light', '--label', '--canvas'],
 		['light', '--label', '--surface'],
-		['light', '--accent', '--surface'],
 		['dark', '--label', '--canvas'],
 		['dark', '--label', '--surface'],
+		['light', '--accent', '--surface'],
 		['dark', '--accent', '--surface'],
+		['light', '--accent', '--canvas'],
+		['dark', '--accent', '--canvas'],
+		['light', '--on-accent', '--accent-solid'],
+		['dark', '--on-accent', '--accent-solid'],
+		['light', '--danger', '--surface'],
+		['dark', '--danger', '--surface'],
+		['light', '--warn', '--surface'],
+		['dark', '--warn', '--surface'],
+		['light', '--ok', '--surface'],
+		['dark', '--ok', '--surface'],
+		['light', '--on-accent', '--danger-fill'],
+		['dark', '--on-accent', '--danger-fill'],
 	];
 
-	it.each(pairs)('meets 4.5:1 for %s %s on %s', (mode, fg, bg) => {
+	it.each(textPairs)('meets 4.5:1 for %s %s on %s', (mode, fg, bg) => {
 		const map = resolveMode(mode as 'light' | 'dark');
 		const ratio = contrastRatio(value(map, fg), value(map, bg));
 		expect(ratio).toBeGreaterThanOrEqual(4.5);
 	});
+
+	// No component-only pairs remain: every status/accent token doubles as text
+	// somewhere and is now held to the stricter 4.5:1 bar above.
 
 	it('uses no literal colors in components (only tokens.css may hold them)', () => {
 		const literal = /#[0-9a-fA-F]{3,8}\b|\brgba?\(|\bhsla?\(/;

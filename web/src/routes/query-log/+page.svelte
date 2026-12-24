@@ -533,7 +533,7 @@
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
-		gap: 0.625rem;
+		gap: var(--space-3);
 	}
 
 	.search {
@@ -693,6 +693,7 @@
 
 	.note {
 		margin: 0;
+		max-width: 46rem;
 		padding: 0 0.75rem 0.5rem;
 		font-size: 0.8125rem;
 		color: var(--label-3);
@@ -704,7 +705,7 @@
 		display: flex;
 		flex-wrap: nowrap;
 		align-items: center;
-		gap: 0.5rem 0.75rem;
+		gap: var(--space-2) var(--space-3);
 		overflow-x: auto;
 		padding: 0.25rem;
 		margin: -0.25rem;

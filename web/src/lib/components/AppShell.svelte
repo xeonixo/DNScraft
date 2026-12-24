@@ -2,6 +2,7 @@
 	import { tick, type Snippet } from 'svelte';
 	import CommandPalette from './CommandPalette.svelte';
 	import Sidebar from './Sidebar.svelte';
+	import TabBar from './TabBar.svelte';
 	import Toolbar from './Toolbar.svelte';
 	import { m } from '$lib/paraglide/messages';
 	import type { Role } from '$lib/nav';
@@ -18,13 +19,14 @@
 
 	const SIDEBAR_ID = 'sidebar-nav';
 	let navOpen = $state(false);
-	let menuButton: HTMLButtonElement | undefined = $state();
+	let alertCount = $state(0);
+	let moreButton: HTMLButtonElement | undefined = $state();
 
 	async function closeNav(restoreFocus: boolean): Promise<void> {
 		navOpen = false;
 		if (!restoreFocus) return;
 		await tick();
-		menuButton?.focus();
+		moreButton?.focus();
 	}
 
 	async function toggleNav(): Promise<void> {
@@ -54,6 +56,7 @@
 		{role}
 		open={navOpen}
 		onnavigate={() => void closeNav(false)}
+		bind:alertCount
 	/>
 
 	{#if navOpen}
@@ -66,17 +69,18 @@
 	{/if}
 
 	<main class="main" inert={navOpen}>
-		<Toolbar
-			{title}
-			menuExpanded={navOpen}
-			menuControls={SIDEBAR_ID}
-			onmenu={() => void toggleNav()}
-			bind:menuButton
-			{actions}
-		/>
+		<Toolbar {title} {actions} />
 		<div class="content">
 			{@render children()}
 		</div>
+		<TabBar
+			{currentPath}
+			{alertCount}
+			moreExpanded={navOpen}
+			moreControls={SIDEBAR_ID}
+			onmore={() => void toggleNav()}
+			bind:moreButton
+		/>
 	</main>
 	<CommandPalette {role} />
 </div>
@@ -115,10 +119,12 @@
 		cursor: pointer;
 	}
 
-	/* Compact width: content gutter 16px; wide: 20px (gap comes from --gap-stack). */
+	/* Compact width: content gutter 16px; wide: 20px (gap comes from --gap-stack).
+	   The fixed tab bar (3rem + safe area) must never cover content. */
 	@media (max-width: 54.99rem) {
 		.content {
 			padding: 1rem;
+			padding-bottom: calc(4.5rem + env(safe-area-inset-bottom));
 		}
 	}
 </style>

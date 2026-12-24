@@ -70,10 +70,20 @@
 		min-height: 2.5rem;
 		padding: 0 0.75rem;
 		cursor: pointer;
+		transition: background-color var(--duration-fast) var(--ease);
+	}
+
+	.node-row:hover {
+		background: var(--surface);
+	}
+
+	.node-row:active {
+		background: color-mix(in srgb, var(--label) 8%, transparent);
 	}
 
 	.node-row + .node-row {
-		border-top: 1px solid var(--separator);
+		border-top: 1px solid;
+		border-image: linear-gradient(to right, transparent 0.75rem, var(--separator) 0.75rem) 1;
 	}
 
 	.node-row input {

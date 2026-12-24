@@ -59,10 +59,23 @@
 		box-shadow: var(--shadow);
 		color: var(--label);
 		text-decoration: none;
+		transition:
+			background-color var(--duration-fast) var(--ease),
+			transform var(--duration-fast) var(--ease);
 	}
 
 	a.tile:hover {
 		background: var(--surface-2);
+	}
+
+	a.tile:active {
+		transform: scale(0.98);
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		a.tile:active {
+			transform: none;
+		}
 	}
 
 	.name {

@@ -31,7 +31,7 @@
 	{#if failure}<ErrorNotice code={failure.code} params={failure.params} />{/if}
 	<div class="actions">
 		<Button variant="secondary" onclick={oncancel}>{m.action_cancel()}</Button>
-		<Button variant="danger" disabled={busy} onclick={onconfirm}>
+		<Button variant="danger" disabled={busy} loading={busy} onclick={onconfirm}>
 			{confirmLabel ?? m.action_delete()}
 		</Button>
 	</div>

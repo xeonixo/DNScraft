@@ -214,7 +214,7 @@
 		display: flex;
 		flex-direction: column;
 		align-items: flex-start;
-		gap: 0.5rem;
+		gap: var(--space-2);
 		min-width: 0;
 	}
 
@@ -245,18 +245,13 @@
 
 	.tiles {
 		display: grid;
-		grid-template-columns: repeat(3, minmax(0, 1fr));
-		gap: 0.75rem;
+		/* One column on phones; two only while every tile keeps a 10rem readable minimum. */
+		grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+		gap: var(--space-3);
 	}
 
 	.num {
 		font-variant-numeric: tabular-nums;
 		color: var(--label-2);
-	}
-
-	@media (max-width: 40rem) {
-		.tiles {
-			grid-template-columns: 1fr;
-		}
 	}
 </style>

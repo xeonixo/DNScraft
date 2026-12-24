@@ -6,23 +6,11 @@
 
 	interface Props {
 		title: string;
-		menuExpanded: boolean;
-		menuControls: string;
-		onmenu: () => void;
-		/** Bound to the menu button so the shell can return focus to it. */
-		menuButton?: HTMLButtonElement;
 		/** Trailing page actions, such as the primary action of the screen. */
 		actions?: Snippet;
 	}
 
-	let {
-		title,
-		menuExpanded,
-		menuControls,
-		onmenu,
-		menuButton = $bindable(),
-		actions,
-	}: Props = $props();
+	let { title, actions }: Props = $props();
 
 	const shown = $derived(resolveTheme($theme));
 
@@ -32,17 +20,6 @@
 </script>
 
 <header class="toolbar">
-	<button
-		type="button"
-		class="icon-btn menu-btn"
-		aria-label={m.nav_menu_open()}
-		aria-controls={menuControls}
-		aria-expanded={menuExpanded}
-		bind:this={menuButton}
-		onclick={onmenu}
-	>
-		<Icon name="menu" size="1.125rem" strokeWidth={1.8} />
-	</button>
 	<h1 id="page-title" tabindex="-1">{title}</h1>
 	<div class="spacer"></div>
 	<div class="actions">
@@ -76,10 +53,14 @@
 	}
 
 	h1 {
+		min-width: 0;
 		margin: 0;
-		font-size: 1.3125rem;
+		overflow: hidden;
+		font-size: 1.375rem;
 		font-weight: 700;
 		letter-spacing: -0.02em;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 
 	h1:focus {
@@ -112,13 +93,7 @@
 		background: var(--surface-2);
 	}
 
-	/* Compact-first: the sidebar becomes a drawer opened from this button below 55rem. */
-	@media (min-width: 55rem) {
-		.menu-btn {
-			display: none;
-		}
-	}
-
+	/* Compact-first: below 55rem navigation lives in the bottom tab bar. */
 	@media (max-width: 54.99rem) {
 		.toolbar {
 			gap: 0.5rem;

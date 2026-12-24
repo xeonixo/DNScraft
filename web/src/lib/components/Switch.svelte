@@ -42,7 +42,7 @@
 		height: 1.9375rem;
 		border-radius: 1rem;
 		background: var(--track-off);
-		transition: background var(--duration-fast);
+		transition: background var(--duration-normal);
 	}
 
 	.thumb {
@@ -54,7 +54,8 @@
 		border-radius: 50%;
 		background: var(--switch-thumb);
 		box-shadow: var(--shadow-thumb);
-		transition: transform var(--duration-fast) var(--ease);
+		/* Springy thumb, plain ease for the track color change. */
+		transition: transform var(--duration-normal) cubic-bezier(0.34, 1.56, 0.64, 1);
 	}
 
 	.switch input:checked + .track {
@@ -65,6 +66,15 @@
 		transform: translateX(1.25rem);
 	}
 
+	/* Press feedback: the thumb swells slightly while the control is held. */
+	.switch:active input:not(:disabled) + .track .thumb {
+		transform: scale(1.05);
+	}
+
+	.switch:active input:checked:not(:disabled) + .track .thumb {
+		transform: translateX(1.25rem) scale(1.05);
+	}
+
 	.switch input:focus-visible + .track {
 		outline: 2px solid var(--accent);
 		outline-offset: 2px;
@@ -72,6 +82,22 @@
 
 	.switch:has(input:disabled) {
 		cursor: not-allowed;
+	}
+
+	@media (pointer: fine) {
+		.switch:has(input:not(:disabled)):hover .thumb {
+			box-shadow: var(--shadow-thumb), var(--shadow);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.switch:active input:not(:disabled) + .track .thumb {
+			transform: none;
+		}
+
+		.switch:active input:checked:not(:disabled) + .track .thumb {
+			transform: translateX(1.25rem);
+		}
 	}
 
 	.switch input:disabled + .track {

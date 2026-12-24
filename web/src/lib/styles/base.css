@@ -21,17 +21,28 @@ body {
 	background: var(--canvas);
 	color: var(--label);
 	font-family: var(--font-ui);
+	/* Desktop keeps the smaller macOS-flavored body size; mobile bumps to
+	   var(--text-body) below. */
 	font-size: 0.9375rem;
+	font-weight: var(--text-body-weight);
 	line-height: 1.45;
 	-webkit-font-smoothing: antialiased;
 	text-rendering: optimizeLegibility;
 }
 
 h1 {
-	font-size: 1.375rem;
-	font-weight: 600;
-	letter-spacing: -0.02em;
+	font-size: var(--text-title-2);
+	font-weight: var(--text-title-2-weight);
+	letter-spacing: var(--text-title-2-tracking);
 	margin: 0;
+}
+
+@media (max-width: 54.99rem) {
+	/* iOS body is 17pt; 16px (var(--text-body)) is the web-safe equivalent that
+	   avoids input zoom. */
+	body {
+		font-size: var(--text-body);
+	}
 }
 
 :focus-visible {

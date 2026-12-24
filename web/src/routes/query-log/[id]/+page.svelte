@@ -408,7 +408,7 @@
 		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
-		gap: 0.625rem;
+		gap: var(--space-3);
 	}
 
 	.back {
@@ -556,6 +556,7 @@
 
 	.outcome {
 		margin: 0;
+		max-width: 46rem;
 		padding: 0 0.25rem;
 		font-size: 0.875rem;
 		color: var(--label-2);

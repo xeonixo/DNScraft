@@ -2,12 +2,18 @@
 //! of every zone cut a resolution walked through, so the next miss under
 //! that cut starts there instead of walking down from the root again.
 //!
-//! Entries are learned from a referral the walk just accepted, and expire
-//! with the referral's own material: the smallest TTL of the NS and glue
-//! records, the TTL of the DS RRset, the expiration of the DS RRSIGs, and a
-//! one-hour hard cap. A cached `Trust` is stored in its *pending* form
-//! ([`Trust::Ds`]): the DNSKEYs are re-settled per resolution, exactly as a
-//! full walk would, so no validated-key state is reused past its validity.
+//! Entries are learned from a referral the walk just accepted, but the
+//! remembered *trust* comes only from the validated `Trust` the walk hands
+//! over, never from the referral's records (the walk may have rejected them,
+//! e.g. a DS without signatures that an explicit DS probe outvoted). What is
+//! stored per variant: `Ds(ds)` → the validated DS RRset in its *pending*
+//! form, so the DNSKEYs are re-settled per resolution exactly as a full walk
+//! would; `Insecure` → `Insecure`; `Off` → `Off` (usable only by later
+//! non-validating resolutions); `Secure`, `Anchor` and `Bogus` → nothing
+//! (no validated DS RRset at hand / broken chain). Entries expire with the
+//! referral's own material: the smallest TTL of the NS and glue records, the
+//! TTL of the validated DS RRset, the expiration of the referral's DS RRSIGs
+//! (which may only shorten the life), and a one-hour hard cap.
 //! A start that turns out unusable is forgotten and the walk restarts from
 //! the root (see `iterate::resolve_once`), so a stale entry costs one round
 //! trip, not a failure.
@@ -83,10 +89,27 @@ impl Cache {
 
     /// The deepest remembered cut that covers `name` and has not expired.
     pub fn covering(&self, name: &Name, now: Instant) -> Option<(Name, Entry)> {
+        self.covering_matching(name, now, |_| true)
+    }
+
+    /// The deepest remembered cut strictly above `name` (a proper ancestor)
+    /// that has not expired. Used for DS questions: RFC 4035 section 3.1.4.1
+    /// puts the DS RRset at the parent side of the cut, so a DS question for
+    /// `name` must start above `name`'s own cut (the child answers NODATA).
+    pub fn covering_above(&self, name: &Name, now: Instant) -> Option<(Name, Entry)> {
+        self.covering_matching(name, now, |zone| *zone != *name)
+    }
+
+    fn covering_matching(
+        &self,
+        name: &Name,
+        now: Instant,
+        keep: impl Fn(&Name) -> bool,
+    ) -> Option<(Name, Entry)> {
         let inner = lock(&self.inner);
         inner
             .iter()
-            .filter(|(zone, _)| zone.zone_of(name))
+            .filter(|(zone, _)| zone.zone_of(name) && keep(zone))
             .filter(|(_, entry)| entry.expires_at > now)
             .max_by_key(|(zone, _)| zone.label_count())
             .map(|(zone, entry)| (zone.clone(), entry.clone()))
@@ -108,10 +131,19 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Builds the entry for a cut from the referral message the walk accepted:
-/// the address candidates it is about to use, the NS and glue TTLs, and —
-/// when the parent proved the cut signed — the validated DS RRset with its
-/// TTL and RRSIG expiration. `trust` is the walk's post-descent trust for
+/// the address candidates it is about to use, the NS and glue TTLs, and the
+/// validated trust of the walk. `trust` is the walk's post-descent trust for
 /// the cut.
+///
+/// The remembered trust and the DS TTL come only from `trust`, never from
+/// the referral's records: the walk may have rejected them (a DS without
+/// signatures that an explicit DS probe outvoted), and an on-path forger
+/// could otherwise get its DS remembered and later accepted as Secure.
+/// Per variant: `Ds(ds)` → the whole validated DS RRset, pending (all its
+/// records, so a key rollover keeps working); `Insecure` → `Insecure`;
+/// `Off` → `Off`; `Secure` (a probe established the cut, no validated DS at
+/// hand), `Anchor` (pending without a DS) and `Bogus` → nothing is
+/// remembered (`None`).
 pub(crate) fn entry_from_referral(
     cut: &Name,
     servers: Vec<SocketAddr>,
@@ -124,17 +156,25 @@ pub(crate) fn entry_from_referral(
     if servers.is_empty() {
         return None;
     }
+    let cacheable_trust = match trust {
+        Trust::Ds(ds) => Trust::Ds(ds.clone()),
+        Trust::Insecure => Trust::Insecure,
+        Trust::Off => Trust::Off,
+        Trust::Secure(_) | Trust::Anchor | Trust::Bogus(_) => return None,
+    };
     let mut ttl = MAX_TTL;
-    let mut cacheable_trust = Trust::Off;
+    if let Trust::Ds(ds) = trust {
+        // The DS TTL of the validated RRset bounds the entry; the referral's
+        // own DS records must not (they may be forged).
+        for record in ds {
+            ttl = ttl.min(Duration::from_secs(u64::from(record.ttl)));
+        }
+    }
     for record in authorities {
-        let covered = covered_type(record);
-        match (record.rtype(), covered) {
-            (RecordType::DS, _) if &record.name == cut => {
-                // A DS at the cut: the trust to re-enter the zone with is
-                // the DS RRset (pending), so the DNSKEYs are settled fresh.
-                cacheable_trust = Trust::Ds(vec![record.clone()]);
-                ttl = ttl.min(Duration::from_secs(u64::from(record.ttl)));
-            }
+        match (record.rtype(), covered_type(record)) {
+            // An RRSIG expiration in the referral may only shorten the
+            // entry's life (RFC 4035 section 5.3.3), never extend it; a
+            // missing usable DS RRSIG leaves the cap at MAX_TTL/NS/glue.
             (RecordType::RRSIG, Some(RecordType::DS)) if &record.name == cut => {
                 if let RData::RRSIG { expiration, .. } = &record.rdata {
                     // Expiration is seconds since the epoch modulo 2^32.
@@ -154,19 +194,6 @@ pub(crate) fn entry_from_referral(
         if matches!(record.rtype(), RecordType::A | RecordType::AAAA) {
             ttl = ttl.min(Duration::from_secs(u64::from(record.ttl)));
         }
-    }
-    if matches!(trust, Trust::Bogus(_)) {
-        // A broken chain of trust is not something to fast-start from.
-        return None;
-    }
-    if matches!(trust, Trust::Insecure) {
-        // Provably unsigned: remembered as such, no DS in the referral.
-        cacheable_trust = Trust::Insecure;
-    }
-    if !matches!(trust, Trust::Secure(_)) && matches!(cacheable_trust, Trust::Off) {
-        // Learned without validation (CD / no anchors): the entry is only
-        // usable by later non-validating resolutions.
-        cacheable_trust = Trust::Off;
     }
     // (`servers` are already-filtered address candidates; the glue records
     // that produced them share their TTL budget with the NS records above.)
@@ -189,6 +216,14 @@ fn covered_type(record: &Record) -> Option<RecordType> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::dnssec::status::BogusReason;
+    use crate::dnssec::{DelegationTrust, KeysOutcome, TrustAnchors, validate_dnskey_rrset};
+    use dnscraft_proto::dnssec::{key_tag, rrsig_signing_input};
+    use ring::signature::KeyPair;
+    use std::sync::Arc;
+    use std::time::UNIX_EPOCH;
+
+    const NOW_UNIX: u64 = 1_700_000_000;
 
     fn name(text: &str) -> Name {
         Name::from_ascii(text).unwrap()
@@ -196,6 +231,105 @@ mod tests {
 
     fn addr(last: u8) -> SocketAddr {
         ([192, 0, 2, last], 53).into()
+    }
+
+    fn ds(cut: &Name, ttl: u32, tag: u16) -> Record {
+        Record {
+            name: cut.clone(),
+            class: dnscraft_proto::Class::IN,
+            ttl,
+            rdata: RData::DS {
+                key_tag: tag,
+                algorithm: 13,
+                digest_type: 2,
+                digest: Box::from(&[0u8][..]),
+            },
+        }
+    }
+
+    fn ns(cut: &Name, ttl: u32) -> Record {
+        Record {
+            name: cut.clone(),
+            class: dnscraft_proto::Class::IN,
+            ttl,
+            rdata: RData::NS(name("ns1.example.test.")),
+        }
+    }
+
+    fn ds_rrsig(cut: &Name, expiration: u32) -> Record {
+        Record {
+            name: cut.clone(),
+            class: dnscraft_proto::Class::IN,
+            ttl: 300,
+            rdata: RData::RRSIG {
+                type_covered: RecordType::DS,
+                algorithm: 13,
+                labels: 2,
+                original_ttl: 300,
+                expiration,
+                inception: 1_000_000_000,
+                key_tag: 7,
+                signer_name: name("test."),
+                signature: Vec::new().into(),
+            },
+        }
+    }
+
+    /// A `Trust::Secure` value: DNSKEY RRset validated against an anchor.
+    fn secure_trust() -> Trust {
+        use ring::signature::Ed25519KeyPair;
+        const ALG: u8 = 15;
+        let kp = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let pubkey = kp.public_key().as_ref().to_vec();
+        let zone = name("example.test.");
+        let dnskey = Record {
+            name: zone.clone(),
+            class: dnscraft_proto::Class::IN,
+            ttl: 300,
+            rdata: RData::DNSKEY {
+                flags: 257,
+                protocol: 3,
+                algorithm: ALG,
+                public_key: pubkey.clone().into(),
+            },
+        };
+        let tag = key_tag(257, 3, ALG, &pubkey);
+        let mut rdata = RData::RRSIG {
+            type_covered: RecordType::DNSKEY,
+            algorithm: ALG,
+            labels: 2,
+            original_ttl: 300,
+            expiration: 2_000_000_000,
+            inception: 1_000_000_000,
+            key_tag: tag,
+            signer_name: zone.clone(),
+            signature: Vec::new().into(),
+        };
+        let input = rrsig_signing_input(&rdata, std::slice::from_ref(&dnskey)).unwrap();
+        let sig = kp.sign(&input).as_ref().to_vec();
+        if let RData::RRSIG { signature, .. } = &mut rdata {
+            *signature = sig.into();
+        }
+        let sig_rec = Record {
+            name: zone.clone(),
+            class: dnscraft_proto::Class::IN,
+            ttl: 300,
+            rdata,
+        };
+        let anchors = TrustAnchors::from_records(std::slice::from_ref(&dnskey)).unwrap();
+        let now = UNIX_EPOCH + Duration::from_secs(NOW_UNIX);
+        match validate_dnskey_rrset(
+            &zone,
+            &[dnskey],
+            &[sig_rec],
+            DelegationTrust::Anchors(&anchors),
+            now,
+        )
+        .unwrap()
+        {
+            KeysOutcome::Secure(k) => Trust::Secure(Arc::new(k)),
+            other => panic!("not secure: {other:?}"),
+        }
     }
 
     #[test]
@@ -290,5 +424,142 @@ mod tests {
         // NS 600, DS 300, RRSIG 10 s remaining → 10 s.
         assert_eq!(entry.servers, vec![addr(9)]);
         assert!(matches!(entry.trust, Trust::Ds(_)));
+    }
+
+    /// What is remembered for each `Trust` variant: only what the walk
+    /// validated, never the referral's records. The referral here carries a
+    /// forged DS (huge TTL, no usable RRSIG) that the walk rejected.
+    #[test]
+    fn entry_from_referral_remembers_only_the_validated_trust() {
+        let cut = name("example.test.");
+        let now = Instant::now();
+        let ds1 = ds(&cut, 300, 7);
+        let ds2 = ds(&cut, 300, 8);
+        let forged = ds(&cut, 999_999, 66);
+        let authorities = vec![ns(&cut, 600), forged, ds_rrsig(&cut, NOW_UNIX as u32 + 10)];
+        let addrs = || vec![addr(9)];
+
+        // Off (CD / no anchors): learned without validation, remembered as Off.
+        let e = entry_from_referral(&cut, addrs(), &Trust::Off, &authorities, &[], now, NOW_UNIX)
+            .unwrap();
+        assert!(matches!(e.trust, Trust::Off));
+
+        // Anchor: pending, no validated DS at hand — nothing to remember.
+        assert!(
+            entry_from_referral(
+                &cut,
+                addrs(),
+                &Trust::Anchor,
+                &authorities,
+                &[],
+                now,
+                NOW_UNIX
+            )
+            .is_none()
+        );
+
+        // Ds: the whole validated RRset is kept (key rollover), not the
+        // referral's DS; the forged TTL must not extend the entry.
+        let e = entry_from_referral(
+            &cut,
+            addrs(),
+            &Trust::Ds(vec![ds1.clone(), ds2.clone()]),
+            &authorities,
+            &[],
+            now,
+            NOW_UNIX,
+        )
+        .unwrap();
+        match &e.trust {
+            Trust::Ds(kept) => {
+                assert_eq!(kept, &vec![ds1, ds2], "all validated DS records");
+            }
+            other => panic!("expected the validated DS set, got {other:?}"),
+        }
+        // min(MAX_TTL, validated DS 300, NS 600, referral RRSIG 10 s) = 10 s.
+        assert_eq!(e.expires_at, now + Duration::from_secs(10));
+
+        // Secure (the probe established the cut): no validated DS at hand,
+        // nothing is remembered for the cut.
+        assert!(
+            entry_from_referral(
+                &cut,
+                addrs(),
+                &secure_trust(),
+                &authorities,
+                &[],
+                now,
+                NOW_UNIX
+            )
+            .is_none()
+        );
+
+        // Insecure: provably unsigned, remembered as such.
+        let e = entry_from_referral(
+            &cut,
+            addrs(),
+            &Trust::Insecure,
+            &authorities,
+            &[],
+            now,
+            NOW_UNIX,
+        )
+        .unwrap();
+        assert!(matches!(e.trust, Trust::Insecure));
+
+        // Bogus: a broken chain of trust is not remembered.
+        assert!(
+            entry_from_referral(
+                &cut,
+                addrs(),
+                &Trust::Bogus(BogusReason::NoDsProof),
+                &authorities,
+                &[],
+                now,
+                NOW_UNIX
+            )
+            .is_none()
+        );
+    }
+
+    /// A missing usable DS RRSIG in the referral must not give the entry a
+    /// longer life than the NS/glue TTLs and the hard cap.
+    #[test]
+    fn entry_lifetime_is_not_extended_by_unvalidated_records() {
+        let cut = name("example.test.");
+        let now = Instant::now();
+        let forged = ds(&cut, 999_999, 66);
+        // No DS RRSIG in the referral at all.
+        let authorities = vec![ns(&cut, 600), forged];
+        let e = entry_from_referral(
+            &cut,
+            vec![addr(9)],
+            &Trust::Insecure,
+            &authorities,
+            &[],
+            now,
+            NOW_UNIX,
+        )
+        .unwrap();
+        assert_eq!(e.expires_at, now + Duration::from_secs(600));
+
+        // A glue record shares the budget.
+        let glue = Record {
+            name: name("ns1.example.test."),
+            class: dnscraft_proto::Class::IN,
+            ttl: 120,
+            rdata: RData::A([192, 0, 2, 1].into()),
+        };
+        let e = entry_from_referral(
+            &cut,
+            vec![addr(9)],
+            &Trust::Insecure,
+            &authorities,
+            &[glue],
+            now,
+            NOW_UNIX,
+        )
+        .unwrap();
+        assert_eq!(e.expires_at, now + Duration::from_secs(120));
     }
 }

@@ -102,9 +102,25 @@ impl<'a> Context<'a> {
     /// The deepest remembered delegation covering `name`, when this
     /// resolution may use it: a validating resolution needs an entry that
     /// carries a chain of trust, not one learned without validation.
-    pub(crate) fn cached_start(&self, name: &Name, validate: bool) -> Option<Start> {
+    ///
+    /// A DS question starts at a cut strictly above `name`: RFC 4035
+    /// section 3.1.4.1 puts the DS RRset at the parent side of the cut, and
+    /// the child's own servers answer a DS question for their apex with
+    /// NODATA. For the TLD (or the root) that means starting from the root.
+    pub(crate) fn cached_start(
+        &self,
+        name: &Name,
+        validate: bool,
+        qtype: RecordType,
+    ) -> Option<Start> {
         let cache = self.delegations?;
-        let (zone, entry) = cache.covering(name, self.config.clock.instant())?;
+        let now = self.config.clock.instant();
+        let covered = if qtype == RecordType::DS {
+            cache.covering_above(name, now)
+        } else {
+            cache.covering(name, now)
+        };
+        let (zone, entry) = covered?;
         if validate && matches!(entry.trust, Trust::Off) {
             return None;
         }
@@ -602,7 +618,7 @@ fn resolve_once<'a>(
         // the cut instead of the root. When its servers turn out unusable the
         // cut is forgotten and the walk restarts from the root — a stale entry
         // costs one round trip, never the resolution.
-        let mut start = ctx.cached_start(name, validate);
+        let mut start = ctx.cached_start(name, validate, qtype);
         'attempt: loop {
             let from_hint = start.is_some();
             let mut trust = if !validate {

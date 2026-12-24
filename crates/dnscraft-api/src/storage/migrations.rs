@@ -462,6 +462,19 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // insert and shrinks the database. `DROP INDEX` is instant: no table
     // rebuild, no deploy downtime.
     "DROP INDEX IF EXISTS query_log_time_idx;",
+    // v22: OAuth refresh-token rotation (OAuth 2.1). `kind` separates refresh
+    // tokens from bearer tokens, so reuse of a rotated or revoked refresh
+    // token can revoke the actor's whole refresh-token family;
+    // `oauth_refresh_history` remembers the hashes of rotated/revoked refresh
+    // tokens (an attacker replaying one has no live row, so the history row
+    // is what identifies the family to revoke). Existing rows predate the
+    // column and keep the safe `bearer` default.
+    "ALTER TABLE tokens ADD COLUMN kind TEXT NOT NULL DEFAULT 'bearer';
+    CREATE TABLE IF NOT EXISTS oauth_refresh_history (
+        id_hash    TEXT PRIMARY KEY,
+        actor_id   TEXT NOT NULL,
+        recorded_at INTEGER NOT NULL
+    );",
 ];
 
 /// Applies every migration newer than the recorded version, then records it.
@@ -505,10 +518,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refresh_rotation_migration_adds_kind_column_and_history_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), 22);
+
+        let columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(tokens)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(columns.iter().any(|name| name == "kind"));
+
+        let history: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'oauth_refresh_history'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(history, 1);
+    }
+
+    #[test]
     fn device_id_migration_adds_column_and_index() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 21);
+        assert_eq!(schema_version(&conn).unwrap(), 22);
 
         let columns: Vec<String> = conn
             .prepare("PRAGMA table_info(query_log)")
@@ -545,7 +584,7 @@ mod tests {
     fn dashboard_rollup_migration_adds_cache_columns_and_top_n_tables() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 21);
+        assert_eq!(schema_version(&conn).unwrap(), 22);
 
         let hourly: Vec<String> = conn
             .prepare("PRAGMA table_info(stats_hourly)")
@@ -579,7 +618,7 @@ mod tests {
     fn audit_log_rejects_update_and_delete_after_v2() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 21);
+        assert_eq!(schema_version(&conn).unwrap(), 22);
 
         conn.execute(
             "INSERT INTO audit_log (
@@ -610,7 +649,7 @@ mod tests {
     fn audit_list_query_uses_v16_index() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 21);
+        assert_eq!(schema_version(&conn).unwrap(), 22);
 
         // The v16 index exists on a freshly migrated database.
         let index: i64 = conn
@@ -655,7 +694,7 @@ mod tests {
     fn time_prefix_index_dropped_by_v21() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 21);
+        assert_eq!(schema_version(&conn).unwrap(), 22);
 
         // The redundant bare time index is gone; the v18 composite stays.
         let dropped: i64 = conn

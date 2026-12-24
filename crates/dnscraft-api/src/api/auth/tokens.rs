@@ -4,8 +4,13 @@
 //! plaintext is returned exactly once by [`TokenStore::create`] (wrapped in a
 //! [`Secret`]) and only its SHA-256 hash is persisted; that hash doubles as the
 //! token id used by token-management calls. Revocation deletes the hash, so it
-//! takes effect on the next request. Expiry is optional and evaluated on the
-//! injected [`Clock`](crate::Clock) held by the [`Db`].
+//! takes effect on the next request. Every minted token carries a concrete
+//! expiry, evaluated on the injected [`Clock`](crate::Clock) held by the [`Db`].
+//!
+//! The `kind` column separates OAuth refresh tokens from bearer tokens, and
+//! `oauth_refresh_history` remembers the hashes of rotated or revoked refresh
+//! tokens: replaying one revokes the actor's whole refresh-token family
+//! (OAuth 2.1 rotation with reuse detection).
 //!
 //! Token material never appears in logs, audit records or serialized config:
 //! [`Secret`] redacts `Debug` and `Serialize`, and the one-time plaintext is
@@ -77,7 +82,8 @@ impl CreatedToken {
         self.created_at
     }
 
-    /// Expiry time (unix seconds), or `None` for a non-expiring token.
+    /// Expiry time (unix seconds). Always concrete for freshly minted
+    /// tokens; `None` only survives in legacy rows.
     pub fn expires_at(&self) -> Option<i64> {
         self.expires_at
     }
@@ -124,8 +130,16 @@ pub struct TokenSnapshot {
     pub actor_id: String,
     /// Creation time (unix seconds).
     pub created_at: i64,
-    /// Expiry time (unix seconds), or `None` for a non-expiring token.
+    /// Expiry time (unix seconds), or `None` for a legacy non-expiring row.
     pub expires_at: Option<i64>,
+    /// `bearer` (API token) or `refresh` (OAuth refresh token). Absent in
+    /// older snapshots: `bearer`.
+    #[serde(default = "default_token_kind")]
+    pub kind: String,
+}
+
+fn default_token_kind() -> String {
+    "bearer".to_owned()
 }
 
 /// Issues and validates bearer tokens against the SQLite `tokens` table.
@@ -167,8 +181,9 @@ impl TokenStore {
 
     /// Issues a token for `actor_id` with `scope`.
     ///
-    /// `ttl` is optional: `None` creates a non-expiring token, `Some(_)` must be
-    /// within `1..=max_ttl`. Only the SHA-256 hash is persisted.
+    /// `ttl` is optional: `None` issues the token with the maximum allowed
+    /// lifetime, `Some(_)` must be within `1..=max_ttl`; either way the token
+    /// gets a concrete expiry. Only the SHA-256 hash is persisted.
     pub async fn create(
         &self,
         actor_id: String,
@@ -180,7 +195,7 @@ impl TokenStore {
     }
 
     /// Issues an OAuth refresh token. [`Self::authenticate`] never accepts it,
-    /// and [`Self::authenticate_refresh`] accepts nothing else.
+    /// and [`Self::rotate_refresh`] accepts nothing else.
     pub(crate) async fn create_refresh(
         &self,
         actor_id: String,
@@ -224,7 +239,15 @@ impl TokenStore {
         let id = sha256_hex(format!("{domain}{}", plaintext.expose()).as_bytes());
         let scope_str = scope.as_str().to_owned();
         let created_at = self.db.now_unix();
-        let expires_at = ttl.map(|ttl| created_at.saturating_add(ttl.as_secs() as i64));
+        // `ttl` `None` means the maximum allowed lifetime: every minted token
+        // gets a concrete expiry, so an unattended token dies with `max_ttl`
+        // at the latest.
+        let expires_at = created_at.saturating_add(ttl.unwrap_or(self.max_ttl).as_secs() as i64);
+        let kind = if domain.is_empty() {
+            "bearer"
+        } else {
+            "refresh"
+        };
 
         let id_for_db = id.clone();
         let name_for_db = name.clone();
@@ -238,15 +261,17 @@ impl TokenStore {
                 )
                 .map_err(db_err)?;
                 conn.execute(
-                    "INSERT INTO tokens (id_hash, name, scope, actor_id, created_at, expires_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO tokens
+                         (id_hash, name, scope, actor_id, created_at, expires_at, kind)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
                         id_for_db,
                         name_for_db,
                         scope_str,
                         actor_for_db,
                         created_at,
-                        expires_at
+                        expires_at,
+                        kind
                     ],
                 )
                 .map_err(db_err)?;
@@ -262,7 +287,7 @@ impl TokenStore {
             scope,
             actor_id,
             created_at,
-            expires_at,
+            expires_at: Some(expires_at),
         })
     }
 
@@ -281,15 +306,142 @@ impl TokenStore {
             .await
     }
 
-    /// Validates an OAuth refresh token (see [`Self::create_refresh`]).
-    pub(crate) async fn authenticate_refresh(
+    /// Rotates an OAuth refresh token (the `refresh_token` grant, OAuth 2.1).
+    ///
+    /// On success the presented token is revoked and a fresh one (same actor,
+    /// same scope, same refresh storage domain) is minted **in the same
+    /// transaction**, and the old hash is remembered in
+    /// `oauth_refresh_history`. Replaying a token that was already rotated or
+    /// revoked revokes the actor's entire refresh-token family and yields
+    /// [`ControlApiError::AuthUnauthenticated`], as do unknown, expired or
+    /// non-MCP tokens. [`Self::authenticate`] never accepts a refresh token.
+    pub(crate) async fn rotate_refresh(
         &self,
         plaintext: &str,
-    ) -> Result<TokenPrincipal, ControlApiError> {
-        self.authenticate_hash(sha256_hex(
-            format!("{REFRESH_DOMAIN}{plaintext}").as_bytes(),
-        ))
-        .await
+        ttl: Duration,
+    ) -> Result<CreatedToken, ControlApiError> {
+        let now = self.db.now_unix();
+        let old_id = sha256_hex(format!("{REFRESH_DOMAIN}{plaintext}").as_bytes());
+        let new_plaintext = random_token()?;
+        let new_id = sha256_hex(format!("{REFRESH_DOMAIN}{}", new_plaintext.expose()).as_bytes());
+        let ttl = ttl.min(self.max_ttl);
+        let new_expires_at = now.saturating_add(ttl.as_secs() as i64);
+        // History entries older than the maximum lifetime can never be
+        // replayed against a live family; drop them with each rotation.
+        let history_cutoff = now.saturating_sub(self.max_ttl.as_secs() as i64);
+
+        enum RefreshOutcome {
+            Rotated(CreatedToken),
+            Reused,
+            Invalid,
+        }
+
+        let outcome = self
+            .db
+            .transaction(move |conn| {
+                conn.execute(
+                    "DELETE FROM oauth_refresh_history WHERE recorded_at <= ?1",
+                    params![history_cutoff],
+                )
+                .map_err(db_err)?;
+                let row = conn
+                    .prepare_cached(
+                        "SELECT name, actor_id, scope, expires_at FROM tokens WHERE id_hash = ?1",
+                    )
+                    .map_err(db_err)?
+                    .query_row(params![old_id], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
+                        ))
+                    })
+                    .optional()
+                    .map_err(db_err)?;
+                let Some((name, actor_id, scope_str, expires_at)) = row else {
+                    // Reuse detection: the live row is gone but the hash was
+                    // seen before (rotated or revoked), so the family is
+                    // compromised — revoke all of the actor's refresh tokens.
+                    let reused: Option<String> = conn
+                        .prepare_cached(
+                            "SELECT actor_id FROM oauth_refresh_history WHERE id_hash = ?1",
+                        )
+                        .map_err(db_err)?
+                        .query_row(params![old_id], |row| row.get(0))
+                        .optional()
+                        .map_err(db_err)?;
+                    if let Some(actor_id) = reused {
+                        revoke_refresh_family(conn, &actor_id, now)?;
+                        return Ok(RefreshOutcome::Reused);
+                    }
+                    return Ok(RefreshOutcome::Invalid);
+                };
+                if expires_at.is_some_and(|expires| now >= expires) {
+                    conn.prepare_cached("DELETE FROM tokens WHERE id_hash = ?1")
+                        .map_err(db_err)?
+                        .execute(params![old_id])
+                        .map_err(db_err)?;
+                    return Ok(RefreshOutcome::Invalid);
+                }
+                let scope = Scope::parse(&scope_str).ok_or_else(|| ControlApiError::Internal {
+                    message: format!("unknown token scope in storage: {scope_str}"),
+                })?;
+                if !matches!(scope, Scope::McpRead | Scope::McpWrite) {
+                    // Refresh tokens only ever carry an MCP scope; anything
+                    // else presented here is not a refresh token.
+                    return Ok(RefreshOutcome::Invalid);
+                }
+                // One transaction: revoke the presented token (remembering its
+                // hash for reuse detection) and mint its replacement.
+                conn.prepare_cached("DELETE FROM tokens WHERE id_hash = ?1")
+                    .map_err(db_err)?
+                    .execute(params![old_id])
+                    .map_err(db_err)?;
+                conn.prepare_cached(
+                    "INSERT OR IGNORE INTO oauth_refresh_history
+                         (id_hash, actor_id, recorded_at) VALUES (?1, ?2, ?3)",
+                )
+                .map_err(db_err)?
+                .execute(params![old_id, actor_id, now])
+                .map_err(db_err)?;
+                conn.prepare_cached(
+                    "INSERT INTO tokens
+                         (id_hash, name, scope, actor_id, created_at, expires_at, kind)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'refresh')",
+                )
+                .map_err(db_err)?
+                .execute(params![
+                    new_id,
+                    name,
+                    scope_str,
+                    actor_id,
+                    now,
+                    new_expires_at
+                ])
+                .map_err(db_err)?;
+                Ok(RefreshOutcome::Rotated(CreatedToken {
+                    plaintext: new_plaintext,
+                    id: new_id,
+                    name,
+                    scope,
+                    actor_id,
+                    created_at: now,
+                    expires_at: Some(new_expires_at),
+                }))
+            })
+            .await?;
+        match outcome {
+            RefreshOutcome::Rotated(created) => {
+                self.notify();
+                Ok(created)
+            }
+            RefreshOutcome::Reused => {
+                self.notify();
+                Err(ControlApiError::AuthUnauthenticated)
+            }
+            RefreshOutcome::Invalid => Err(ControlApiError::AuthUnauthenticated),
+        }
     }
 
     async fn authenticate_hash(&self, id: String) -> Result<TokenPrincipal, ControlApiError> {
@@ -373,7 +525,7 @@ impl TokenStore {
             .with_read_conn(|conn| {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT id_hash, name, scope, actor_id, created_at, expires_at
+                        "SELECT id_hash, name, scope, actor_id, created_at, expires_at, kind
                          FROM tokens ORDER BY id_hash",
                     )
                     .map_err(db_err)?;
@@ -386,6 +538,7 @@ impl TokenStore {
                             actor_id: row.get(3)?,
                             created_at: row.get(4)?,
                             expires_at: row.get(5)?,
+                            kind: row.get(6)?,
                         })
                     })
                     .map_err(db_err)?;
@@ -405,8 +558,9 @@ impl TokenStore {
                 conn.execute("DELETE FROM tokens", []).map_err(db_err)?;
                 for entry in &entries {
                     conn.execute(
-                        "INSERT INTO tokens (id_hash, name, scope, actor_id, created_at, expires_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        "INSERT INTO tokens
+                             (id_hash, name, scope, actor_id, created_at, expires_at, kind)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                         params![
                             entry.id_hash,
                             entry.name,
@@ -414,6 +568,7 @@ impl TokenStore {
                             entry.actor_id,
                             entry.created_at,
                             entry.expires_at,
+                            entry.kind
                         ],
                     )
                     .map_err(db_err)?;
@@ -426,18 +581,42 @@ impl TokenStore {
     /// Revokes a token by its id (the stored hash). Unknown ids yield
     /// [`ControlApiError::AuthUnknownToken`].
     ///
-    /// A successful revocation wakes the auth-snapshot push, so sub-nodes drop
-    /// the token too. Cookie sessions are unaffected.
+    /// A revoked OAuth refresh token is remembered in
+    /// `oauth_refresh_history`, so a later replay revokes the actor's whole
+    /// refresh-token family. A successful revocation wakes the auth-snapshot
+    /// push, so sub-nodes drop the token too. Cookie sessions are unaffected.
     pub async fn revoke(&self, id: &str) -> Result<(), ControlApiError> {
         let id = id.to_owned();
-        let deleted = self
+        let now = self.db.now_unix();
+        let removed = self
             .db
-            .with_conn(move |conn| {
+            .transaction(move |conn| {
+                let row = conn
+                    .query_row(
+                        "SELECT kind, actor_id FROM tokens WHERE id_hash = ?1",
+                        params![id],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                let Some((kind, actor_id)) = row else {
+                    return Ok(false);
+                };
                 conn.execute("DELETE FROM tokens WHERE id_hash = ?1", params![id])
-                    .map_err(db_err)
+                    .map_err(db_err)?;
+                if kind == "refresh" {
+                    conn.prepare_cached(
+                        "INSERT OR IGNORE INTO oauth_refresh_history
+                             (id_hash, actor_id, recorded_at) VALUES (?1, ?2, ?3)",
+                    )
+                    .map_err(db_err)?
+                    .execute(params![id, actor_id, now])
+                    .map_err(db_err)?;
+                }
+                Ok(true)
             })
             .await?;
-        if deleted == 0 {
+        if !removed {
             return Err(ControlApiError::AuthUnknownToken);
         }
         self.notify();
@@ -582,6 +761,30 @@ fn random_token() -> Result<Secret, ControlApiError> {
     Ok(Secret::new(hex(&bytes)))
 }
 
+/// Deletes every OAuth refresh token of `actor_id`, remembering their hashes
+/// so further family replays are also detected. Runs inside the caller's
+/// transaction.
+fn revoke_refresh_family(
+    conn: &rusqlite::Connection,
+    actor_id: &str,
+    now: i64,
+) -> Result<(), ControlApiError> {
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO oauth_refresh_history
+             (id_hash, actor_id, recorded_at)
+         SELECT id_hash, actor_id, ?2 FROM tokens
+         WHERE actor_id = ?1 AND kind = 'refresh'",
+    )
+    .map_err(db_err)?
+    .execute(params![actor_id, now])
+    .map_err(db_err)?;
+    conn.prepare_cached("DELETE FROM tokens WHERE actor_id = ?1 AND kind = 'refresh'")
+        .map_err(db_err)?
+        .execute(params![actor_id])
+        .map_err(db_err)?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -636,7 +839,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, created.id());
         assert_eq!(rows[0].1, "admin");
-        assert_eq!(rows[0].2, None);
+        assert!(rows[0].2.is_some(), "every minted token carries an expiry");
         assert!(!format!("{rows:?}").contains(&plaintext));
     }
 
@@ -699,5 +902,163 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "control_api.config.invalid");
+    }
+
+    /// `ttl_seconds: null` (or absent) now means the maximum allowed TTL
+    /// instead of "never expires" (backward compatible: null is accepted).
+    #[tokio::test]
+    async fn null_ttl_yields_the_maximum_allowed_expiry() {
+        let store = store().await;
+        let created = store
+            .create("u1".into(), "default".into(), Scope::Viewer, None)
+            .await
+            .unwrap();
+        let expected = created.created_at() + (365 * 24 * 3600) as i64;
+        assert_eq!(created.expires_at(), Some(expected));
+        // The token authenticates immediately (and dies with the clock).
+        let plaintext = created.plaintext().expose().to_owned();
+        assert!(store.authenticate(&plaintext).await.is_ok());
+    }
+
+    const REFRESH_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+
+    /// The refresh grant rotates: a new token is minted and the presented one
+    /// is revoked in the same transaction.
+    #[tokio::test]
+    async fn refresh_rotation_mints_a_new_token_and_kills_the_old() {
+        let store = store().await;
+        let first = store
+            .create_refresh(
+                "client-1".into(),
+                "OAuth refresh (MCP)".into(),
+                Scope::McpRead,
+                REFRESH_TTL,
+            )
+            .await
+            .unwrap();
+        let old = first.plaintext().expose().to_owned();
+
+        let rotated = store.rotate_refresh(&old, REFRESH_TTL).await.unwrap();
+        let new = rotated.plaintext().expose().to_owned();
+        assert_ne!(new, old);
+        assert_eq!(rotated.actor_id(), "client-1");
+        assert_eq!(rotated.scope(), Scope::McpRead);
+        assert_eq!(
+            rotated.expires_at(),
+            Some(rotated.created_at() + REFRESH_TTL.as_secs() as i64)
+        );
+
+        // The chain keeps rotating; only then is the consumed token replayed.
+        let chain = store.rotate_refresh(&new, REFRESH_TTL).await.unwrap();
+        assert_ne!(chain.plaintext().expose(), new);
+
+        // Replaying the consumed token revokes the whole family, so the live
+        // replacement dies with it.
+        assert!(store.rotate_refresh(&old, REFRESH_TTL).await.is_err());
+        assert!(store.rotate_refresh(&new, REFRESH_TTL).await.is_err());
+    }
+
+    /// Replaying a rotated refresh token revokes the actor's whole
+    /// refresh-token family with unauthenticated.
+    #[tokio::test]
+    async fn refresh_reuse_revokes_the_family_for_the_actor() {
+        let store = store().await;
+        let first = store
+            .create_refresh(
+                "client-1".into(),
+                "OAuth refresh (MCP)".into(),
+                Scope::McpRead,
+                REFRESH_TTL,
+            )
+            .await
+            .unwrap();
+        // A sibling refresh token of the same actor (e.g. a second consent).
+        let sibling = store
+            .create_refresh(
+                "client-1".into(),
+                "OAuth refresh (MCP)".into(),
+                Scope::McpWrite,
+                REFRESH_TTL,
+            )
+            .await
+            .unwrap();
+        // Another actor's token must survive the family revocation.
+        let bystander = store
+            .create_refresh(
+                "client-2".into(),
+                "OAuth refresh (MCP)".into(),
+                Scope::McpRead,
+                REFRESH_TTL,
+            )
+            .await
+            .unwrap();
+
+        let old = first.plaintext().expose().to_owned();
+        store.rotate_refresh(&old, REFRESH_TTL).await.unwrap();
+
+        // Replay of the consumed token: the whole family dies …
+        assert_eq!(
+            store
+                .rotate_refresh(&old, REFRESH_TTL)
+                .await
+                .unwrap_err()
+                .code(),
+            "control_api.auth.unauthenticated"
+        );
+        assert!(
+            store
+                .rotate_refresh(sibling.plaintext().expose(), REFRESH_TTL)
+                .await
+                .is_err()
+        );
+        // … but other actors keep their tokens.
+        assert!(
+            store
+                .rotate_refresh(bystander.plaintext().expose(), REFRESH_TTL)
+                .await
+                .is_ok()
+        );
+    }
+
+    /// An admin-revoked refresh token is remembered: its replay also revokes
+    /// the family.
+    #[tokio::test]
+    async fn replaying_a_revoked_refresh_token_revokes_the_family() {
+        let store = store().await;
+        let first = store
+            .create_refresh(
+                "client-1".into(),
+                "OAuth refresh (MCP)".into(),
+                Scope::McpRead,
+                REFRESH_TTL,
+            )
+            .await
+            .unwrap();
+        let sibling = store
+            .create_refresh(
+                "client-1".into(),
+                "OAuth refresh (MCP)".into(),
+                Scope::McpRead,
+                REFRESH_TTL,
+            )
+            .await
+            .unwrap();
+
+        store.revoke(first.id()).await.unwrap();
+        assert_eq!(
+            store
+                .rotate_refresh(first.plaintext().expose(), REFRESH_TTL)
+                .await
+                .unwrap_err()
+                .code(),
+            "control_api.auth.unauthenticated"
+        );
+        assert!(
+            store
+                .rotate_refresh(sibling.plaintext().expose(), REFRESH_TTL)
+                .await
+                .is_err(),
+            "revocation replay must revoke the family"
+        );
     }
 }

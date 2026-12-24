@@ -555,16 +555,17 @@ pub(crate) async fn token(State(state): State<AppState>, body: Bytes) -> Respons
         if refresh.is_empty() {
             return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
         }
-        let Ok(principal) = tokens.authenticate_refresh(refresh).await else {
+        // OAuth 2.1: the grant rotates the refresh token — the response
+        // carries a fresh one and the presented token is revoked in the same
+        // transaction. Replaying a rotated or revoked token revokes the
+        // actor's whole refresh-token family.
+        let Ok(rotated) = tokens.rotate_refresh(refresh, REFRESH_TTL).await else {
             return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
         };
-        if !matches!(principal.scope(), Scope::McpRead | Scope::McpWrite) {
-            return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
-        }
-        let scope = principal.scope();
+        let scope = rotated.scope();
         let Ok(access) = tokens
             .create(
-                principal.actor_id().to_owned(),
+                rotated.actor_id().to_owned(),
                 "OAuth (MCP)".to_owned(),
                 scope,
                 Some(ACCESS_TTL),
@@ -578,7 +579,7 @@ pub(crate) async fn token(State(state): State<AppState>, body: Bytes) -> Respons
             "token_type": "Bearer",
             "expires_in": ACCESS_TTL.as_secs(),
             "scope": scope.as_str(),
-            "refresh_token": refresh,
+            "refresh_token": rotated.plaintext().expose(),
         })
     } else {
         return oauth_error(StatusCode::BAD_REQUEST, "unsupported_grant_type");
@@ -799,7 +800,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_token_extends_access_without_rotation() {
+    async fn refresh_grant_rotates_the_refresh_token() {
         let (app, cookie) = app().await;
         let client_id = register_client(&app).await;
         let (_, headers, _) = send(
@@ -814,26 +815,100 @@ mod tests {
         let code = code_from(&headers);
         let (_, _, body) = send(&app, post_form("/oauth/token", None, token_form(&code))).await;
         let issued: Value = serde_json::from_str(&body).unwrap();
-        let refresh = issued["refresh_token"].as_str().unwrap();
+        let refresh = issued["refresh_token"].as_str().unwrap().to_owned();
         let access1 = issued["access_token"].as_str().unwrap().to_owned();
 
-        let refresh_body = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("grant_type", "refresh_token")
-            .append_pair("refresh_token", refresh)
-            .finish();
-        let (status, _, body) = send(&app, post_form("/oauth/token", None, refresh_body)).await;
+        let refresh_body = |token: &str| {
+            url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("grant_type", "refresh_token")
+                .append_pair("refresh_token", token)
+                .finish()
+        };
+        let (status, _, body) = send(
+            &app,
+            post_form("/oauth/token", None, refresh_body(&refresh)),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let json: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(json["refresh_token"], refresh);
+        let rotated = json["refresh_token"].as_str().unwrap().to_owned();
+        assert_ne!(rotated, refresh, "the refresh token must rotate");
         assert_ne!(json["access_token"].as_str().unwrap(), access1);
 
+        // The rotated token works and rotates again.
+        let (status, _, body) = send(
+            &app,
+            post_form("/oauth/token", None, refresh_body(&rotated)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: Value = serde_json::from_str(&body).unwrap();
+        let third = json["refresh_token"].as_str().unwrap().to_owned();
+        assert_ne!(third, rotated);
+
+        // Replaying the consumed token is reuse: the whole family (the live
+        // third-generation token included) is revoked with invalid_grant.
+        let (status, _, body) = send(
+            &app,
+            post_form("/oauth/token", None, refresh_body(&refresh)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["error"],
+            "invalid_grant"
+        );
+        let (status, _, _) =
+            send(&app, post_form("/oauth/token", None, refresh_body(&third))).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "reuse must revoke the whole refresh-token family"
+        );
+
         // An access token must not renew itself.
-        let access_body = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("grant_type", "refresh_token")
-            .append_pair("refresh_token", &access1)
-            .finish();
-        let (status, _, _) = send(&app, post_form("/oauth/token", None, access_body)).await;
+        let (status, _, _) = send(
+            &app,
+            post_form("/oauth/token", None, refresh_body(&access1)),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// An unknown refresh token (never issued, or expired and pruned) is a
+    /// plain invalid_grant: it must not revoke any family.
+    #[tokio::test]
+    async fn unknown_refresh_token_is_invalid_grant_without_side_effects() {
+        let (app, cookie) = app().await;
+        let client_id = register_client(&app).await;
+        let (_, headers, _) = send(
+            &app,
+            post_form(
+                "/oauth/authorize",
+                Some(&cookie),
+                consent_form(&cookie, &client_id, "allow"),
+            ),
+        )
+        .await;
+        let code = code_from(&headers);
+        let (_, _, body) = send(&app, post_form("/oauth/token", None, token_form(&code))).await;
+        let issued: Value = serde_json::from_str(&body).unwrap();
+        let refresh = issued["refresh_token"].as_str().unwrap().to_owned();
+
+        let garbage = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "refresh_token")
+            .append_pair("refresh_token", "never-issued")
+            .finish();
+        let (status, _, body) = send(&app, post_form("/oauth/token", None, garbage)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        // The unrelated live family survived the unknown-token attempt.
+        let replay = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "refresh_token")
+            .append_pair("refresh_token", &refresh)
+            .finish();
+        let (status, _, body) = send(&app, post_form("/oauth/token", None, replay)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     #[tokio::test]

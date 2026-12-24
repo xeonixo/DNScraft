@@ -6,6 +6,7 @@ mod support;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -31,6 +32,12 @@ fn udp_size_limit_classic_and_edns() {
 
     let edns_small = encode_a_query_edns(1, "example.com.", 800);
     assert_eq!(udp_size_limit(&edns_small, 1232), 800);
+
+    // RFC 6891 section 6.2.5: payloads below 512 are treated as 512, so a
+    // client advertising 0 still gets a (truncated) response.
+    let edns_zero = encode_a_query_edns(1, "example.com.", 0);
+    assert_eq!(udp_size_limit(&edns_zero, 1232), CLASSIC_UDP_LIMIT);
+    assert_eq!(udp_size_limit(&edns_zero, 4096), CLASSIC_UDP_LIMIT);
 }
 
 #[tokio::test]
@@ -84,6 +91,22 @@ async fn ipv6_loopback_fake() {
 
 #[tokio::test]
 async fn wildcard_replies_from_arrival_address() {
+    // The arrival-address leg sends to 127.0.0.2, which Linux treats as
+    // local for the whole 127/8 range; on macOS it is not a local address
+    // unless an explicit loopback alias exists
+    // (`sudo ifconfig lo0 alias 127.0.0.2 up`), so datagrams to it are
+    // never delivered and the client would time out. Skip with a notice
+    // instead of hanging when the address is not bindable on this host.
+    static BINDABLE: OnceLock<bool> = OnceLock::new();
+    let bindable = *BINDABLE
+        .get_or_init(|| std::net::TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).is_ok());
+    if !bindable {
+        eprintln!(
+            "skipped: 127.0.0.2 is not bindable on this host \
+             (macOS needs `sudo ifconfig lo0 alias 127.0.0.2 up`)"
+        );
+        return;
+    }
     let h = UdpHarness::spawn_fake(
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         fake_a_answer(Ipv4Addr::new(192, 0, 2, 55)),
@@ -225,6 +248,26 @@ async fn truncation_tc_and_classic_512() {
     let (hdr2, _) = Header::decode(&resp2).unwrap();
     assert!(hdr2.tc);
 
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn edns_payload_zero_still_gets_a_response() {
+    // RFC 6891 section 6.2.5: a payload size below 512 is treated as 512,
+    // not as an impossible limit that silently drops the response.
+    let h = UdpHarness::spawn_fake(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        fake_a_answer(Ipv4Addr::new(192, 0, 2, 55)),
+        Limits::default(),
+    )
+    .await;
+    let wire = encode_a_query_edns(31, "example.com.", 0);
+    let (resp, _) = query_udp(h.addr, &wire).await;
+    let msg = Message::decode(&resp).unwrap();
+    assert_eq!(msg.header.id, 31);
+    assert_eq!(msg.rcode(), Rcode::NOERROR);
+    assert!(!msg.answers.is_empty());
+    assert!(resp.len() <= CLASSIC_UDP_LIMIT);
     h.stop().await;
 }
 

@@ -35,7 +35,12 @@ async fn connect_small_window(addr: SocketAddr) -> TcpStream {
     sock.set_nonblocking(true).unwrap();
     match sock.connect(&addr.into()) {
         Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::WouldBlock || e.raw_os_error() == Some(115) => {}
+        // Non-blocking connect reports EINPROGRESS, not immediate success:
+        // WouldBlock (errno 115) on Linux, raw errno 36 on macOS. Any genuine
+        // failure surfaces afterwards via writable()/peer_addr() below.
+        Err(e)
+            if e.kind() == ErrorKind::WouldBlock
+                || matches!(e.raw_os_error(), Some(115) | Some(36)) => {}
         Err(e) => panic!("connect: {e}"),
     }
     let stream = TcpStream::from_std(sock.into()).unwrap();

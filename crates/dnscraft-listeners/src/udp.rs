@@ -181,10 +181,13 @@ fn is_unspecified(ip: IpAddr) -> bool {
 }
 
 /// UDP response size limit from the wire query (SPEC / N4).
+///
+/// A query advertising an EDNS payload below 512 is treated as 512
+/// (RFC 6891 section 6.2.5): the response is truncated, never dropped.
 pub fn udp_size_limit(wire: &[u8], udp_payload_max: u16) -> usize {
     match Message::decode(wire) {
         Ok(msg) => match msg.edns.as_ref() {
-            Some(edns) => usize::from(edns.udp_payload.min(udp_payload_max)),
+            Some(edns) => usize::from(edns.udp_payload.min(udp_payload_max)).max(CLASSIC_UDP_LIMIT),
             None => CLASSIC_UDP_LIMIT,
         },
         Err(_) => CLASSIC_UDP_LIMIT,

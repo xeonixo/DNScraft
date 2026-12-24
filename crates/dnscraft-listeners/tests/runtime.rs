@@ -363,11 +363,16 @@ async fn runtime_reload_keeps_tcp_connection() {
     set.apply_config(moved).await.unwrap();
 
     let write_after = write_frame(&mut stream, &encode_a_query(9, "example.com.")).await;
+    // The old connection must not answer query 9. How its closure surfaces
+    // differs by platform: on Linux the write itself fails (EPIPE/ECONNRESET);
+    // on macOS the write after the peer's FIN succeeds locally and the
+    // closure is observed as an immediate EOF/reset read. A read that either
+    // times out or errors out proves the connection is gone or unusable;
+    // only a successful frame would mean it is still being served.
+    let read_after =
+        tokio::time::timeout(Duration::from_millis(500), read_frame(&mut stream)).await;
     assert!(
-        write_after.is_err()
-            || tokio::time::timeout(Duration::from_millis(500), read_frame(&mut stream))
-                .await
-                .is_err(),
+        write_after.is_err() || matches!(read_after, Err(_) | Ok(Err(_))),
         "rebound tcp should close old connection"
     );
 

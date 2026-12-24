@@ -7,6 +7,7 @@ mod support;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -152,6 +153,29 @@ fn classify_127_0_0_2_public() -> SourceClassifier {
             SourceClass::of(ip)
         }
     })
+}
+
+/// Whether this host can bind source address `127.0.0.2`.
+///
+/// Linux always can; macOS cannot unless an explicit loopback alias exists
+/// (`sudo ifconfig lo0 alias 127.0.0.2 up`). Probing once keeps the
+/// address-dependent tests explicit about that platform precondition
+/// instead of failing with `EADDRNOTAVAIL`.
+fn public_peer_bindable() -> bool {
+    static BINDABLE: OnceLock<bool> = OnceLock::new();
+    *BINDABLE.get_or_init(|| std::net::TcpListener::bind((PUBLIC_PEER, 0)).is_ok())
+}
+
+fn skip_unless_public_peer_bindable() -> bool {
+    if public_peer_bindable() {
+        true
+    } else {
+        eprintln!(
+            "skipped: cannot bind 127.0.0.2 on this host \
+             (macOS needs `sudo ifconfig lo0 alias 127.0.0.2 up`)"
+        );
+        false
+    }
 }
 
 fn sni_gate(engine: Arc<PolicyEngine>) -> Arc<SniGate> {
@@ -654,6 +678,9 @@ async fn checkpoint_c_same_question_all_transports() {
 
 #[tokio::test]
 async fn checkpoint_c_public_admission_matrix_and_shared_ban() {
+    if !skip_unless_public_peer_bindable() {
+        return;
+    }
     install_ring();
     let (_h, engine) = policy_engine(&["phone"]).await;
     let (pem, key, _) = example_dns_cert();
@@ -798,6 +825,9 @@ async fn checkpoint_c_public_admission_matrix_and_shared_ban() {
 
 #[tokio::test]
 async fn checkpoint_c_local_listener_public_source_id_optional() {
+    if !skip_unless_public_peer_bindable() {
+        return;
+    }
     install_ring();
     let (_h, engine) = policy_engine(&["phone"]).await;
     let (pem, key, _) = example_dns_cert();
@@ -860,6 +890,9 @@ async fn fail_doq_handshake(dest: SocketAddr, from: Ipv4Addr, sni: &str) {
 
 #[tokio::test]
 async fn checkpoint_c_handshake_abort_strikes_shared_ban() {
+    if !skip_unless_public_peer_bindable() {
+        return;
+    }
     install_ring();
     let (_h, engine) = policy_engine(&["phone"]).await;
     let (pem, key, _) = example_dns_cert();

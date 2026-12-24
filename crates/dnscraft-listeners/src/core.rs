@@ -514,6 +514,12 @@ fn finish_response(args: FinishArgs<'_>) -> Option<HandleWireResult> {
     resp.header.ra = true;
     resp.header.qr = true;
     resp.header.cd = query.header.cd;
+    // RFC 6840 section 5.8: AD on the wire only when the query had AD or DO.
+    // The internal DNSSEC status stays in the decision record (query log,
+    // stats, policy); only the header bit is masked here.
+    if !(query.header.ad || query.edns.as_ref().is_some_and(|e| e.dnssec_ok)) {
+        resp.header.ad = false;
+    }
     if resp.questions.is_empty() {
         resp.questions = query.questions.clone();
     }

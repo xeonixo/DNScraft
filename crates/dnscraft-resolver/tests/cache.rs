@@ -1208,3 +1208,63 @@ async fn flush_twice_is_noop_with_zero() {
     assert_eq!(r.flush(FlushScope::Domain(www)).evicted, 0);
     assert_eq!(r.cached_bytes(), 0);
 }
+
+#[tokio::test]
+async fn cached_secure_answer_served_to_a_cd_query_clears_ad() {
+    let zones = [".", "test.", "secure.test."];
+    let h = Hierarchy::start_scenario(&DnssecScenario::new(&[ChildVariant::Secure]))
+        .await
+        .unwrap();
+    let mut config = config_for(&h);
+    config.trust_anchors = anchors_of(&h);
+    let r = Resolver::new(config).await.unwrap();
+
+    let first = resolve(
+        &r,
+        "www.secure.test.",
+        RecordType::A,
+        RequestFlags {
+            dnssec_ok: true,
+            ..RequestFlags::default()
+        },
+    )
+    .await;
+    assert_eq!(first.dnssec, DnssecStatus::Secure);
+    assert!(first.message.header.ad);
+
+    clear(&h, &zones);
+    // RFC 6840 section 5.8: a CD query is answered without the AD bit, even
+    // from an entry a validating lookup stored. The reported status stays.
+    let cd = resolve(
+        &r,
+        "www.secure.test.",
+        RecordType::A,
+        RequestFlags {
+            checking_disabled: true,
+            dnssec_ok: true,
+            client: None,
+            forward_zones: None,
+            no_cache_write: false,
+        },
+    )
+    .await;
+    assert_eq!(cd.source, AnswerSource::Cache);
+    assert_eq!(cd.dnssec, DnssecStatus::Secure);
+    assert!(!cd.message.header.ad, "AD must be clear on a CD cache hit");
+    assert_eq!(traffic(&h, &zones), 0);
+
+    // A validating hit on the same entry still sets AD.
+    let validating = resolve(
+        &r,
+        "www.secure.test.",
+        RecordType::A,
+        RequestFlags {
+            dnssec_ok: true,
+            ..RequestFlags::default()
+        },
+    )
+    .await;
+    assert_eq!(validating.source, AnswerSource::Cache);
+    assert!(validating.message.header.ad);
+    assert_eq!(traffic(&h, &zones), 0);
+}

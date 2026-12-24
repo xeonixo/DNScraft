@@ -916,6 +916,11 @@ fn present(mut answer: Answer, flags: RequestFlags, qtype: RecordType) -> Answer
     if !flags.dnssec_ok {
         strip_dnssec_records(&mut answer.message, qtype);
     }
+    // RFC 6840 section 5.8: a CD query gets no AD bit, also from a cache
+    // entry that a validating lookup stored. The reported status stays.
+    if flags.checking_disabled {
+        answer.message.header.ad = false;
+    }
     answer
 }
 

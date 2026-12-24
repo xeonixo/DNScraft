@@ -16,7 +16,7 @@ use dnscraft_policy::{
 use dnscraft_proto::{
     Class, Edns, EdnsOption, Header, Message, Name, Opcode, RData, Rcode, Record, RecordType,
 };
-use dnscraft_resolver::ExtendedError;
+use dnscraft_resolver::{DnssecStatus, ExtendedError};
 use proptest::prelude::*;
 
 fn lid() -> ListenerId {
@@ -565,6 +565,89 @@ async fn core_padding_multiple_of_468_within_limit() {
             .any(|o| matches!(o, EdnsOption::Padding(_)))
             || out.bytes.len() % PAD_BLOCK == 0
     );
+}
+
+/// A Secure resolver answer: AD set on the message, status in the decision.
+fn secure_answer_for(query: &Message) -> PolicyAnswer {
+    let mut ans = answer_for(query);
+    ans.message.header.ad = true;
+    ans.record.dnssec = Some(DnssecStatus::Secure);
+    ans
+}
+
+/// RFC 6840 section 5.8: the wire AD bit is set only when the query had AD
+/// or DO; the internal DNSSEC status (decision record) is unaffected.
+#[tokio::test]
+async fn core_ad_only_when_the_query_had_ad_or_do() {
+    // Plain query (no AD, no OPT/DO): AD cleared on the wire, for every
+    // transport that goes through handle_wire.
+    for protocol in [
+        DnsProtocol::Udp53,
+        DnsProtocol::Tcp53,
+        DnsProtocol::DoT,
+        DnsProtocol::DoH,
+        DnsProtocol::DoQ,
+    ] {
+        let size = if protocol == DnsProtocol::Udp53 {
+            512
+        } else {
+            65_535
+        };
+        let q = a_query(1);
+        let fake = FakeHandler::new(secure_answer_for(&q));
+        let out = handle_wire(&encode_query(q), meta(protocol, size, false), &fake)
+            .await
+            .unwrap();
+        let resp = Message::decode(&out.bytes).unwrap();
+        assert!(!resp.header.ad, "{protocol:?}: plain query must not get AD");
+        // Internal consumers still see the Secure status.
+        assert_eq!(
+            out.event.as_ref().unwrap().decision.dnssec,
+            Some(DnssecStatus::Secure),
+            "{protocol:?}: decision record keeps the DNSSEC status"
+        );
+    }
+
+    // Query with AD: AD kept.
+    let mut q = a_query(2);
+    q.header.ad = true;
+    let fake = FakeHandler::new(secure_answer_for(&q));
+    let out = handle_wire(
+        &encode_query(q),
+        meta(DnsProtocol::Udp53, 512, false),
+        &fake,
+    )
+    .await
+    .unwrap();
+    assert!(Message::decode(&out.bytes).unwrap().header.ad);
+
+    // Query with DO (OPT with dnssec_ok) but no AD: AD kept.
+    let mut q = a_query(3);
+    let mut edns = Edns::new(1232);
+    edns.dnssec_ok = true;
+    q.edns = Some(edns);
+    let fake = FakeHandler::new(secure_answer_for(&q));
+    let out = handle_wire(
+        &encode_query(q),
+        meta(DnsProtocol::Udp53, 1232, false),
+        &fake,
+    )
+    .await
+    .unwrap();
+    assert!(Message::decode(&out.bytes).unwrap().header.ad);
+
+    // Not-Secure answer to a query with AD: AD stays clear.
+    let mut q = a_query(4);
+    q.header.ad = true;
+    let fake = FakeHandler::new(answer_for(&q));
+    let out = handle_wire(
+        &encode_query(q),
+        meta(DnsProtocol::Udp53, 512, false),
+        &fake,
+    )
+    .await
+    .unwrap();
+    assert!(!Message::decode(&out.bytes).unwrap().header.ad);
 }
 
 #[tokio::test]

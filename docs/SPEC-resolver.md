@@ -44,7 +44,8 @@ It knows nothing about filters, clients, or listeners; it takes a `Query` and re
   zone and treated as a broken server elsewhere.
 - Per-resolution work budgets (signature verifications, NSEC3 hashes) also cover forwarded validation.
 - Result per answer: `Secure`, `Insecure`, `Bogus`, `Indeterminate`.
-- `Secure` → AD bit; `Bogus` → `SERVFAIL` with an Extended DNS Error (RFC 8914).
+- `Secure` → AD bit, only for queries that set AD or DO and never with CD (RFC 6840 section 5.8);
+  `Bogus` → `SERVFAIL` with an Extended DNS Error (RFC 8914).
 - Remembered delegations keep only the DS RRset the validator accepted, never the DS records of the
   referral itself. DS questions start above the name's own zone cut (RFC 4035 section 3.1.4.1).
 - The client's CD bit is honoured (answer passed through without validation).

@@ -941,6 +941,7 @@ version = "0.5.1"
 dependencies = [
  "criterion",
  "dnscraft-common",
+ "dnscraft-proto",
  "flate2",
  "idna",
  "proptest",

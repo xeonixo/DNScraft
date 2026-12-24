@@ -62,11 +62,6 @@ pub(crate) async fn run(ctx: &RequestContext, step: StepCtx<'_>, draft: &mut Dra
     let set_id = step.filter_set;
     let rd = ctx.flags.recursion_desired;
     let ttl = DEFAULT_BLOCK_TTL;
-    let mode = step
-        .filter
-        .snapshot()
-        .block_mode(set_id)
-        .unwrap_or_default();
 
     // Step 6: filter the safe host (skipped while protection is paused).
     if !step.paused {
@@ -74,12 +69,28 @@ pub(crate) async fn run(ctx: &RequestContext, step: StepCtx<'_>, draft: &mut Dra
             return Flow::Continue;
         };
         let now = step.clock.now();
-        match timed_filter(draft, || {
+        // One round-trip: verdict and block mode share a snapshot load.
+        let matched = match timed_filter(draft, || {
             step.filter
-                .match_name(set_id, &domain, u16::from(ctx.query.qtype), now)
+                .match_name_detailed(set_id, &domain, u16::from(ctx.query.qtype), now)
         }) {
-            Ok(Verdict::Pass) | Ok(Verdict::Allowed(_)) => {}
-            Ok(Verdict::Blocked(reason)) => {
+            Ok(m) => m,
+            Err(FilterError::UnknownSet(_)) => {
+                draft.synthetic = true;
+                draft.steps.push(DecisionStep::FilterBlocked);
+                return Flow::Answer(filter_internal_servfail(&ctx.query, rd));
+            }
+            Err(err) => {
+                warn!(error = %err, code = err.code(), "SafeSearch step 6 match_name failed");
+                draft.synthetic = true;
+                draft.steps.push(DecisionStep::FilterBlocked);
+                return Flow::Answer(filter_internal_servfail(&ctx.query, rd));
+            }
+        };
+        let mode = matched.block_mode;
+        match matched.verdict {
+            Verdict::Pass | Verdict::Allowed(_) => {}
+            Verdict::Blocked(reason) => {
                 draft.filter = Some(FilterHit {
                     reason: reason.clone(),
                     block_mode: Some(mode),
@@ -94,7 +105,7 @@ pub(crate) async fn run(ctx: &RequestContext, step: StepCtx<'_>, draft: &mut Dra
                     Some(truncate_ede_text(reason.rule.as_ref())),
                 ));
             }
-            Ok(Verdict::Rewrite(rewrite, reason)) => {
+            Verdict::Rewrite(rewrite, reason) => {
                 draft.filter = Some(FilterHit {
                     reason: reason.clone(),
                     block_mode: None,
@@ -107,17 +118,6 @@ pub(crate) async fn run(ctx: &RequestContext, step: StepCtx<'_>, draft: &mut Dra
                     }
                     _ => Flow::Answer(rewrite_answer(&ctx.query, rd, &rewrite, ttl)),
                 };
-            }
-            Err(FilterError::UnknownSet(_)) => {
-                draft.synthetic = true;
-                draft.steps.push(DecisionStep::FilterBlocked);
-                return Flow::Answer(filter_internal_servfail(&ctx.query, rd));
-            }
-            Err(err) => {
-                warn!(error = %err, code = err.code(), "SafeSearch step 6 match_name failed");
-                draft.synthetic = true;
-                draft.steps.push(DecisionStep::FilterBlocked);
-                return Flow::Answer(filter_internal_servfail(&ctx.query, rd));
             }
         }
     }

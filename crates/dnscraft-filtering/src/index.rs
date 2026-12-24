@@ -547,6 +547,19 @@ impl IndexBuilder {
                     })
                     .collect()
             };
+        // Pattern-scan gate (see [`Index::match_name`]): the best priority
+        // rank any pattern rule can reach, and whether any pattern can
+        // touch rewrites at all (a `$dnsrewrite` set/disable). Both are
+        // computed once at build so the hot path needs no per-rule scan to
+        // decide whether scanning can be skipped.
+        let pattern_min_rank = patterns
+            .iter()
+            .map(|pe| rank(pe.rule.action(), pe.rule.modifiers().important))
+            .min()
+            .unwrap_or(u8::MAX);
+        let pattern_rewrite_rules = patterns
+            .iter()
+            .any(|pe| pe.rule.modifiers().dnsrewrite.is_some());
 
         // Mark duplicates while pending is name-sorted. Entries removed by
         // `$badfilter` stay inside their name group (they are skipped, they
@@ -677,6 +690,8 @@ impl IndexBuilder {
             duplicates,
             badfiltered,
             pattern_budget_skipped: pattern_budget.skipped.iter().map(|&c| c as usize).sum(),
+            pattern_min_rank,
+            pattern_rewrite_rules,
         };
         let mut mods = mods;
         for p in &pending {
@@ -886,6 +901,12 @@ pub struct Index {
     duplicates: usize,
     badfiltered: usize,
     pattern_budget_skipped: usize,
+    /// Best (lowest) priority rank over the pattern rules; `u8::MAX` when
+    /// there are none.
+    pattern_min_rank: u8,
+    /// Whether any pattern rule carries a `$dnsrewrite` modifier (set or
+    /// disable) and can therefore change the rewrite outcome.
+    pattern_rewrite_rules: bool,
 }
 
 type Key = (u8, u32, u32, u32, u8, u32);
@@ -984,11 +1005,6 @@ impl Index {
     /// Rules removed by `$badfilter`.
     pub fn badfiltered(&self) -> usize {
         self.badfiltered
-    }
-
-    /// The kind of source `id`.
-    pub fn source_kind(&self, id: SourceId) -> Option<&SourceKind> {
-        self.kinds.get(id.0 as usize)
     }
 
     /// Memory of the domain arrays, from `size_of` and lengths.
@@ -1144,21 +1160,41 @@ impl Index {
             }
         }
 
-        for (idx, pe) in self.patterns.iter().enumerate() {
-            if !pe.rule.pattern_matches(text) {
-                continue;
+        // Pattern rules are the expensive tail: each one runs a `contains`
+        // prefilter scan over the query name, and reference sets carry
+        // thousands of them. The domain verdict above is already final
+        // unless a pattern can change the outcome, so scan only when:
+        // * the pattern set is non-empty, and
+        // * no pattern rule can beat the current provisional winner — every
+        //   pattern key carries `u32::MAX` on the matched-length component,
+        //   so a pattern needs a strictly better rank than a rule winner —
+        //   and no pattern carries `$dnsrewrite` (which could disable or
+        //   replace the winning rewrite regardless of rank).
+        if !self.patterns.is_empty() {
+            let provisional = match (best, rewrites.winner()) {
+                (Some(a), Some(b)) => Some(if a.key <= b.key { a.key } else { b.key }),
+                (a, b) => a.map(|x| x.key).or(b.map(|y| y.key)),
+            };
+            let patterns_can_win = self.pattern_rewrite_rules
+                || provisional.is_none_or(|key| self.pattern_min_rank < key.0);
+            if patterns_can_win {
+                for (idx, pe) in self.patterns.iter().enumerate() {
+                    if !pe.rule.pattern_matches(text) {
+                        continue;
+                    }
+                    let m = pe.rule.modifiers();
+                    let action = pe.rule.action();
+                    let key = (
+                        rank(action, m.important),
+                        u32::MAX,
+                        pe.source,
+                        u32::try_from(pe.rule.span().start).unwrap_or(0),
+                        1,
+                        u32::try_from(idx).unwrap_or(u32::MAX),
+                    );
+                    self.offer(m, action, text, qtype, key, &mut best, &mut rewrites);
+                }
             }
-            let m = pe.rule.modifiers();
-            let action = pe.rule.action();
-            let key = (
-                rank(action, m.important),
-                u32::MAX,
-                pe.source,
-                u32::try_from(pe.rule.span().start).unwrap_or(0),
-                1,
-                u32::try_from(idx).unwrap_or(u32::MAX),
-            );
-            self.offer(m, action, text, qtype, key, &mut best, &mut rewrites);
         }
 
         let winner = match (best, rewrites.winner()) {

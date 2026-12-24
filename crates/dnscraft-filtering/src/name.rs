@@ -3,6 +3,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use dnscraft_proto::Name;
+
 use crate::error::NameError;
 
 const MAX_LABEL: usize = 63;
@@ -56,6 +58,66 @@ impl DomainName {
             }
         }
         Ok(Self(s.to_ascii_lowercase().into_boxed_str()))
+    }
+
+    /// Builds the canonical matching form straight from a wire-format
+    /// [`Name`](dnscraft_proto::Name), without going through presentation
+    /// format: one allocation instead of the `Display` `String` plus the
+    /// lower-case copy that [`DomainName::parse`](`Self::parse`) of the same
+    /// name needs.
+    ///
+    /// Canonicalises exactly like parsing the name's text form: ASCII
+    /// lower-case, no trailing dot, labels 1–63 octets, total length at most
+    /// 253 octets, only ASCII letters, digits, `-` and `_`. A label holding
+    /// any other byte (dot, backslash, non-printable or non-ASCII — all of
+    /// which the text form would render as escapes) is rejected, the same way
+    /// `parse` rejects the escaped text. The root name is rejected as
+    /// [`NameError::Empty`].
+    pub fn from_name(name: &Name) -> Result<Self, NameError> {
+        if name.is_root() {
+            return Err(NameError::Empty);
+        }
+        // Wire length is an upper bound on the text form (sum of labels plus
+        // separators is one less than the wire form's length prefixes + root).
+        let mut s = String::with_capacity(name.wire_len());
+        let mut len = 0usize;
+        let mut first = true;
+        for label in name.labels() {
+            if first {
+                first = false;
+            } else {
+                s.push('.');
+                len += 1;
+            }
+            if label.is_empty() {
+                return Err(NameError::EmptyLabel);
+            }
+            if label.len() > MAX_LABEL {
+                return Err(NameError::LabelTooLong { len: label.len() });
+            }
+            for &b in label {
+                match b {
+                    b'A'..=b'Z' => {
+                        s.push(char::from(b + 32));
+                        len += 1;
+                    }
+                    b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => {
+                        s.push(char::from(b));
+                        len += 1;
+                    }
+                    b if b.is_ascii() => {
+                        return Err(NameError::InvalidChar { ch: char::from(b) });
+                    }
+                    b => {
+                        return Err(NameError::NonAscii { ch: char::from(b) });
+                    }
+                }
+            }
+        }
+        if len > MAX_NAME {
+            return Err(NameError::TooLong { len });
+        }
+        Ok(Self(s.into_boxed_str()))
     }
 
     /// The canonical text form (lower-case, no trailing dot).
@@ -254,5 +316,60 @@ mod tests {
         assert_eq!(ok("a.b.c").reversed(), "c.b.a");
         assert_eq!(ok("Example.com.").reversed(), "com.example");
         assert_eq!(ok("single").reversed(), "single");
+    }
+
+    #[test]
+    fn from_name_matches_parse_of_the_text_form() {
+        for text in [
+            "www.example.com",
+            "A.Mixed.CASE.Example.COM.",
+            "_dmarc.example.org",
+            "123.456",
+            "-weird-.label",
+            "a",
+        ] {
+            let name = dnscraft_proto::Name::from_ascii(text).expect("valid proto name");
+            assert_eq!(
+                DomainName::from_name(&name).expect("valid DomainName"),
+                DomainName::parse(&name.to_string()).expect("valid parse"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_name_rejects_what_parse_rejects() {
+        let root = dnscraft_proto::Name::root();
+        assert_eq!(
+            DomainName::from_name(&root).expect_err("root").code(),
+            "filter_name.empty"
+        );
+        // A label containing a dot byte renders escaped in text form; both
+        // conversions must reject it.
+        let dotted = dnscraft_proto::Name::from_ascii("a\\..b").expect("escapes allowed");
+        assert!(DomainName::parse(&dotted.to_string()).is_err());
+        assert!(DomainName::from_name(&dotted).is_err());
+        // Non-ASCII bytes: text form escapes them, parse rejects the escape.
+        let non_ascii = dnscraft_proto::Name::from_ascii("münchen.de").expect("utf-8 bytes");
+        assert!(DomainName::parse(&non_ascii.to_string()).is_err());
+        assert!(DomainName::from_name(&non_ascii).is_err());
+    }
+
+    #[test]
+    fn from_name_enforces_length_limits() {
+        let l = "a".repeat(63);
+        let ok63 = dnscraft_proto::Name::from_ascii(&format!("{l}.com")).unwrap();
+        assert!(DomainName::from_name(&ok63).is_ok());
+        // 253 text octets is the ceiling and is reachable: a proto name's
+        // wire form is text + 2, so 255 wire octets (proto's own maximum)
+        // is exactly the 253-octet text form parse accepts.
+        let n253 =
+            dnscraft_proto::Name::from_ascii(&format!("{l}.{l}.{l}.{}", "a".repeat(61))).unwrap();
+        assert_eq!(n253.wire_len(), 255);
+        assert!(DomainName::from_name(&n253).is_ok());
+        assert_eq!(
+            DomainName::from_name(&n253).unwrap(),
+            DomainName::parse(&n253.to_string()).unwrap()
+        );
     }
 }

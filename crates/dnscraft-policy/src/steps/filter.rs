@@ -29,7 +29,7 @@ pub(crate) async fn run(ctx: &RequestContext, step: StepCtx<'_>, draft: &mut Dra
     }
 
     let set_id = step.filter_set;
-    let Some(domain) = DomainName::parse(&ctx.query.name.to_string()).ok() else {
+    let Some(domain) = DomainName::from_name(&ctx.query.name).ok() else {
         draft.steps.push(DecisionStep::FilterSkipped {
             reason: "unrepresentable_name",
         });
@@ -37,11 +37,11 @@ pub(crate) async fn run(ctx: &RequestContext, step: StepCtx<'_>, draft: &mut Dra
     };
 
     let now = step.clock.now();
-    let verdict = match timed_filter(draft, || {
+    let matched = match timed_filter(draft, || {
         step.filter
-            .match_name(set_id, &domain, u16::from(ctx.query.qtype), now)
+            .match_name_detailed(set_id, &domain, u16::from(ctx.query.qtype), now)
     }) {
-        Ok(v) => v,
+        Ok(m) => m,
         Err(FilterError::UnknownSet(_)) => {
             if !UNKNOWN_SET_LOGGED.swap(true, Ordering::Relaxed) {
                 warn!(
@@ -69,11 +69,10 @@ pub(crate) async fn run(ctx: &RequestContext, step: StepCtx<'_>, draft: &mut Dra
 
     let ttl = DEFAULT_BLOCK_TTL;
     let rd = ctx.flags.recursion_desired;
-    let mode = step
-        .filter
-        .snapshot()
-        .block_mode(set_id)
-        .unwrap_or_default();
+    // One round-trip: the verdict and the block mode come from the same
+    // snapshot load.
+    let mode = matched.block_mode;
+    let verdict = matched.verdict;
 
     match verdict {
         Verdict::Pass | Verdict::Allowed(_) => Flow::Continue,
@@ -127,7 +126,8 @@ pub(crate) async fn follow_cname_rewrite(
     };
 
     // Filter the rewrite target once more; a block wins.
-    if let Ok(domain) = DomainName::parse(target.as_str()) {
+    {
+        let domain = target.clone();
         let now = step.clock.now();
         match timed_filter(draft, || {
             step.filter

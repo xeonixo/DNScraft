@@ -43,7 +43,7 @@ pub use builder::{
     BuildError, MAX_TXT_LEN, RecordTypeSel, RewriteSpec, RuleSpec, build_rule, describe_rule,
 };
 pub use clock::{Clock, ManualClock, SystemClock, wait_until};
-pub use engine::{FilterEngine, ListSelection, ListStatus, ReloadReport};
+pub use engine::{ChainMatch, FilterEngine, ListSelection, ListStatus, NameMatch, ReloadReport};
 pub use error::{FilterError, IdError, NameError, RuleError, UnsupportedKind};
 pub use fetch::{
     FetchError, FetchOutcome, Fetcher, FetcherConfig, LIST_FETCH_FAILED, LIST_TOO_LARGE,

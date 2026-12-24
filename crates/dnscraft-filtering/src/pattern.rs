@@ -179,11 +179,6 @@ impl Glob {
         self.start
     }
 
-    /// Whether the pattern must end at the end of the name (`^` or `|`).
-    pub fn is_end_anchored(&self) -> bool {
-        self.end_anchored
-    }
-
     /// A literal that every matching name contains, if there is one.
     pub fn prefilter(&self) -> Option<&str> {
         self.prefilter.as_deref()

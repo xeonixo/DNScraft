@@ -17,6 +17,7 @@ tracing = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 dnscraft-common = { path = "../dnscraft-common" }
+dnscraft-proto = { path = "../dnscraft-proto" }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 regex = "1.13.1"

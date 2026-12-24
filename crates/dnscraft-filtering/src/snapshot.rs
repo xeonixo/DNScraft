@@ -96,14 +96,14 @@ pub struct CustomFacts {
 }
 
 #[derive(Debug)]
-struct SetEntry {
+pub(crate) struct SetEntry {
     lists: Arc<SharedIndex>,
     custom: Option<Index>,
     custom_facts: CustomFacts,
     /// Service ids listed in the set config but missing from the catalog.
     unknown_services: Vec<String>,
-    block_mode: BlockMode,
-    paused_until: Option<SystemTime>,
+    pub(crate) block_mode: BlockMode,
+    pub(crate) paused_until: Option<SystemTime>,
     mcp: McpIndex,
 }
 
@@ -163,6 +163,12 @@ impl Snapshot {
     /// Ids of all sets.
     pub fn set_ids(&self) -> impl Iterator<Item = &SetId> {
         self.sets.keys()
+    }
+
+    /// The set's entry: one hash lookup that gives the engine hot path
+    /// (block mode, pause and the indexes) everything it needs.
+    pub(crate) fn set_entry(&self, set: &SetId) -> Option<&SetEntry> {
+        self.sets.get(set)
     }
 
     /// The shared list index of a set (compare with `Arc::ptr_eq`).
@@ -321,15 +327,21 @@ impl Snapshot {
             return Ok(list_v);
         };
         let custom_v = custom.match_answer_ip(ip);
-        Ok(match (verdict_rank(&custom_v), verdict_rank(&list_v)) {
-            (None, _) => list_v,
-            (Some(_), None) => custom_v,
-            (Some(c), Some(l)) if c <= l => custom_v,
-            _ => list_v,
-        })
+        Ok(better_verdict(custom_v, list_v))
     }
 
-    fn match_name_active(
+    /// Answer-IP match with the set entry already in hand (engine hot
+    /// path). Pause and set existence are the caller's business.
+    pub(crate) fn match_answer_ip_active(&self, e: &SetEntry, ip: IpAddr) -> Verdict {
+        let list_v = e.lists.index.match_answer_ip(ip);
+        let Some(custom) = &e.custom else {
+            return list_v;
+        };
+        let custom_v = custom.match_answer_ip(ip);
+        better_verdict(custom_v, list_v)
+    }
+
+    pub(crate) fn match_name_active(
         &self,
         set: &SetId,
         e: &SetEntry,
@@ -383,6 +395,25 @@ pub(crate) fn resolve_chain(
         }
     }
     first
+}
+
+/// Chain verdict from per-name verdicts that were already computed (the
+/// non-lazy twin of [`resolve_chain`], same rules):
+/// an `$important` allow or a blocking verdict on the queried name wins the
+/// whole chain, otherwise the first blocking verdict along the chain, and
+/// otherwise the queried name's verdict.
+pub(crate) fn chain_from_verdicts(verdicts: &[Verdict]) -> Verdict {
+    let Some(first) = verdicts.first() else {
+        return Verdict::Pass;
+    };
+    if is_important_allow(first) || is_blocking(first) {
+        return first.clone();
+    }
+    verdicts[1..]
+        .iter()
+        .find(|v| is_blocking(v))
+        .cloned()
+        .unwrap_or_else(|| first.clone())
 }
 
 fn is_important_allow(v: &Verdict) -> bool {
@@ -836,4 +867,71 @@ fn shared_pool(
         }
     }
     pool
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::types::{Reason, Rewrite, RuleSource, Verdict};
+
+    fn reason(important: bool) -> Reason {
+        Reason {
+            rule: Arc::from("||rule.test^"),
+            source: RuleSource::TemporaryAllow,
+            important,
+        }
+    }
+
+    fn sequences() -> Vec<Vec<Verdict>> {
+        let mk = |v: &str| match v {
+            "P" => Verdict::Pass,
+            "A" => Verdict::Allowed(reason(false)),
+            "I" => Verdict::Allowed(reason(true)),
+            "B" => Verdict::Blocked(reason(false)),
+            "b" => Verdict::Blocked(reason(true)),
+            "R" => Verdict::Rewrite(Rewrite::NoErrorEmpty, reason(false)),
+            _ => panic!("unknown verdict code {v}"),
+        };
+        [
+            vec![],
+            vec!["P"],
+            vec!["A"],
+            vec!["I"],
+            vec!["B"],
+            vec!["R"],
+            vec!["P", "P"],
+            vec!["A", "B"],
+            vec!["A", "P", "B"],
+            vec!["I", "B"],
+            vec!["B", "B"],
+            vec!["B", "I"],
+            vec!["P", "I", "B"],
+            vec!["R", "B"],
+            vec!["P", "R"],
+        ]
+        .iter()
+        .map(|seq| seq.iter().map(|c| mk(c)).collect())
+        .collect()
+    }
+
+    /// The eager per-hop resolution must agree with the lazy matcher-driven
+    /// `resolve_chain` on every sequence shape (rule 1: important allow or
+    /// block on the queried name; rule 2: first blocking hop; rule 5:
+    /// queried name's verdict otherwise).
+    #[test]
+    fn chain_from_verdicts_matches_resolve_chain() {
+        let names: Vec<DomainName> = ["a.test", "b.test", "c.test", "d.test"]
+            .iter()
+            .map(|s| DomainName::parse(s).unwrap())
+            .collect();
+        for seq in sequences() {
+            let n = seq.len().min(names.len());
+            let lazy = resolve_chain(&names[..n], |name| {
+                let i = names[..n].iter().position(|x| x == name).unwrap_or(0);
+                seq[i].clone()
+            });
+            assert_eq!(chain_from_verdicts(&seq[..n]), lazy, "{:?}", seq);
+        }
+    }
 }

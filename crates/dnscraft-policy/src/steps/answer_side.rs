@@ -36,55 +36,49 @@ pub(crate) fn run(
     let now = step.clock.now();
     let qtype = u16::from(ctx.query.qtype);
     let rd = ctx.flags.recursion_desired;
-    let mode = step
-        .filter
-        .snapshot()
-        .block_mode(set_id)
-        .unwrap_or_default();
     let ttl = DEFAULT_BLOCK_TTL;
 
     // Step 8: CNAME uncloaking.
     let chain = collect_chain_names(&ctx.query.name, &message.answers);
     if !chain.is_empty() {
-        if chain.len() > 1 {
-            let verdicts =
-                timed_filter(draft, || step.filter.match_each(set_id, &chain, qtype, now));
-            if let Ok(verdicts) = verdicts {
-                let hops = chain
-                    .iter()
-                    .zip(verdicts)
-                    .map(|(name, verdict)| ChainHop {
-                        name: name.as_str().to_owned(),
-                        verdict,
-                    })
-                    .collect();
-                let addresses = answer_ips(&message.answers).into_iter().take(8).collect();
-                draft
-                    .steps
-                    .push(DecisionStep::CnameChain { hops, addresses });
-            }
-        }
-        match timed_filter(draft, || {
-            step.filter.match_chain(set_id, &chain, qtype, now)
+        // One pass instead of two: per-hop verdicts for the log, the chain
+        // verdict derived from them, and the block mode from the same
+        // snapshot load.
+        let matched = match timed_filter(draft, || {
+            step.filter.match_chain_detailed(set_id, &chain, qtype, now)
         }) {
-            Ok(Verdict::Blocked(reason)) => {
-                return replace_blocked(
-                    draft,
-                    ctx,
-                    rd,
-                    mode,
-                    ttl,
-                    reason,
-                    DecisionStep::AnswerChainBlocked,
-                );
-            }
-            Ok(_) => {}
+            Ok(m) => m,
             Err(FilterError::UnknownSet(_)) | Err(_) => {
                 warn!(set = %set_id, "answer-side match_chain failed");
                 draft.synthetic = true;
                 draft.steps.push(DecisionStep::AnswerChainBlocked);
                 return AnswerSide::Replace(filter_internal_servfail(&ctx.query, rd));
             }
+        };
+        if chain.len() > 1 {
+            let hops = chain
+                .iter()
+                .zip(matched.hops)
+                .map(|(name, verdict)| ChainHop {
+                    name: name.as_str().to_owned(),
+                    verdict,
+                })
+                .collect();
+            let addresses = answer_ips(&message.answers).into_iter().take(8).collect();
+            draft
+                .steps
+                .push(DecisionStep::CnameChain { hops, addresses });
+        }
+        if let Verdict::Blocked(reason) = matched.verdict {
+            return replace_blocked(
+                draft,
+                ctx,
+                rd,
+                matched.block_mode,
+                ttl,
+                reason,
+                DecisionStep::AnswerChainBlocked,
+            );
         }
     }
 
@@ -92,6 +86,8 @@ pub(crate) fn run(
     for ip in answer_ips(&message.answers) {
         match timed_filter(draft, || step.filter.match_answer_ip(set_id, ip, now)) {
             Ok(Verdict::Blocked(reason)) => {
+                // Rare path: fetch the block mode only now.
+                let mode = step.filter.block_mode(set_id);
                 return replace_blocked(
                     draft,
                     ctx,
@@ -142,7 +138,7 @@ fn replace_blocked(
 /// Qname plus each CNAME target in answer order (owners followed within the section).
 fn collect_chain_names(qname: &Name, answers: &[Record]) -> Vec<DomainName> {
     let mut out = Vec::new();
-    if let Ok(d) = DomainName::parse(&qname.to_string()) {
+    if let Ok(d) = DomainName::from_name(qname) {
         out.push(d);
     }
     let mut current = qname.clone();
@@ -153,7 +149,7 @@ fn collect_chain_names(qname: &Name, answers: &[Record]) -> Vec<DomainName> {
         let RData::CNAME(target) = &rec.rdata else {
             continue;
         };
-        if let Ok(d) = DomainName::parse(&target.to_string()) {
+        if let Ok(d) = DomainName::from_name(target) {
             out.push(d);
         }
         current = target.clone();

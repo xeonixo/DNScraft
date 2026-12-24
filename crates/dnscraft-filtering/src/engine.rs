@@ -23,12 +23,12 @@ use crate::services::{
     ServiceCatalog, ServicesUpdateReport, ServicesUrls, update_services_catalog,
 };
 use crate::set::{FilterConfig, ListBodies, SnapshotError};
-use crate::snapshot::{Snapshot, SnapshotBuilder, resolve_chain};
+use crate::snapshot::{SetEntry, Snapshot, SnapshotBuilder, chain_from_verdicts, resolve_chain};
 use crate::stats::{FilterStats, StatsTable};
 use crate::store::{ListSourceSpec, ListStore, MetaError, StoreListBodies};
 use crate::temp_allow::TempAllow;
 use crate::trackers::TrackerDb;
-use crate::types::{ListId, SetId, Verdict};
+use crate::types::{BlockMode, ListId, SetId, Verdict};
 
 /// Which lists [`FilterEngine::update_lists`] should refresh.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -465,12 +465,28 @@ impl FilterEngine {
         qtype: u16,
         now: SystemTime,
     ) -> Result<Verdict, FilterError> {
-        let v = self.match_name_inner(set, name, qtype, now)?;
-        self.stats
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record(set, &v);
+        let view = self.set_view(set)?;
+        let v = view.match_one(set, name, qtype, now);
+        self.record(set, &v);
         Ok(v)
+    }
+
+    /// [`Self::match_name`] plus the set's block mode, in one snapshot load:
+    /// callers that need both skip the second `snapshot()` round-trip.
+    pub fn match_name_detailed(
+        &self,
+        set: &SetId,
+        name: &DomainName,
+        qtype: u16,
+        now: SystemTime,
+    ) -> Result<NameMatch, FilterError> {
+        let view = self.set_view(set)?;
+        let v = view.match_one(set, name, qtype, now);
+        self.record(set, &v);
+        Ok(NameMatch {
+            verdict: v,
+            block_mode: view.block_mode,
+        })
     }
 
     /// CNAME-chain match (see [`Snapshot::match_chain`]), with temporary
@@ -482,25 +498,9 @@ impl FilterEngine {
         qtype: u16,
         now: SystemTime,
     ) -> Result<Verdict, FilterError> {
-        let snap = self.snapshot();
-        if snap.shared_index(set).is_none() {
-            return Err(FilterError::UnknownSet(set.to_string()));
-        }
-        if self.effective_pause(&snap, set).is_some_and(|u| now < u) {
-            let v = Verdict::Pass;
-            self.stats
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record(set, &v);
-            return Ok(v);
-        }
-        let v = resolve_chain(names, |name| {
-            self.match_one_active(&snap, set, name, qtype, now)
-        });
-        self.stats
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record(set, &v);
+        let view = self.set_view(set)?;
+        let v = resolve_chain(names, |name| view.match_one(set, name, qtype, now));
+        self.record(set, &v);
         Ok(v)
     }
 
@@ -514,17 +514,36 @@ impl FilterEngine {
         qtype: u16,
         now: SystemTime,
     ) -> Result<Vec<Verdict>, FilterError> {
-        let snap = self.snapshot();
-        if snap.shared_index(set).is_none() {
-            return Err(FilterError::UnknownSet(set.to_string()));
-        }
-        if self.effective_pause(&snap, set).is_some_and(|u| now < u) {
-            return Ok(vec![Verdict::Pass; names.len()]);
-        }
+        let view = self.set_view(set)?;
         Ok(names
             .iter()
-            .map(|name| self.match_one_active(&snap, set, name, qtype, now))
+            .map(|name| view.match_one(set, name, qtype, now))
             .collect())
+    }
+
+    /// [`Self::match_each`] and [`Self::match_chain`] combined into a single
+    /// pass: per-hop verdicts, the chain verdict derived from them (same
+    /// rules as [`Snapshot::match_chain`]) and the set's block mode, from one
+    /// snapshot load. Counters increment once, with the chain verdict.
+    pub fn match_chain_detailed(
+        &self,
+        set: &SetId,
+        names: &[DomainName],
+        qtype: u16,
+        now: SystemTime,
+    ) -> Result<ChainMatch, FilterError> {
+        let view = self.set_view(set)?;
+        let hops: Vec<Verdict> = names
+            .iter()
+            .map(|name| view.match_one(set, name, qtype, now))
+            .collect();
+        let verdict = chain_from_verdicts(&hops);
+        self.record(set, &verdict);
+        Ok(ChainMatch {
+            hops,
+            verdict,
+            block_mode: view.block_mode,
+        })
     }
 
     /// IP-answer match with counters (temporary allows do not apply to IPs).
@@ -534,17 +553,22 @@ impl FilterEngine {
         ip: IpAddr,
         now: SystemTime,
     ) -> Result<Verdict, FilterError> {
-        let snap = self.snapshot();
-        let v = if self.effective_pause(&snap, set).is_some_and(|u| now < u) {
+        let view = self.set_view(set)?;
+        let v = if view.paused(now) {
             Verdict::Pass
         } else {
-            snap.match_answer_ip(set, ip, now)?
+            view.entry(set)
+                .map_or(Verdict::Pass, |e| view.match_ip(e, ip))
         };
-        self.stats
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record(set, &v);
+        self.record(set, &v);
         Ok(v)
+    }
+
+    /// Block mode of `set` ([`BlockMode::default`] when the set is unknown or
+    /// has none). One snapshot load. Prefer the `block_mode` carried by the
+    /// `*_detailed` match results on hot paths.
+    pub fn block_mode(&self, set: &SetId) -> BlockMode {
+        self.snapshot().block_mode(set).unwrap_or_default()
     }
 
     /// Pauses `set` until `until` (or resumes with `None`) immediately.
@@ -832,53 +856,45 @@ impl FilterEngine {
         }
     }
 
-    fn match_name_inner(
-        &self,
-        set: &SetId,
-        name: &DomainName,
-        qtype: u16,
-        now: SystemTime,
-    ) -> Result<Verdict, FilterError> {
+    /// Everything one match against `set` needs, acquired with a single
+    /// snapshot load and one lock read per map: the snapshot, the effective
+    /// pause deadline, the block mode and the temporary allows (their read
+    /// guard is held for the whole call, so per-name checks take no further
+    /// locks). Unknown set → [`FilterError::UnknownSet`].
+    pub(crate) fn set_view(&self, set: &SetId) -> Result<SetView<'_>, FilterError> {
         let snap = self.snapshot();
-        if snap.shared_index(set).is_none() {
+        let Some(entry) = snap.set_entry(set) else {
             return Err(FilterError::UnknownSet(set.to_string()));
-        }
-        if self.effective_pause(&snap, set).is_some_and(|u| now < u) {
-            return Ok(Verdict::Pass);
-        }
-        if let Some(v) = self.temp_verdict(set, name, now) {
-            return Ok(v);
-        }
-        snap.match_name(set, name, qtype, now)
-    }
-
-    fn match_one_active(
-        &self,
-        snap: &Snapshot,
-        set: &SetId,
-        name: &DomainName,
-        qtype: u16,
-        now: SystemTime,
-    ) -> Verdict {
-        if let Some(v) = self.temp_verdict(set, name, now) {
-            return v;
-        }
-        match snap.match_name(set, name, qtype, now) {
-            Ok(v) => v,
-            Err(_) => Verdict::Pass,
-        }
-    }
-
-    fn temp_verdict(&self, set: &SetId, name: &DomainName, now: SystemTime) -> Option<Verdict> {
-        let guard = self
+        };
+        let overlay = self
+            .pauses
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(set)
+            .copied();
+        let paused_until = match (overlay, entry.paused_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let block_mode = entry.block_mode;
+        let temps = self
             .temps
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let list = guard.get(set)?;
-        list.iter()
-            .rev()
-            .find(|a| a.matches(name, now))
-            .map(TempAllow::to_verdict)
+        Ok(SetView {
+            snap,
+            paused_until,
+            block_mode,
+            temps,
+        })
+    }
+
+    /// Records one verdict into the counters (one lock read per call).
+    fn record(&self, set: &SetId, verdict: &Verdict) {
+        self.stats
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(set, verdict);
     }
 
     /// Fetches the catalog; on success replaces the in-memory catalog and
@@ -916,6 +932,85 @@ impl FilterEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(code);
         }
         report
+    }
+}
+
+/// A name-match verdict plus the set's block mode, from a single
+/// [`FilterEngine`] round-trip (match and mode lookup share one snapshot).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameMatch {
+    /// The match verdict.
+    pub verdict: Verdict,
+    /// The set's block mode ([`BlockMode::default`] when the set has none).
+    pub block_mode: BlockMode,
+}
+
+/// Per-hop and overall CNAME-chain verdicts plus the set's block mode, from a
+/// single pass: [`FilterEngine::match_each`] and [`FilterEngine::match_chain`]
+/// combined, with the chain verdict derived from the per-hop verdicts by the
+/// same rules [`Snapshot::match_chain`] documents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainMatch {
+    /// One verdict per input name, in order (see [`FilterEngine::match_each`]).
+    pub hops: Vec<Verdict>,
+    /// The overall chain verdict (see [`FilterEngine::match_chain`]).
+    pub verdict: Verdict,
+    /// The set's block mode ([`BlockMode::default`] when the set has none).
+    pub block_mode: BlockMode,
+}
+
+/// One set's matching inputs held for the duration of a match call: the
+/// snapshot, the effective pause deadline, the block mode and the
+/// temporary-allow read guard. Internal hot-path accessor behind
+/// [`FilterEngine::set_view`].
+pub(crate) struct SetView<'a> {
+    /// Snapshot pinned for the whole call.
+    snap: Arc<Snapshot>,
+    /// Combined overlay + configured pause deadline.
+    paused_until: Option<SystemTime>,
+    /// Block mode captured with the same lookup that validated the set.
+    block_mode: BlockMode,
+    /// Temporary allows; held so per-name checks need no further locking.
+    temps: std::sync::RwLockReadGuard<'a, HashMap<SetId, Vec<TempAllow>>>,
+}
+
+impl SetView<'_> {
+    /// The set entry of the pinned snapshot (one hash lookup per call).
+    fn entry(&self, set: &SetId) -> Option<&SetEntry> {
+        self.snap.set_entry(set)
+    }
+
+    /// Whether the set is paused at `now`.
+    fn paused(&self, now: SystemTime) -> bool {
+        self.paused_until.is_some_and(|u| now < u)
+    }
+
+    /// One active match: pause → temporary allow → snapshot rules.
+    /// Mirrors the old `match_name_inner` / `match_one_active` pair.
+    fn match_one(&self, set: &SetId, name: &DomainName, qtype: u16, now: SystemTime) -> Verdict {
+        if self.paused(now) {
+            return Verdict::Pass;
+        }
+        if let Some(v) = self.temp_verdict(set, name, now) {
+            return v;
+        }
+        self.entry(set).map_or(Verdict::Pass, |e| {
+            self.snap.match_name_active(set, e, name, qtype, now)
+        })
+    }
+
+    /// Answer-IP match (no temporary allows) on the pinned snapshot.
+    fn match_ip(&self, e: &SetEntry, ip: IpAddr) -> Verdict {
+        self.snap.match_answer_ip_active(e, ip)
+    }
+
+    /// Verdict of an active temporary allow for `name`, if any.
+    fn temp_verdict(&self, set: &SetId, name: &DomainName, now: SystemTime) -> Option<Verdict> {
+        let list = self.temps.get(set)?;
+        list.iter()
+            .rev()
+            .find(|a| a.matches(name, now))
+            .map(TempAllow::to_verdict)
     }
 }
 
@@ -1252,6 +1347,72 @@ mod tests {
         };
         assert_eq!(created("a.example"), at(1_000));
         assert_eq!(created("b.example"), at(1_010));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detailed_match_accessors_agree_with_the_plain_apis() {
+        let dir = std::env::temp_dir().join(format!("dnscraft-engine-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock = Arc::new(ManualClock::new(at(1_000)));
+        let store =
+            ListStore::open_with(&dir, StoreConfig::default(), Arc::clone(&clock) as _).unwrap();
+        let set = SetId::new("s").unwrap();
+        let cfg = FilterConfig {
+            sets: vec![FilterSetConfig {
+                custom_rules: "||ads.example^\n||tracker.example^".to_owned(),
+                block_mode: BlockMode::NullIp,
+                ..FilterSetConfig::new(set.clone(), "s")
+            }],
+            ..FilterConfig::default()
+        };
+        let eng = FilterEngine::open_without_scheduler(cfg, store, clock.clone()).unwrap();
+        let now = at(1_000);
+        let qtype = 1;
+
+        // Name match: verdict equals match_name, block mode equals the
+        // snapshot lookup the policy layer used to do by hand.
+        let d = DomainName::parse("ads.example").unwrap();
+        let detailed = eng.match_name_detailed(&set, &d, qtype, now).unwrap();
+        assert_eq!(
+            detailed.verdict,
+            eng.match_name(&set, &d, qtype, now).unwrap()
+        );
+        assert_eq!(
+            detailed.block_mode,
+            eng.snapshot().block_mode(&set).unwrap_or_default()
+        );
+
+        // Chain: hops equal match_each, verdict equals match_chain.
+        let chain = [
+            DomainName::parse("page.example").unwrap(),
+            DomainName::parse("tracker.example").unwrap(),
+        ];
+        let m = eng.match_chain_detailed(&set, &chain, qtype, now).unwrap();
+        assert_eq!(m.hops, eng.match_each(&set, &chain, qtype, now).unwrap());
+        assert_eq!(
+            m.verdict,
+            eng.match_chain(&set, &chain, qtype, now).unwrap()
+        );
+        assert!(matches!(m.verdict, Verdict::Blocked(_)));
+
+        // A paused set passes every hop and the whole chain.
+        eng.set_paused_until(&set, Some(at(2_000))).unwrap();
+        let m = eng.match_chain_detailed(&set, &chain, qtype, now).unwrap();
+        assert_eq!(m.hops, vec![Verdict::Pass, Verdict::Pass]);
+        assert_eq!(m.verdict, Verdict::Pass);
+
+        // Unknown sets error exactly like the plain APIs.
+        let missing = SetId::new("missing").unwrap();
+        assert!(eng.match_name_detailed(&missing, &d, qtype, now).is_err());
+        assert!(eng.match_name(&missing, &d, qtype, now).is_err());
+        assert!(
+            eng.match_chain_detailed(&missing, &chain, qtype, now)
+                .is_err()
+        );
+        assert!(eng.match_chain(&missing, &chain, qtype, now).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

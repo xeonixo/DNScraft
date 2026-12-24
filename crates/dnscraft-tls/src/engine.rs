@@ -341,18 +341,24 @@ impl TlsEngine {
     ///
     /// Prefer [`Self::status_async`] from async code (this may block briefly).
     pub fn status(&self) -> TlsStatus {
-        self.inner.status.blocking_read().clone()
+        let expiry_warn = self.inner.config.blocking_read().expiry_warn;
+        let mut status = self.inner.status.blocking_read().clone();
+        status.refresh_expiry(self.inner.clock.now(), expiry_warn);
+        status
     }
 
     /// Async status read.
     pub async fn status_async(&self) -> TlsStatus {
-        self.inner.status.read().await.clone()
+        let expiry_warn = self.inner.config.read().await.expiry_warn;
+        let mut status = self.inner.status.read().await.clone();
+        status.refresh_expiry(self.inner.clock.now(), expiry_warn);
+        status
     }
 
     /// Days-to-expiry gauge and renewal success/failure totals.
     pub async fn metrics(&self) -> TlsMetrics {
         TlsMetrics {
-            days_to_expiry: self.inner.status.read().await.days_to_expiry,
+            days_to_expiry: self.status_async().await.days_to_expiry,
             renew_success_total: self.inner.renew_success.load(Ordering::Relaxed),
             renew_failure_total: self.inner.renew_failure.load(Ordering::Relaxed),
         }
@@ -1314,9 +1320,9 @@ impl EngineInner {
                 st.dyndns_stale = false;
                 st.last_dyndns_success = Some(now);
                 st.next_dyndns_at = Some(next);
-                if result.changed {
-                    st.last_error = None;
-                }
+                // Drops an earlier DynDNS error but keeps a certificate error:
+                // only the latter is persisted.
+                st.last_error = self.store.load_state().last_error;
             }
             Err(e) => {
                 let mut st = self.status.write().await;

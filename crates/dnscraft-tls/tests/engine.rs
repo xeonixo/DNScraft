@@ -803,6 +803,99 @@ async fn unreachable_echo_marks_dyndns_stale_with_echo_error() {
 }
 
 #[tokio::test]
+async fn dyndns_error_clears_on_the_next_success_even_without_an_ip_change() {
+    let data = temp_dir("dyndns-recovers");
+    let (mock, _ns) = mock_cf_with_ns().await;
+    let echo = MockEcho::start(std::iter::repeat_n(trace_body("203.0.113.71"), 20)).await;
+    let mut cfg = base_cfg();
+    cfg.acme.enabled = false;
+    cfg.dyndns.enabled = false;
+    cfg.validate_with_token(|_| Ok(Secret::new(TOKEN))).unwrap();
+    let engine = TlsEngine::open_with(
+        cfg.clone(),
+        &data,
+        clock(),
+        EngineDeps {
+            allow_http_for_tests: true,
+            acme: Arc::new(FakeAcmeDirectory::new()),
+            cloudflare_base_url: Some(mock.base_url()),
+            echo: EchoClient::unbound().unwrap(),
+            token: Secret::new(TOKEN),
+        },
+    )
+    .unwrap();
+
+    cfg.dyndns.enabled = true;
+    cfg.dyndns.ipv6 = false;
+    cfg.dyndns.echo_url = echo.url();
+    engine.apply_config(cfg).await.unwrap();
+
+    engine.dyndns_now().await.expect("first pass");
+    // Not a one-shot failure: the background loop may run a pass in between.
+    echo.set_bodies([]).await;
+    engine.dyndns_now().await.expect_err("echo fails");
+    assert!(engine.status_async().await.last_error.is_some());
+    echo.set_bodies(std::iter::repeat_n(trace_body("203.0.113.71"), 20))
+        .await;
+    let again = engine.dyndns_now().await.expect("echo is back");
+    assert!(!again.changed);
+    assert_eq!(engine.status_async().await.last_error, None);
+
+    drop(engine);
+    let _ = fs::remove_dir_all(&data);
+}
+
+#[tokio::test]
+async fn expiry_follows_the_clock_without_any_certificate_event() {
+    let data = temp_dir("expiry-clock");
+    let (chain, key) = self_signed();
+    let mut cfg = base_cfg();
+    cfg.acme.enabled = false;
+    cfg.dyndns.enabled = false;
+    let clock = clock();
+    let engine = TlsEngine::open_with(
+        cfg,
+        &data,
+        clock.clone(),
+        EngineDeps {
+            allow_http_for_tests: true,
+            acme: Arc::new(FakeAcmeDirectory::new()),
+            cloudflare_base_url: Some("http://127.0.0.1:1/client/v4".into()),
+            echo: EchoClient::unbound().unwrap(),
+            token: Secret::new(TOKEN),
+        },
+    )
+    .unwrap();
+    engine
+        .upload_manual_cert(
+            &String::from_utf8(chain).unwrap(),
+            &Secret::new(String::from_utf8(key).unwrap()),
+            "",
+        )
+        .await
+        .unwrap();
+    let status = engine.status_async().await;
+    assert!(!status.cert_expired && !status.cert_expiring);
+
+    let left = status
+        .not_after
+        .unwrap()
+        .duration_since(dnscraft_tls::Clock::now(&*clock))
+        .unwrap();
+    clock.advance(left - Duration::from_secs(86_400));
+    let status = engine.status_async().await;
+    assert!(status.cert_expiring);
+    assert_eq!(status.days_to_expiry, Some(1));
+
+    clock.advance(Duration::from_secs(2 * 86_400));
+    assert!(engine.status_async().await.cert_expired);
+    assert_eq!(engine.metrics().await.days_to_expiry, Some(-1));
+
+    drop(engine);
+    let _ = fs::remove_dir_all(&data);
+}
+
+#[tokio::test]
 async fn partial_dyndns_write_failure_keeps_audit_for_successful_writes() {
     let data = temp_dir("partial-audit");
     let (mock, _ns) = mock_cf_with_ns().await;

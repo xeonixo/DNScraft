@@ -294,11 +294,18 @@ impl TlsStatus {
         s.chain = cert.detail.chain.clone();
         s.source = cert.meta.source;
         s.identifiers = cert.identifiers.clone();
-        s.days_to_expiry = Some(days_between(now, cert.not_after));
-        let (expiring, expired) = cert_flags(cert.not_after, now, expiry_warn);
-        s.cert_expiring = expiring;
-        s.cert_expired = expired;
+        s.refresh_expiry(now, expiry_warn);
         s
+    }
+
+    /// Recomputes the fields that change with time alone. A snapshot is stored
+    /// only on events (start, install), so every reader must call this.
+    pub(crate) fn refresh_expiry(&mut self, now: SystemTime, expiry_warn: Duration) {
+        let Some(not_after) = self.not_after else {
+            return;
+        };
+        self.days_to_expiry = Some(days_between(now, not_after));
+        (self.cert_expiring, self.cert_expired) = cert_flags(not_after, now, expiry_warn);
     }
 }
 

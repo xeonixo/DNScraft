@@ -56,7 +56,8 @@ It knows nothing about filters, clients, or listeners; it takes a `Query` and re
   target servers instead of being resolved from the root; targets are tried in RTT order with failover.
 - DNSSEC per forward zone: `validate = false` by default (implicit negative trust anchor),
   because private zones are usually unsigned and may sit below a signed public zone.
-  `validate = true` for signed internal zones.
+  `validate = true` for signed internal zones; a wildcard answer then needs the proof that the name
+  itself does not exist (RFC 4035 section 5.3.4).
 - Loop protection: a forwarded query is never forwarded again by this resolver
   (detects misconfiguration where the remote side forwards back).
 - Answers are cached like recursive answers.

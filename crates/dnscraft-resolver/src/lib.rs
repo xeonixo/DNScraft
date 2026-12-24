@@ -781,15 +781,10 @@ impl Shared {
         let (message, answered) = self
             .exchange_forward_observed(&zone.targets, &zone.zone, &query.name, query.qtype)
             .await?;
-        let message = forward::scrub(
-            message,
-            &query.name,
-            query.qtype,
-            &zone.zone,
-            &dnssec::ValidationBudget::default(),
-        );
-        // One validation budget for the whole forwarded resolution.
+        // One validation budget for the whole forwarded resolution: scrub's
+        // relevance filter and the validation below share it.
         let budget = dnssec::ValidationBudget::default();
+        let message = forward::scrub(message, &query.name, query.qtype, &zone.zone, &budget);
         let mut caps = Vec::new();
         let status = self
             .forwarded_status(

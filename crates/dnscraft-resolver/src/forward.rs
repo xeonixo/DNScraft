@@ -13,9 +13,11 @@
 //! material fetched from the same targets and a trust anchor for the zone
 //! apex. A negative answer (NXDOMAIN or NODATA) must come with an NSEC/NSEC3
 //! proof that validates against those keys; a missing or unprovable denial is
-//! `Bogus`, never `Secure`. NXDOMAIN next to a validated RRset for the
-//! question is `Bogus` too (the rcode is not signed). A signature failure or
-//! a missing anchor is `Bogus`.
+//! `Bogus`, never `Secure`. A wildcard-expanded positive answer additionally
+//! needs a validated proof that the queried name itself does not exist
+//! (RFC 4035 section 5.3.4); an expanded NSEC/NSEC3 is a replay, not a proof.
+//! NXDOMAIN next to a validated RRset for the question is `Bogus` too (the
+//! rcode is not signed). A signature failure or a missing anchor is `Bogus`.
 //!
 //! The answer a target returns is rebuilt before it is used (see
 //! [`scrub`]): only the RRsets of the CNAME/DNAME chain from the question
@@ -44,9 +46,11 @@ use std::sync::PoisonError;
 use dnscraft_proto::{Message, Name, RData, Rcode, Record, RecordType};
 
 use crate::config::{ForwardZone, ForwardZoneId};
-use crate::dnssec::denial::{Denial, prove_nodata, prove_nxdomain, relevant};
+use crate::dnssec::denial::{
+    Denial, prove_nodata, prove_nxdomain, prove_wildcard_answer, relevant,
+};
 use crate::dnssec::status::{BogusReason, Status, rrsets};
-use crate::dnssec::walk::{TtlCap, nxdomain_contradicted};
+use crate::dnssec::walk::{TtlCap, nxdomain_contradicted, prove_by_signer};
 use crate::dnssec::{
     ChainFailure, DelegationTrust, KeysOutcome, ValidationBudget, validate_dnskey_rrset_budgeted,
     validate_rrset_budgeted,
@@ -65,11 +69,11 @@ const MAX_SCRUB_CHAIN: usize = 32;
 /// The answer section keeps the records owned by the names of the CNAME
 /// chain that starts at `qname` (RRsets of the queried type and the CNAMEs
 /// themselves, plus their RRSIGs) and the DNAMEs above those names. The
-/// authority section keeps the SOA and the NSEC/NSEC3 proof of a negative
-/// answer; a denial record is kept only when its owner or span takes part in
-/// the proof for the question. The additional section is emptied. Everything
-/// else, whatever its owner, is dropped: a forwarder is trusted for the
-/// answer to the question, not for unrelated names.
+/// authority section keeps the SOA and the NSEC/NSEC3 proof of a negative or
+/// wildcard answer; a denial record is kept only when its owner or span takes
+/// part in the proof for the question. The additional section is emptied.
+/// Everything else, whatever its owner, is dropped: a forwarder is trusted
+/// for the answer to the question, not for unrelated names.
 pub(crate) fn scrub(
     mut message: Message,
     qname: &Name,
@@ -276,8 +280,11 @@ impl Shared {
     /// trust anchor; DNSKEY is fetched from the same targets and positive
     /// in-zone RRsets are checked against it. A negative answer is `Secure`
     /// only when its NSEC/NSEC3 proof validates and proves the denial;
-    /// otherwise it is `Bogus`. The longest TTL of every validated RRset
-    /// (RFC 4035 section 5.3.3) is appended to `caps`.
+    /// otherwise it is `Bogus`. A wildcard-expanded positive answer is
+    /// `Secure` only when a validated NSEC/NSEC3 proof also shows that the
+    /// queried name itself does not exist (RFC 4035 section 5.3.4); an
+    /// expanded NSEC/NSEC3 is a replay, never a proof. The longest TTL of
+    /// every validated RRset (RFC 4035 section 5.3.3) is appended to `caps`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn forwarded_status(
         &self,
@@ -327,6 +334,9 @@ impl Shared {
         };
         let now = self.config.clock.now();
         let mut saw = false;
+        // Wildcard expansions among the answer RRsets: (owner, wildcard
+        // source, signer).
+        let mut expansions: Vec<(Name, Name, Name)> = Vec::new();
         for set in rrsets(&message.answers, &zone.zone, |_| true) {
             let owned: Vec<Record> = set.into_iter().cloned().collect();
             match validate_rrset_budgeted(&owned, &message.answers, &keys, now, budget) {
@@ -337,6 +347,13 @@ impl Shared {
                             rtype: first.rtype(),
                             max_ttl: valid.max_ttl,
                         });
+                        if let Some(source) = &valid.wildcard {
+                            expansions.push((
+                                first.name.clone(),
+                                source.clone(),
+                                valid.signer.clone(),
+                            ));
+                        }
                     }
                 }
                 Err(err) => return Ok(Status::Bogus(BogusReason::Verify(err))),
@@ -354,6 +371,38 @@ impl Shared {
         if nxdomain_contradicted(message, &zone.zone, qname, qtype) {
             return Ok(Status::Bogus(BogusReason::RcodeMismatch));
         }
+        // SOA/NSEC/NSEC3 of the authority section must carry valid signatures
+        // whenever they are present — also for a positive wildcard answer,
+        // whose proof lives there. An expanded NSEC/NSEC3 is a replay, not a
+        // proof, so only non-expanded denial records are collected.
+        let mut proofs: Vec<(Name, Record)> = Vec::new();
+        for set in rrsets(&message.authorities, &zone.zone, |r| {
+            matches!(
+                r.rtype(),
+                RecordType::SOA | RecordType::NSEC | RecordType::NSEC3
+            )
+        }) {
+            let owned: Vec<Record> = set.into_iter().cloned().collect();
+            match validate_rrset_budgeted(&owned, &message.authorities, &keys, now, budget) {
+                Ok(valid) if valid.wildcard.is_none() => {
+                    if let Some(first) = owned.first() {
+                        caps.push(TtlCap {
+                            name: first.name.clone(),
+                            rtype: first.rtype(),
+                            max_ttl: valid.max_ttl,
+                        });
+                    }
+                    proofs.extend(
+                        owned
+                            .into_iter()
+                            .filter(|r| r.rtype() != RecordType::SOA)
+                            .map(|r| (valid.signer.clone(), r)),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => return Ok(Status::Bogus(BogusReason::Verify(err))),
+            }
+        }
         let in_zone = |r: &Record| zone.zone.zone_of(&r.name);
         let answered = message.answers.iter().filter(|r| in_zone(r)).any(|r| {
             let direct = r.name == *qname
@@ -369,6 +418,18 @@ impl Shared {
         if answered {
             proved = saw;
         }
+        // RFC 4035 section 5.3.4: a wildcard-expanded positive answer needs
+        // a validated proof that the queried name itself does not exist.
+        for (owner, source, signer) in &expansions {
+            let denial = prove_by_signer(&proofs, Some(signer), |z, recs| {
+                prove_wildcard_answer(z, owner, source, recs, budget)
+            });
+            match denial {
+                Denial::Secure => {}
+                Denial::Insecure(why) => status = status.combine(Status::from_insecure(why)),
+                Denial::Bogus(reason) => return Ok(Status::Bogus(reason)),
+            }
+        }
         // The name whose non-existence (of `qtype`) needs a validated denial
         // proof: the question itself for a negative answer, or the in-zone
         // tail of a CNAME chain that ends without a record of the queried
@@ -380,31 +441,21 @@ impl Shared {
             Some(qname.clone())
         };
         if let Some(target) = nodata_at {
-            let mut proofs: Vec<Record> = Vec::new();
-            for set in rrsets(&message.authorities, &zone.zone, |r| {
-                matches!(
-                    r.rtype(),
-                    RecordType::SOA | RecordType::NSEC | RecordType::NSEC3
-                )
-            }) {
-                let owned: Vec<Record> = set.into_iter().cloned().collect();
-                match validate_rrset_budgeted(&owned, &message.authorities, &keys, now, budget) {
-                    Ok(valid) => {
-                        if let Some(first) = owned.first() {
-                            caps.push(TtlCap {
-                                name: first.name.clone(),
-                                rtype: first.rtype(),
-                                max_ttl: valid.max_ttl,
-                            });
-                        }
-                        proofs.extend(owned.into_iter().filter(|r| r.rtype() != RecordType::SOA));
-                    }
-                    Err(err) => return Ok(Status::Bogus(BogusReason::Verify(err))),
-                }
-            }
             let denial = match message.rcode() {
-                Rcode::NXDOMAIN => Some(prove_nxdomain(&zone.zone, &target, &proofs, budget)),
-                Rcode::NOERROR => Some(prove_nodata(&zone.zone, &target, qtype, &proofs, budget)),
+                Rcode::NXDOMAIN => Some(prove_by_signer(&proofs, None, |z, recs| {
+                    if z.zone_of(&target) {
+                        prove_nxdomain(z, &target, recs, budget)
+                    } else {
+                        Denial::Bogus(BogusReason::BadDenialProof)
+                    }
+                })),
+                Rcode::NOERROR => Some(prove_by_signer(&proofs, None, |z, recs| {
+                    if z.zone_of(&target) {
+                        prove_nodata(z, &target, qtype, recs, budget)
+                    } else {
+                        Denial::Bogus(BogusReason::BadDenialProof)
+                    }
+                })),
                 _ => None,
             };
             match denial {

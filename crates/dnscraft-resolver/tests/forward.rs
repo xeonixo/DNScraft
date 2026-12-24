@@ -6,15 +6,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dnscraft_proto::{Class, Message, Name, RData, Rcode, Record, RecordType};
+use dnscraft_proto::{Class, Edns, Message, Name, RData, Rcode, Record, RecordType};
 use dnscraft_resolver::dnssec::TrustAnchors;
 use dnscraft_resolver::{
     AnswerSource, DnssecStatus, ForwardZone, ForwardZoneId, ManualClock, Query, RequestFlags,
     ResolveError, Resolver, ResolverConfig, UpstreamState,
 };
-use dnscraft_testkit::Hierarchy;
+use dnscraft_testkit::{ChildVariant, Hierarchy};
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 fn name(text: &str) -> Name {
     Name::from_ascii(text).unwrap()
@@ -1381,4 +1382,264 @@ async fn apply_forward_zones_switches_routing() {
         .await
         .unwrap();
     assert_eq!(target.hits(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// DNSSEC validation of forwarded answers (forward zone with validate=true).
+// ---------------------------------------------------------------------------
+
+/// Sends one raw UDP query with DO set and returns the response.
+async fn raw_query(server: SocketAddr, qname: &str, qtype: RecordType) -> Message {
+    let mut q = Message::query(9, name(qname), qtype);
+    q.header.rd = false;
+    let mut edns = Edns::new(4096);
+    edns.dnssec_ok = true;
+    q.edns = Some(edns);
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.send_to(&q.encode().unwrap(), server).await.unwrap();
+    let mut buf = vec![0u8; 8192];
+    let (len, _) = timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    Message::decode(&buf[..len]).unwrap()
+}
+
+/// Edits a response of the zone server in flight.
+type Mutate = Arc<dyn Fn(&Name, RecordType, &mut Message) + Send + Sync>;
+
+/// A UDP proxy in front of `upstream` that lets `mutate` forge each response.
+async fn forge_proxy(upstream: SocketAddr, mutate: Mutate) -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            let Ok((len, from)) = socket.recv_from(&mut buf).await else {
+                return;
+            };
+            let q = Message::decode(&buf[..len]).unwrap();
+            let up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            up.send_to(&buf[..len], upstream).await.unwrap();
+            let mut rbuf = vec![0u8; 8192];
+            let Ok(Ok((rlen, _))) = timeout(Duration::from_secs(2), up.recv_from(&mut rbuf)).await
+            else {
+                continue;
+            };
+            let mut m = Message::decode(&rbuf[..rlen]).unwrap();
+            mutate(&q.questions[0].name, q.questions[0].qtype, &mut m);
+            if let Ok(bytes) = m.encode() {
+                let _ = socket.send_to(&bytes, from).await;
+            }
+        }
+    });
+    addr
+}
+
+fn is_denial(r: &Record) -> bool {
+    matches!(r.rtype(), RecordType::NSEC | RecordType::NSEC3)
+        || matches!(&r.rdata, RData::RRSIG { type_covered, .. }
+            if matches!(*type_covered, RecordType::NSEC | RecordType::NSEC3))
+}
+
+/// Removes every NSEC/NSEC3 record and its RRSIG from the authority section.
+fn strip_denial() -> Mutate {
+    Arc::new(|_, _, m: &mut Message| {
+        m.authorities.retain(|r| !is_denial(r));
+    })
+}
+
+/// Trust anchors for `zone` (a child of `test.`): its DS RRset from the parent.
+async fn anchors_for_zone(h: &Hierarchy, zone: &str) -> TrustAnchors {
+    let parent = h.server("test.").unwrap().addr();
+    let msg = raw_query(parent, zone, RecordType::DS).await;
+    let ds: Vec<Record> = msg
+        .answers
+        .iter()
+        .filter(|r| r.rtype() == RecordType::DS)
+        .cloned()
+        .collect();
+    assert!(!ds.is_empty(), "no DS for {zone} in the parent");
+    TrustAnchors::from_records(&ds).unwrap()
+}
+
+fn validated_forward(zone: &str, targets: Vec<SocketAddr>) -> ForwardZone {
+    ForwardZone {
+        validate: true,
+        ..forward(zone, targets)
+    }
+}
+
+/// A resolver with a validate=true forward zone for `zone` whose targets
+/// are `targets`, anchored at the zone's own DS.
+async fn validating_forward_resolver(
+    h: &Hierarchy,
+    zone: &str,
+    targets: Vec<SocketAddr>,
+) -> Resolver {
+    let mut config = config_for(h);
+    config.trust_anchors = anchors_for_zone(h, zone).await;
+    config.forward_zones = vec![validated_forward(zone, targets)];
+    Resolver::new(config).await.unwrap()
+}
+
+fn do_flags() -> RequestFlags {
+    RequestFlags {
+        dnssec_ok: true,
+        ..RequestFlags::default()
+    }
+}
+
+fn count_type(ans: &dnscraft_resolver::Answer, t: RecordType) -> usize {
+    ans.message
+        .answers
+        .iter()
+        .filter(|r| r.rtype() == t)
+        .count()
+}
+
+const SIGNED_ZONES: [(ChildVariant, &str); 2] = [
+    (ChildVariant::Secure, "secure.test."),
+    (ChildVariant::Nsec3, "nsec3.test."),
+];
+
+#[tokio::test]
+async fn forwarded_plain_signed_answer_is_secure() {
+    for (variant, zone) in SIGNED_ZONES {
+        let h = Hierarchy::start_signed(&[variant]).await.unwrap();
+        let upstream = h.server(zone).unwrap().addr();
+        let r = validating_forward_resolver(&h, zone, vec![upstream]).await;
+        let ans = r
+            .resolve(&query(&format!("www.{zone}"), RecordType::A), do_flags())
+            .await
+            .unwrap();
+        assert_eq!(ans.dnssec, DnssecStatus::Secure, "{zone}");
+        assert!(ans.message.header.ad, "{zone}");
+        assert_eq!(count_type(&ans, RecordType::A), 1, "{zone}");
+    }
+}
+
+#[tokio::test]
+async fn forwarded_wildcard_answer_with_proof_is_secure() {
+    for (variant, zone) in SIGNED_ZONES {
+        let h = Hierarchy::start_signed(&[variant]).await.unwrap();
+        let upstream = h.server(zone).unwrap().addr();
+        let r = validating_forward_resolver(&h, zone, vec![upstream]).await;
+        let ans = r
+            .resolve(&query(&format!("x.wild.{zone}"), RecordType::A), do_flags())
+            .await
+            .unwrap();
+        assert_eq!(ans.dnssec, DnssecStatus::Secure, "{zone}");
+        assert!(ans.message.header.ad, "{zone}");
+        assert_eq!(count_type(&ans, RecordType::A), 1, "{zone}");
+        assert_eq!(
+            a_rdata(&ans),
+            RData::A(Ipv4Addr::new(192, 0, 2, 99)),
+            "{zone}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn forwarded_wildcard_answer_without_proof_is_bogus() {
+    for (variant, zone) in SIGNED_ZONES {
+        let h = Hierarchy::start_signed(&[variant]).await.unwrap();
+        let upstream = h.server(zone).unwrap().addr();
+        let proxy = forge_proxy(upstream, strip_denial()).await;
+        let r = validating_forward_resolver(&h, zone, vec![proxy]).await;
+        let ans = r
+            .resolve(&query(&format!("x.wild.{zone}"), RecordType::A), do_flags())
+            .await
+            .unwrap();
+        // RFC 4035 section 5.3.4: without proof that the name itself does not
+        // exist, a wildcard expansion is not Secure.
+        assert_eq!(ans.dnssec, DnssecStatus::Bogus, "{zone}");
+        assert_eq!(ans.message.rcode(), Rcode::SERVFAIL, "{zone}");
+        assert!(!ans.message.header.ad, "{zone}");
+        assert_eq!(ans.ede.as_ref().unwrap().code, 12, "{zone}");
+    }
+}
+
+#[tokio::test]
+async fn forwarded_expanded_nsec_replay_as_nodata_is_bogus() {
+    let zone = "secure.test.";
+    let h = Hierarchy::start_signed(&[ChildVariant::Secure])
+        .await
+        .unwrap();
+    let upstream = h.server(zone).unwrap().addr();
+    // The wildcard's NSEC RRset, replayed under a name one label below the
+    // wildcard's parent: its RRSIG (labels=3) still verifies there, but the
+    // RRset is then a wildcard expansion, and a replay is not a proof.
+    let donor = raw_query(upstream, "*.wild.secure.test.", RecordType::NSEC).await;
+    let mut replay: Vec<Record> = donor
+        .answers
+        .iter()
+        .filter(|r| r.rtype() == RecordType::NSEC || r.rtype() == RecordType::RRSIG)
+        .cloned()
+        .collect();
+    assert!(
+        replay.iter().any(|r| r.rtype() == RecordType::NSEC),
+        "no NSEC at the wildcard: {:?}",
+        donor
+            .answers
+            .iter()
+            .map(|r| (r.name.to_string(), r.rtype()))
+            .collect::<Vec<_>>()
+    );
+    let qname = name("x.wild.secure.test.");
+    for r in &mut replay {
+        r.name = qname.clone();
+    }
+    let proxy = forge_proxy(
+        upstream,
+        Arc::new(move |q, t, m: &mut Message| {
+            if *q == qname && t == RecordType::AAAA {
+                m.authorities.retain(|r| !is_denial(r));
+                m.authorities.extend(replay.clone());
+            }
+        }),
+    )
+    .await;
+    let r = validating_forward_resolver(&h, zone, vec![proxy]).await;
+    let ans = r
+        .resolve(&query("x.wild.secure.test.", RecordType::AAAA), do_flags())
+        .await
+        .unwrap();
+    assert_eq!(ans.dnssec, DnssecStatus::Bogus);
+    assert_eq!(ans.message.rcode(), Rcode::SERVFAIL);
+    assert!(!ans.message.header.ad);
+}
+
+#[tokio::test]
+async fn forwarded_positive_answer_ignores_unsigned_authority_ns() {
+    let zone = "secure.test.";
+    let h = Hierarchy::start_signed(&[ChildVariant::Secure])
+        .await
+        .unwrap();
+    let upstream = h.server(zone).unwrap().addr();
+    // An unneeded unsigned authority RRset (NS) must not turn a validated
+    // positive answer bogus.
+    let proxy = forge_proxy(
+        upstream,
+        Arc::new(|q, t, m: &mut Message| {
+            if t == RecordType::A && m.rcode() == Rcode::NOERROR && !m.answers.is_empty() {
+                let _ = q;
+                m.authorities.push(Record {
+                    name: name(zone),
+                    class: Class::IN,
+                    ttl: 60,
+                    rdata: RData::NS(name("ns1.elsewhere.test.")),
+                });
+            }
+        }),
+    )
+    .await;
+    let r = validating_forward_resolver(&h, zone, vec![proxy]).await;
+    let ans = r
+        .resolve(&query(&format!("www.{zone}"), RecordType::A), do_flags())
+        .await
+        .unwrap();
+    assert_eq!(ans.dnssec, DnssecStatus::Secure);
+    assert!(ans.message.header.ad);
+    assert_eq!(count_type(&ans, RecordType::A), 1);
 }

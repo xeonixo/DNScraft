@@ -407,7 +407,7 @@ async fn validate_set(
 /// The best denial result over the proof records grouped by signer: every
 /// signer zone gets its own proof attempt, since the records of a proof must
 /// all come from the zone whose denial is shown.
-fn prove_by_signer(
+pub(crate) fn prove_by_signer(
     proofs: &[(Name, Record)],
     only: Option<&Name>,
     prove: impl Fn(&Name, &[Record]) -> Denial,

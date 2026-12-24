@@ -130,6 +130,35 @@ Without trusted proxies, Docker's userland proxy, NAT, and reverse proxies repla
 
 The control API warns at startup when it shares a DoH listener and `trusted_proxies` is empty. Prefer setting `trusted_proxies` and forwarding `X-Forwarded-For` / `X-Forwarded-Proto` from Nginx (or similar). Alternatives that preserve peer IPs: host networking (`network_mode: host`) or iptables-based publishing (the default `docker-proxy` path does not). Put the web UI behind TLS and authentication either way.
 
+## Backup and restore
+
+The built-in daily backup (off by default, Web UI settings) writes `backups/dnscraft-backup-<unix time>.sqlite` in the data directory. It holds `dnscraft.db` only, and it sits on the same disk. Copy it to **another machine**, together with the files the backup does not contain:
+
+| Path below `data_dir` | Contents | Without it |
+|---|---|---|
+| `db/dnscraft.db` | Config, accounts, API tokens, audit log, query log | Start from scratch (this is what the backup replaces) |
+| `db/cluster.db` | Registered nodes (master) | Every sub-node must join again |
+| `data/cluster/ca.pem`, `data/cluster/ca.key` | Cluster CA (master) | Every sub-node must join again |
+| `tls/` | Certificate, key, ACME account | A new certificate is ordered, or upload yours again |
+
+Also keep the TOML config and the secret files. `ca.key` and `tls/` contain private keys: store the copy accordingly. The `data/cluster/` paths are the defaults of `[cluster.tls]`.
+
+Copy the live `db/*.db` files only while DNScraft is stopped. A finished file in `backups/` can be copied at any time.
+
+**Restore a master**
+
+1. Stop DNScraft (`docker compose stop`).
+2. In `db/`, delete `dnscraft.db`, `dnscraft.db-wal` and `dnscraft.db-shm`. A leftover `-wal` file would be applied to the wrong database.
+3. Copy the backup to `db/dnscraft.db`. Put `db/cluster.db` (delete its `-wal`/`-shm` too), `data/cluster/` and `tls/` back if you have them.
+4. The files must belong to uid `10001` in the default image; keys need mode `0600`.
+5. Start DNScraft and sign in. Existing sessions are gone, passwords and API tokens still work.
+
+**Without `cluster.db` or the CA**, the master creates a new CA if both `ca.pem` and `ca.key` are missing. On each sub-node delete `ca.pem`, `node.pem` and `node.key` in `data/cluster/`, then join it again with a new token. If only one of the two CA files is there, the master refuses to start and names the missing one.
+
+**Promoting a sub-node** to master needs `db/cluster.db`, `ca.pem` and `ca.key` from the old master. A sub-node has only `ca.pem`, so `role = "master"` alone does not start.
+
+**Updating:** update one node at a time and copy the databases first. After a schema change the start can take many minutes on a slow disk; DNS on that node is down until it finishes, and stopping the container starts it over.
+
 ## Production checklist
 
 - [ ] **TLS and auth before publishing 443.** Configure `DNSCRAFT_TLS_*` or `[tls]` ACME, and do not expose the control API as plain HTTP.

@@ -42,14 +42,16 @@ impl ClusterCa {
         match (cert_path.exists(), key_path.exists()) {
             (true, true) => Self::load(cert_path, &key_path),
             (false, false) => Self::generate(cert_path, &key_path),
-            _ => Err(ClusterError::Internal {
-                message: format!(
-                    "incomplete cluster CA state at {} (cert present: {}, key present: {})",
-                    cert_path.display(),
-                    cert_path.exists(),
-                    key_path.exists()
-                ),
-            }),
+            (has_cert, _) => {
+                let missing = if has_cert { &key_path } else { cert_path };
+                Err(ClusterError::Internal {
+                    message: format!(
+                        "incomplete cluster CA state: {} is missing; restore it from the old \
+                         master's backup (deploy/README.md, \"Backup and restore\")",
+                        missing.display()
+                    ),
+                })
+            }
         }
     }
 

@@ -6,7 +6,7 @@ and DoQ. Turns each wire query into a `policy::RequestContext`, calls
 and the internet-exposure rules from SPEC.md.
 
 Formal requirements: [`SPEC-listeners.md`](../../docs/SPEC-listeners.md).
-Plan / remaining tasks: [`tasks/todo-listeners.md`](../../tasks/todo-listeners.md).
+Plan / remaining tasks: [`tasks/archive/listeners-todo.md`](../../tasks/archive/listeners-todo.md).
 
 ## Listener model
 
@@ -22,8 +22,9 @@ A listener is one of the protocols below, each with a unique `id`, a bind
 | `doq` | QUIC (RFC 9250) | yes | Client ID from SNI; stream id 0 only |
 
 `ListenerConfig` fields: `id` (`[a-z0-9-]{1,64}`), `protocol`, `address`,
-`exposure` (`local` default, `public` only for `dot`/`doh`/`doq`), and `h3`
-(`doh` only: also serve HTTP/3 on the same UDP port).
+`exposure` (`local` default, `public` only for `dot`/`doh`/`doq`), `h3`
+(`doh` only: also serve HTTP/3 on the same UDP port), `tls_policy` (optional;
+rejected on `udp53`/`tcp53`), and `nodes` (empty means every node).
 
 ## Status
 
@@ -55,7 +56,7 @@ coverage) done; **N14** minimal binary done. **Next:** Checkpoint D.
 - Fuzz targets (`listeners_handle_wire`, `listeners_doh_request`) and a criterion
   UDP benchmark (see [Benchmarks](#benchmarks) / [Fuzzing](#fuzzing))
 
-**Not implemented yet** (see [`todo-listeners.md`](../../tasks/todo-listeners.md))
+**Not implemented yet** (see [`listeners-todo.md`](../../tasks/archive/listeners-todo.md))
 
 - (none — all Checkpoint C listener items are implemented)
 
@@ -66,10 +67,12 @@ coverage) done; **N14** minimal binary done. **Next:** Checkpoint D.
 1. **Ban** — a banned public source is dropped/closed before anything else.
 2. **Public Do53** — a public source on `udp53`/`tcp53` is dropped silently (no
    `REFUSED`, no amplification).
-3. **Public-listener Client ID** — only `(exposure public, source public)` needs
-   a registered Client ID (SNI for DoT/DoQ, path for DoH); `unknown`/`absent`
-   are refused. Node hostname / apex SNI are rejected *without* a ban strike.
-4. **Rate (source)** — a token bucket per source IP (all sources).
+3. **Public-listener Client ID** — every public source needs a registered Client
+   ID (SNI for DoT/DoQ, path for DoH), whatever the listener's exposure;
+   `unknown`/`absent` are refused. Private sources may omit it. Node hostname /
+   apex SNI are rejected *without* a ban strike.
+4. **Rate (source)** — a token bucket per source (all sources). IPv4 counts per
+   address, IPv6 per /64 network. Bans use the same key.
 5. **Rate (Client ID)** — a token bucket per Client ID (public sources only).
 
 `strike(source, reason)` records ban strikes (private sources are a no-op);
@@ -97,10 +100,10 @@ admission rates restarts the affected listeners on `apply_config`.
 | `tls_handshake_timeout` | 5 s | TLS handshake deadline |
 | `max_inflight_per_listener` | 4096 | in-flight queries per listener |
 | `max_connections_per_listener` | 1024 | concurrent connections per listener |
-| `max_connections_per_source` | 32 | concurrent connections per source IP |
+| `max_connections_per_source` | 32 | concurrent connections per source IP; public IPv6 sources count per /64 |
 | `max_quic_streams_per_connection` | 64 | QUIC bidirectional streams per connection |
 | `max_queries_per_connection` | 64 | in-flight queries per TCP/DoT connection |
-| `rate_per_source` | 200/s (burst 400) | token bucket per source IP |
+| `rate_per_source` | 200/s (burst 400) | token bucket per source (IPv6 per /64) |
 | `rate_per_client_id` | 50/s (burst 100) | token bucket per Client ID (public) |
 | `public.max_tracked_sources` | 100 000 | LRU cap for rate + ban tables |
 | `public.ban_strikes` / `ban_window` / `ban_duration` | 5 / 60 s / 15 min | ban threshold / strike window / ban length |
@@ -151,6 +154,7 @@ h2 (`max_header_list_size`) and h3 (`max_field_section_size`).
 | `listeners.bind` | socket bind failed |
 | `listeners.tls.no_cert` | encrypted listener has no certificate |
 | `listeners.tls.handshake` | TLS handshake failed |
+| `listeners.tls.policy` | `tls_policy` does not apply (for example, on a plaintext listener) |
 | `listeners.admission.public_do53` | Do53 from a public source (dropped) |
 | `listeners.admission.unknown_client_id` | public listener, unknown/missing Client ID |
 | `listeners.rate_limited` | source or Client ID over its token bucket |
@@ -185,6 +189,8 @@ transport responses, not `ListenersError` codes.
 | `socket` | `bind_udp` / `bind_tcp` via `socket2` |
 | `core` | `handle_wire` / `QueryMeta` / `QueryEvent` |
 | `ddr` | RFC 9462 `_dns.resolver.arpa` SVCB / NODATA |
+| `cluster_slot` | Cluster control-plane attachment on a shared DoH `:443` listener (cluster SNI certificate, `/cluster/v1/*`) |
+| `web` | Hand-off of non-DNS HTTP requests on a local DoH listener |
 | `edns` | ECS strip, OPT echo, padding (block 468) |
 | `admission` | `SourceClass` / `Admission` / `AdmitDecision` |
 | `ratelimit` | token buckets + LRU map (internal) |

@@ -33,7 +33,7 @@ The trait exposes:
 Production wires `SystemClock`; tests advance `ManualClock` (usually with `wait_until`)
 instead of sleeping. First recorded as an architecture decision in the resolver plan
 ([tasks/archive/resolver-plan.md](../../tasks/archive/resolver-plan.md)); listeners repeat it
-as a hard rule in [tasks/todo-listeners.md](../../tasks/todo-listeners.md) ("no wall-clock
+as a hard rule in [tasks/todo-listeners.md](../../tasks/archive/listeners-todo.md) ("no wall-clock
 sleeps to wait for background work").
 
 ## Consequences
@@ -62,5 +62,5 @@ sleeps to wait for background work").
 
 - [tasks/archive/resolver-plan.md](../../tasks/archive/resolver-plan.md) — Injectable time
 - [SPEC-listeners.md](../SPEC-listeners.md) — ManualClock in testing strategy
-- [tasks/todo-listeners.md](../../tasks/todo-listeners.md) — ManualClock rule
+- [tasks/todo-listeners.md](../../tasks/archive/listeners-todo.md) — ManualClock rule
 - Clients C11b / progress archive (2026-10-25) — flaky sleep lesson

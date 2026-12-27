@@ -44,5 +44,5 @@ diverging matrices and double-counting strikes.
 ## Links
 
 - [SPEC-listeners.md](../SPEC-listeners.md) — admission / public Client ID rules
-- [tasks/todo-listeners.md](../../tasks/todo-listeners.md) — N3, N6, Checkpoint C
+- [tasks/todo-listeners.md](../../tasks/archive/listeners-todo.md) — N3, N6, Checkpoint C
 - Commits: N3 admission (see progress log 2026-10-25); `fcd74fe` (shared admission follow-up)

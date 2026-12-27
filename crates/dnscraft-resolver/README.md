@@ -105,7 +105,8 @@ let s = resolver.stats();
 
 **Recursion.** Starts at the root, follows referrals, resolves glueless name
 servers when needed. Outgoing traffic uses UDP with TCP fallback on the TC bit,
-EDNS(0) with a 1232-byte buffer, randomised ports/ids, and RTT-based server
+EDNS(0) with a 1232-byte buffer, randomised ports/ids, case-randomised query
+names (DNS 0x20, with a fallback to lowercase per server), and RTT-based server
 selection (IPv4/IPv6 with cool-down after unreachable).
 
 **Answer hygiene.** The message returned to the client is rebuilt from what
@@ -126,7 +127,10 @@ KSK-2024). Negative trust anchors can be configured per domain for broken zones.
 Empty trust anchors turn validation off (`Indeterminate` everywhere). Validated
 TTLs are capped by the RRSIG original TTL and by the time left until the
 signature expires, and cache entries never outlive the signatures
-(RFC 4035 section 5.3.3). The rcode is not signed: NXDOMAIN together with a
+(RFC 4035 section 5.3.3). RSA keys shorter than 2048 bits (but at least 1024
+bits) still verify, but a chain of trust that rests on them is downgraded to
+`Insecure` with EDE 1 (`dnssec.rsa_key_size`), never `Secure` (RFC 8624
+section 3.3). The rcode is not signed: NXDOMAIN together with a
 validated RRset for the question is `Bogus` (`dnssec.rcode_mismatch`, EDE 6) in
 a secure zone and counts as a broken server elsewhere. The CPU budget for
 signature checks and NSEC3 hashes is per resolution, forwarded validation
@@ -135,7 +139,8 @@ included.
 **Cache.** Positive and negative caching (RFC 2308), size-bounded (default 64
 MiB), TTL clamp, optional prefetch of popular near-expiry entries, and
 serve-stale (RFC 8767) for up to one day when authoritative servers are
-unreachable. A stale answer carries a 30 s TTL (RFC 8767 section 5.11), a clear
+unreachable. If a refresh runs past `stale_answer_timeout` (1 s), the stale
+answer goes out early and the refresh continues in the background. A stale answer carries a 30 s TTL (RFC 8767 section 5.11), a clear
 AD bit, and is reported as `Indeterminate`, because signature validity is not
 re-checked. Memory only — cold start after every process restart. A flush wins
 over resolutions already running: their results are not stored.
@@ -183,6 +188,7 @@ and client query logs. A profile chooses the allow-list and passes it as
 | `cache_capacity_bytes` | `None` | Exact cache limit in bytes. When `Some`, it replaces `cache_size_mb` entirely (see note below) |
 | `ttl_min` / `ttl_max` | `0` / `86400` | Clamp before store |
 | `serve_stale` | 1 day | `Duration::ZERO` disables |
+| `stale_answer_timeout` | 1 s | Stale answer goes out early when a refresh runs past this; `Duration::ZERO` disables the early answer |
 | `prefetch` | `true` | Background refresh |
 | `max_cname_chain` | `16` | Loop / amplification guard |
 | `max_queries_per_resolve` | `200` | Budget per question |
@@ -192,6 +198,7 @@ and client query logs. A profile chooses the allow-list and passes it as
 | `root_reprime_interval` | 24 h | Priming again; `Duration::ZERO` primes once |
 | `allow_private_nameservers` | `false` | Accept RFC 1918 / CGNAT / ULA name server addresses from delegations |
 | `ipv6_cooldown` | 60 s | IPv6 name servers are deprioritised this long after a network-unreachable send error |
+| `outgoing_ipv6` | `true` | When `false`, IPv6 addresses are never contacted (no IPv6 glue, no AAAA name server lookups, no IPv6 roots or forward targets) |
 | `forward_zones` | `[]` | Zones answered by stub forwarders instead of iteration; see [Forward zones](#forward-zones) |
 | `clock` | `SystemClock` | Time source. Test hook (`ManualClock` in tests) |
 | `nameserver_addr_overrides` | `{}` | Test hook: name server host to address, see below |
@@ -290,8 +297,8 @@ answer the code is the EXTRA-TEXT of the Extended DNS Error (RFC 8914) and the
 INFO-CODE is given below. These strings are stable API: they are meant to serve
 as the i18n keys for a future web UI, so do not rename them.
 
-Only Bogus answers (`SERVFAIL`) and one Insecure case (`dnssec.nsec3_iterations`)
-carry an EDE on an answer. The `dnssec.insecure_*` codes exist on the API but
+Only Bogus answers (`SERVFAIL`) and two Insecure cases (`dnssec.nsec3_iterations`
+and `dnssec.rsa_key_size`) carry an EDE on an answer. The `dnssec.insecure_*` codes exist on the API but
 are not emitted on answers, and `dnssec.bad_anchor` is an error from building
 trust anchors, not an answer status.
 
@@ -322,6 +329,7 @@ trust anchors, not an answer status.
 | `dnssec.nsec3_budget` | 6 | Bogus | Per-resolution NSEC3 hash budget spent (fail closed) |
 | `dnssec.rcode_mismatch` | 6 | Bogus | NXDOMAIN although a validated RRset exists for the question |
 | `dnssec.nsec3_iterations` | 27 | Insecure | NSEC3 iteration count above the limit; answer is `Insecure`, not `SERVFAIL` |
+| `dnssec.rsa_key_size` | 1 | Insecure | Chain of trust rests on an RSA key of 1024 to 2047 bits; answer is `Insecure`, not `SERVFAIL` |
 | `dnssec.insecure_unsupported_algorithm` | 1 | API only | DS uses an algorithm this resolver does not support |
 | `dnssec.insecure_unsupported_digest` | 2 | API only | DS uses a digest type this resolver does not support |
 | `dnssec.bad_anchor` | none | Error | A record given as trust anchor is neither DS nor DNSKEY |
@@ -343,6 +351,8 @@ column. The configurable limits are in the [Configuration](#configuration) table
 | Hidden-cut nesting | 8 | Bounds intermediate signer-zone lookups | `MAX_CUT_DEPTH` in `src/dnssec/walk.rs` |
 | Hidden-cut DS probes per resolution | 8 | Bounds DS probes for hidden cuts | `MAX_PROBES` in `src/dnssec/walk.rs` |
 | Addresses per referral | 16 | Glue and looked-up addresses together | `MAX_ADDRS_PER_REFERRAL` in `src/iterate.rs` |
+| NSEC/NSEC3 records kept in a negative or wildcard answer | 32 | Caps the proof sent to clients and cached | `MAX_PROOF_RECORDS` in `src/iterate.rs` |
+| Lifetime of a learned delegation (NS and glue) | 3600 s | Hard cap; referral TTLs and signature expirations bound it further | `MAX_TTL` in `src/delegation.rs` |
 | Glueless name server hosts per zone cut | 4 | Bounds nested name server lookups | `MAX_GLUELESS_PER_CUT` in `src/iterate.rs` |
 | QNAME minimisation: queries per zone | 10 | RFC 9156 section 2.3, final query included | `MAX_MINIMISE_COUNT` in `src/iterate.rs` |
 | QNAME minimisation: single-label steps | 4 | RFC 9156 section 2.3, then several labels per step | `MINIMISE_ONE_LAB` in `src/iterate.rs` |

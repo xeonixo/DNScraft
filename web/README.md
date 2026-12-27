@@ -16,7 +16,7 @@ Spec: [`SPEC-web-ui.md`](../docs/SPEC-web-ui.md). Control plane contract:
 | `pnpm check`                     | svelte-check + `tsc --noEmit`                                         |
 | `pnpm lint`                      | ESLint + Prettier check                                               |
 | `pnpm test`                      | Vitest (contrast, i18n, locale, no-literal scans) + mock server tests |
-| `pnpm build`                     | Production build → `build/` (PWA icons, `sw.js`, CSP script hashes)   |
+| `pnpm build`                     | Production build → `build/` (`sw.js`, CSP script hashes)              |
 | `pnpm mock`                      | Loopback fake control-api serving `build/` (run `pnpm build` first)   |
 | `pnpm test:e2e`                  | Playwright smoke against the mock (`channel: 'chrome'`)               |
 
@@ -89,5 +89,9 @@ form-action 'self';
 - Untrusted values (domains, client names, rule text) go through `src/lib/safe-text.ts` and render as text only.
 - `pnpm mock` starts a local fake control-api on `http://127.0.0.1:4173` (`MOCK_PORT`, `MOCK_ROLE=admin|viewer`,
   `MOCK_DROPPED=n` for the dropped-events notice). It serves `build/` with the SPA fallback and answers `/api/v1`
-  from `mock/fixtures.mjs` (about 200 deterministic query-log rows, including hostile names). It binds loopback only
+  from `mock/fixtures.mjs` (2,500 deterministic query-log rows, including hostile names). It binds loopback only
   and makes no outbound connections. Run `pnpm build` first. `pnpm test` also runs `mock/server.test.mjs`.
+
+## Screenshots
+
+`scripts/take-screenshots.mjs` is not a `pnpm` script. It writes ten PNGs (`01-…` to `10-…`: desktop, mobile, light and dark) to `web/screenshots/`. Run `pnpm build`, start `pnpm mock` in another terminal, then run `node scripts/take-screenshots.mjs` from `web/`. The script drives the installed Google Chrome (`channel: 'chrome'`) through Playwright, signs in as `admin` at `http://127.0.0.1:4173` (fixed in the script, `MOCK_PORT` is not read), and overwrites files with the same names.

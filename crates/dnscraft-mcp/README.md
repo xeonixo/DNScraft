@@ -32,7 +32,7 @@ inbound port: `control-api` implements it and every type passed across that
 boundary is defined in this crate's `dto` module. Tool handlers therefore never
 link to the resolver, filtering, policy or query-log crates directly.
 
-`rmcp` 3.7.0 provides the Streamable HTTP transport, SEP-2243 header validation,
+`rmcp` 3.9.0 provides the Streamable HTTP transport, SEP-2243 header validation,
 protocol-version negotiation and disconnect cancellation. This crate adds the
 DNScraft-specific behaviour around it: bearer authentication, scope checks,
 the stable error envelope, per-token request caps, request deadline and the
@@ -41,8 +41,8 @@ write-tools gate. The dependency decision is recorded in
 
 ## Tools
 
-All 39 tools are listed when `write_tools_enabled = true`; with the gate off,
-`tools/list` returns only the 25 read tools and every write tool call fails
+All 39 tools are listed when `write_tools_enabled = true` and the token has the
+`mcp:write` scope; otherwise `tools/list` returns only the 25 read tools and every write tool call fails
 with `mcp.write_tools_disabled`. Rows are in the order returned by `tools/list`
 (alphabetical).
 
@@ -101,7 +101,7 @@ Successful tool results put JSON in both `content[0].text` and `structuredConten
 |---|---|---|---|
 | `max_concurrent_requests_per_token` | 5 | 1–50 | Per-token in-flight counter |
 | `request_timeout` | 60 s | 10–300 s | Per-request deadline |
-| `max_request_body_size` | 1 MiB | ≥ 1 byte | Transport (streamed, independent of `Content-Length`) |
+| `max_request_body_size` | 1 MiB | ≥ 1 byte | Transport: declared `Content-Length` is checked first; streamed bytes are capped by rmcp |
 | `read_per_second` | 100 | 1–10000 | Per-token read-tool rate |
 | `write_per_second` | 20 | 1–10000 | Per-token write-tool rate |
 | `auth_per_second` | 10 | 1–10000 | Per-source failed-authentication rate |
@@ -111,7 +111,7 @@ Successful tool results put JSON in both `content[0].text` and `structuredConten
 | `max_custom_rules_per_set` | 100 | 10–1000 | `add_rule` (non-expired rules per filter set) |
 | `max_block_rule_lifetime` | 30 d | 1–365 d | Server-set `expires_at` on every MCP-created rule |
 | `legacy_session_mode` | `false` | `true`/`false` | Protocol negotiation; `MCP-Protocol-Version` is still required |
-| `write_tools_enabled` | `false` | `true`/`false` | Independent gate for the twelve write tools |
+| `write_tools_enabled` | `false` | `true`/`false` | Independent gate for the fourteen write tools; never offered on a cluster sub-node |
 
 `enabled` defaults to `false` as well: the endpoint is opt-in. Result lists default
 to 50 items (100 for `list_clients` and `list_mcp_rules`) and cap at 500 per
@@ -178,6 +178,10 @@ and `control_api.rate_limited` (429).
 - **Mandatory expiry.** Every MCP-created block rule gets a server-set
   `expires_at` from `max_block_rule_lifetime`. Temporary allows and pauses are
   volatile and capped at one hour; expired rules are dropped at snapshot build.
+- **OAuth sign-in.** Access tokens live 1 h. Authorization codes live 60 s and
+  are single-use. Refresh tokens live 30 d and rotate on every `refresh_token`
+  grant; replaying a rotated or revoked refresh token revokes the actor's whole
+  refresh-token family. Only the master issues OAuth credentials.
 - **Audit.** Every write tool records an audit entry (`action: "mcp.<tool>"`
   with actor, object, redacted before/after, result and error code). Read tools
   increment telemetry counters instead of per-call audit entries.
@@ -219,13 +223,13 @@ AS advertises RFC 9207 `iss` support.
 | Loopback desktop (Claude Code, etc.) | OAuth loopback redirect | | not run |
 
 1. Start the server with `[control_api.mcp] enabled = true`, optional
-   `public_url = "https://dnscraft.example.net:8443"`, and a test token or
+   `public_url = "https://dnscraft.example.com:8443"`, and a test token or
    admin browser session for OAuth.
 
 2. List tools (not run):
 
    ```bash
-   curl -sS https://dnscraft.example.net:8443/mcp/v1 \
+   curl -sS https://dnscraft.example.com:8443/mcp/v1 \
      -H 'Authorization: Bearer <mcp-read-token>' \
      -H 'Content-Type: application/json' \
      -H 'Accept: application/json, text/event-stream' \
@@ -235,12 +239,12 @@ AS advertises RFC 9207 `iss` support.
    ```
 
    Expect `200 OK` with `application/json` and a `result.tools` array of 25
-   read tools (39 with the write gate on).
+   read tools (39 for an `mcp:write` token with the write gate on).
 
 3. Call `get_status` (not run):
 
    ```bash
-   curl -sS https://dnscraft.example.net:8443/mcp/v1 \
+   curl -sS https://dnscraft.example.com:8443/mcp/v1 \
      -H 'Authorization: Bearer <mcp-read-token>' \
      -H 'Content-Type: application/json' \
      -H 'Accept: application/json, text/event-stream' \
@@ -256,7 +260,7 @@ AS advertises RFC 9207 `iss` support.
 4. Call `add_rule` with a `mcp:write` token (not run):
 
    ```bash
-   curl -sS https://dnscraft.example.net:8443/mcp/v1 \
+   curl -sS https://dnscraft.example.com:8443/mcp/v1 \
      -H 'Authorization: Bearer <mcp-write-token>' \
      -H 'Content-Type: application/json' \
      -H 'Accept: application/json, text/event-stream' \

@@ -16,7 +16,7 @@ the master.
 
 **Status:** crate complete (Checkpoint F) and wired into the `dnscraft`
 assembler / control-api (`ClusterRuntime`, config sync, write relay, log
-outbox, TLS CSR signing via `TlsEngineCsrSigner`). See
+outbox). See
 [`SPEC-cluster.md`](../../docs/SPEC-cluster.md) for the authoritative contract and
 [`crates/dnscraft/README.md`](../dnscraft/README.md) for how the binary starts
 master vs sub-node.
@@ -37,7 +37,7 @@ src/
 ├── error.rs     `ClusterError` and the stable `cluster.*` codes
 ├── identity.rs  sub-node key + CSR generation and durable cert/key storage
 ├── store.rs     SQLite node registry: join tokens, fingerprints, revoke, applied version
-├── server.rs    master dual-stack mTLS listener (TCP/h2 + UDP/h3; enroll, stream, RPC)
+├── server/      master dual-stack mTLS listener (TCP/h2 + UDP/h3; enroll, stream, RPC); broadcast, routes, tls_setup
 ├── client.rs    sub-node outbound client (auto QUIC→h2) and NDJSON stream reader
 ├── sync.rs      stream records, snapshot push/ack/lag/retry, cert + auth push
 ├── relay.rs     write relay and volatile runtime-command broadcast
@@ -84,7 +84,7 @@ Traits implemented by the caller:
 |---|---|---|
 | `ConfigApplier` | control-api (CL15) | apply a full snapshot atomically; rollback on failure |
 | `CertInstaller` | tls/assembler | install a node's own chain with its local key without restart; never order ACME while a master is known |
-| `TlsCsrSigner` | control-api (master) | sign a node's CSR through an ACME order; `TlsEngineCsrSigner` wraps `dnscraft_tls::TlsEngine::sign_csr` (SPEC-cluster § TLS certificate distribution) |
+| `TlsCsrSigner` | no production implementation in the repository; only a test signer in `tests/sync.rs`. `dnscraft_tls::TlsEngine::sign_csr` exists but no adapter calls it (SPEC-cluster § TLS certificate distribution) |
 | `AuthSnapshotApplier` | control-api | apply the replicated token/session epoch |
 | `WriteExecutor` | control-api | re-check RBAC, run the canonical write handler, audit with `node_id` |
 | `RuntimeCommandApplier` | control-api | apply pause/resume and temporary allow locally |
@@ -233,6 +233,14 @@ unchanged (for example `control_api.config.version`,
 | `cluster.runtime_command.failed` | Node failed to apply a broadcast runtime command |
 | `cluster.cert_push.failed` | Sub-node failed to install the certificate it requested |
 | `cluster.clock_skew` | Node clock skew above the threshold (status warning) |
+| `cluster.compression` | zstd envelope encode/decode failure |
+| `cluster.rpc.unsupported` | Reverse RPC method is unknown |
+| `cluster.rpc.denied` | Reverse RPC method is known but not on the allowlist |
+| `cluster.reverse_rpc.denied` | Reverse CONNECT denied (disabled, non-loopback host, or path not allowlisted) |
+| `cluster.rpc.timeout` | Reverse RPC timed out waiting for the sub-node |
+| `cluster.rpc.unavailable` | Reverse RPC peer lacks the capability or is offline |
+| `cluster.listen.collision` | Cluster listen bind/port collides with a DoH (or similar) listener on this node |
+| `cluster.transport.quic_unavailable` | QUIC listener or dial failed (informational; the dialer may fall back) |
 
 With `role = "standalone"` the cluster routes do not exist and return
 `404 control_api.not_found`; there is no separate "cluster disabled" code.
@@ -244,11 +252,15 @@ With `role = "standalone"` the cluster routes do not exist and return
   `sync.rs` (push/apply/ack, digest mismatch, reconnect, cert/auth push),
   `relay.rs` (verbatim relay, retries, runtime broadcast), `logs.rs` (ordered
   ack, dedupe, backfill, gap) and `quota.rs` (relay/log/heartbeat/enroll floods,
-  connection cap, clock skew, queue depth, stale config, master conflict).
+  connection cap, clock skew, queue depth, stale config, master conflict),
+  `security.rs` (threat-model regressions), `injection.rs` (fault-injection
+  matrix), `fallback_rpc.rs` (Prefer-QUIC fallback to HTTP/2 with reverse RPC),
+  `transport_quic.rs` (Prefer-QUIC dial with HTTP/2 fallback) and
+  `reverse_rpc.rs` (reverse RPC over the sub-initiated stream).
 - All network tests use `127.0.0.1:0` and a generated test CA; all time-based
   tests use `ManualClock` with no wall-clock waits and no internet.
 - Fuzz targets live in [`fuzz/`](../../fuzz): `cluster_join_token`,
-  `cluster_log_batch` and `cluster_config`.
+  `cluster_log_batch`, `cluster_config`, `cluster_settings` and `cluster_zstd`.
 
 ```bash
 cargo test -p dnscraft-cluster

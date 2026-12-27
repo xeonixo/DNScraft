@@ -60,10 +60,11 @@ async fn example(config: FilterConfig, store: ListStore) -> Result<(), Box<dyn s
 }
 ```
 
-- **Production:** `FilterEngine::new` / `open` — build from the list store (no
+- **Production:** `FilterEngine::new` — build from the list store (no
   network at startup), start the update scheduler.
 - **Tests without I/O:** `FilterEngine::from_snapshot(snapshot)` — matching only;
-  `apply_config` / `update_lists` return `filter_engine.no_store`.
+  `apply_config` returns `filter_engine.no_store`; `update_lists` returns a
+  status list, not an error.
 - Matching takes an explicit `now` so clocks can be frozen in tests; `engine.now()`
   reads the injected clock.
 
@@ -80,7 +81,7 @@ Accepted list formats (detected per line):
 | Exception | `@@\|\|cdn.example^` | allow (overrides equal/lower priority blocks) |
 | Exact start/end | `\|ads.example^`, `ads.example\|` | as in AdGuard DNS |
 | Plain domain | `ads.example` | block domain and subdomains |
-| Hosts line | `0.0.0.0 ads.example` | **always block** (lists never redirect) |
+| Hosts line | `0.0.0.0 ads.example` | **always block** (lists never redirect); exact name only, no subdomains |
 | Wildcard | `\|\|ad*.example^` | glob (`*` spans dots) |
 | Regex | `/^ads?[0-9]*\.example$/` | ASCII, size-capped; on canonical name |
 | IP rule | `\|\|194.0.2.10^` | matches A/AAAA **answers**, not query names |
@@ -176,6 +177,8 @@ Human-readable text is for logs, not end users.
 | `FetchError::RedirectRefused` | `filter_fetch.redirect_refused` |
 | `FetchError::TooManyRedirects` | `filter_fetch.too_many_redirects` |
 | `FetchError::NotText` | `filter_fetch.not_text` |
+| `FetchError::EmptyBody` | `filter_fetch.empty_body` |
+| `FetchError::NoRules` | `filter_fetch.no_rules` |
 | `FetchError::Tls` | `filter_fetch.tls` |
 | `FetchError::Io` | `filter_fetch.io` |
 | `ServiceError::Malformed` | `filter_services.malformed` |

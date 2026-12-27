@@ -23,9 +23,15 @@ The only argument is a TOML config path. Samples:
 
 ```bash
 dig @127.0.0.1 -p 5300 example.com A +short
-curl -fsS http://127.0.0.1:8080/healthz
-curl -fsS http://127.0.0.1:8080/readyz
+curl -fsSk https://127.0.0.1/healthz
+curl -fsSk https://127.0.0.1/readyz
 ```
+
+`deploy/dnscraft.example.toml` has no `[control_api]` section, so the control API
+uses the defaults: `127.0.0.1:443` over TLS with a self-signed bootstrap
+certificate (hence `-k`). Opening port 443 needs elevated rights on most systems;
+without them DNS still starts, but the control API does not. Add a `[control_api]`
+section with another `port`, such as 8443, to run it as a normal user.
 
 Docker: see the [root README](../../README.md) and [`deploy/README.md`](../../deploy/README.md).
 
@@ -154,8 +160,8 @@ To serve the SPA from the same process:
 
 1. `cd web && pnpm build`
 2. Copy `web/build/*` into `crates/dnscraft-api/embed-web-ui/`
-3. Build with `--features web-ui` on `dnscraft-api` (wire that feature through
-   this package’s Cargo.toml when cutting a UI-enabled release)
+3. Build with `cargo build -p dnscraft --features web-ui`. This package already
+   forwards the feature to `dnscraft-api` (`crates/dnscraft/Cargo.toml`).
 
-See [`tasks/w10-rust-embed-notes.md`](../../tasks/w10-rust-embed-notes.md) and
+See [`tasks/archive/w10-rust-embed-notes.md`](../../tasks/archive/w10-rust-embed-notes.md) and
 [`web/README.md`](../../web/README.md).

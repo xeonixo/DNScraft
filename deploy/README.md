@@ -27,7 +27,7 @@ Data persists in the `dnscraft-data` volume (mounted at `data_dir = /var/lib/dns
 | [`Dockerfile`](../Dockerfile) | Debian bookworm-slim (glibc), runs as uid `10001` | **Default.** Embeds the web UI (`--features web-ui`). Includes `curl` for the `HEALTHCHECK`. |
 | [`Dockerfile.musl`](../Dockerfile.musl) | `scratch` + static musl binary, runs as root | Experimental. No shell, no `curl`, no `HEALTHCHECK`, no web UI. Use orchestrator probes. |
 
-Base images are pinned by digest in both Dockerfiles, and GitHub Actions in the workflows are pinned to commit SHAs.
+Base images are pinned by digest in both Dockerfiles. GitHub Actions in `release.yml` are pinned to commit SHAs; `ci.yml` pins most actions the same way but runs `dtolnay/rust-toolchain` at `@stable` and `@nightly`.
 
 ### Releases
 
@@ -104,7 +104,7 @@ Operator-provided TLS material is loaded from the variables above. When `[tls]` 
 
 ## Ports
 
-Docker sample (`dnscraft.docker.toml`):
+Docker sample (`dnscraft.docker.toml`). It configures 5300 and 80 only; 443 is an option you add yourself:
 
 | Port | Protocol | Service |
 |------|----------|---------|
@@ -112,7 +112,7 @@ Docker sample (`dnscraft.docker.toml`):
 | 80 | TCP | Control API, plain HTTP (`tls = false`): `/healthz`, `/readyz`, REST, optional MCP |
 | 443 | TCP (and UDP for HTTP/3) | Public encrypted DNS, e.g. DoH; also the shared web UI/API port if `shared_doh_listener` is set |
 
-Compose publishes the control API as `127.0.0.1:80` only. Port 443 is published as `443:443/tcp`. Publish every other listener port you enable, such as DoT on 853 or DoQ on UDP.
+Compose publishes `5300/udp`, `5300/tcp` and the control API as `127.0.0.1:80` only. It does not publish 443; the image's `EXPOSE` line lists `443/tcp`, but `EXPOSE` publishes nothing. Publish 443 and every other listener port you enable, such as DoT on 853 or DoQ on UDP, deliberately in your own override.
 
 Local dev without Docker uses [`dnscraft.example.toml`](dnscraft.example.toml): DNS on `127.0.0.1:5300` and no `[control_api]` section, so binary defaults apply. Those defaults are `bind = 127.0.0.1`, `port = 443` and `tls = true` (self-signed bootstrap certificate). To serve plain HTTP on 8080, add a `[control_api]` block with `port = 8080` and `tls = false`.
 
@@ -166,8 +166,8 @@ Copy the live `db/*.db` files only while DNScraft is stopped. A finished file in
 - [ ] **Break-glass admin.** Set `DNSCRAFT_ADMIN_PASSWORD_FILE` for the first boot to seed the `break-glass` admin. Create your normal accounts, then remove the variable and file. Existing accounts are never overwritten. While OIDC is active, `/setup` does not offer to create the first admin. If OIDC breaks on an install without local accounts, set the variable, restart and log in as `break-glass`.
 - [ ] **Reverse proxy.** Set `control_api.trusted_proxies` to the proxy's address (as seen by the node). The proxy must send `X-Forwarded-For` and `X-Forwarded-Proto`. Both the control API and DoH honour those headers only from trusted proxies, so query-log names and DoH admission follow the real client.
 - [ ] **Public DoH.** Public DoH listeners need Client IDs (`<id>.dns.<domain>` or `/dns-query/<id>`). Do not run an open DoH listener on a public address.
-- [ ] **HTTP/3.** For DoH over HTTP/3, publish UDP 443 as well (`443:443/udp`). Compose currently publishes only TCP 443.
-- [ ] **Cluster (multi-node).** The master's cluster listener defaults to **TCP+UDP port 443** on a private/ULA bind. When that address is already used by a DoH listener (or `cluster.listen.share_with_listener` names one), cluster **colocates** on the same socket: SNI selects cluster CA mTLS vs ACME DoH, then `/cluster/v1/*` vs `/dns-query`. Sub-nodes dial `master_url` on that host (typically `https://<private-ip>` / `:443`) — TCP always, UDP preferred for Prefer-QUIC; no inbound ports on sub-nodes. Do **not** keep a separate `:8443` when colocating. Transport mode, compression and reverse RPC are in the Web UI (`/cluster`) or `GET/PUT /api/v1/cluster/settings`. If UDP is blocked, the sub-node falls back to HTTP/2 automatically.
+- [ ] **HTTP/3.** For DoH over HTTP/3, publish UDP 443 as well (`443:443/udp`). Compose currently publishes neither TCP nor UDP 443.
+- [ ] **Cluster (multi-node).** The master's cluster listener defaults to **TCP+UDP port 443**; `bind` has no default and must be loopback, private or ULA. When that address is already used by a DoH listener (or `cluster.listen.share_with_listener` names one), cluster **colocates** on the same socket: SNI selects cluster CA mTLS vs ACME DoH, then `/cluster/v1/*` vs `/dns-query`. Sub-nodes dial `master_url` on that host (typically `https://<private-ip>` / `:443`) — TCP always, UDP preferred for Prefer-QUIC; no inbound ports on sub-nodes. Do **not** keep a separate `:8443` when colocating. Transport mode, compression and reverse RPC are in the Web UI (`/cluster`) or `GET/PUT /api/v1/cluster/settings`. If UDP is blocked, the sub-node falls back to HTTP/2 automatically.
 - [ ] **Volumes and permissions.** The image runs as uid `10001` and owns `/var/lib/dnscraft`. Named volumes inherit this ownership. For a bind mount, make the host directory writable by uid `10001`. The musl image runs as root.
 - [ ] **Health checks.** Confirm `/healthz` and `/readyz` return 200 after startup. Use the in-container `HEALTHCHECK` (glibc) or an external probe (musl).
 

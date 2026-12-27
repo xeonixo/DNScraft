@@ -39,7 +39,7 @@ export DNSCRAFT_RESERVED_LABELS=node1
 export DNSCRAFT_CLOUDFLARE_API_TOKEN_FILE=$HOME/.config/dnscraft-staging/cf-token
 export DNSCRAFT_DYNDNS=0                 # leave DynDNS off unless testing step 6
 # chmod 0600 the token file; unset DNSCRAFT_CLOUDFLARE_API_TOKEN
-cargo run -p dnscraft-tls --example staging -- issue|status|renew|handshake phone|sni-check
+cargo run -p dnscraft-tls --example staging -- issue|status|renew|handshake phone|sni-check|dyndns
 ```
 
 ### Manual checklist (LE staging + real Cloudflare zone)

@@ -92,7 +92,9 @@ are dropped.
 `PolicyEngine::registered_client_ids(&self) -> Arc<[ClientId]>` returns the
 top-level `client_ids` registry of the current snapshot (one `Arc` clone under a
 short read lock). Public listeners admit DoH/DoT Client IDs against it before a
-TLS handshake completes or a DoH path is routed. The registry is admission
+TLS handshake completes or a DoH path is routed. For public sources a request
+without a registered Client ID is refused (`listeners.admission.unknown_client_id`);
+for private sources the Client ID is optional. The registry is admission
 only: it never selects a view. Hot reload is automatic. The
 `dnscraft_tls::ClientIdRegistry` adapter lives in the listeners crate so policy
 does not depend on tls.
@@ -117,6 +119,9 @@ does not depend on tls.
 | `policy.config.unknown_filter_set` | Profile / schedule set missing from filtering |
 | `policy.config.unknown_safesearch_provider` | Provider not in the known list |
 | `policy.config.duplicate_safesearch_provider` | Same provider listed twice |
+| `policy.config.unknown_forward_zone` | Profile names a forward zone id the resolver does not have |
+| `policy.record.cname_conflict` | CNAME record conflicts with other data on the same owner name |
+| `policy.id.empty` / `policy.id.too_long` / `policy.id.invalid_char` | Id is empty, too long or contains an invalid character |
 
 ## `ClientDirectory` (for `control-api`)
 

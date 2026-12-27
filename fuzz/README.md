@@ -23,7 +23,7 @@ Defined in `fuzz/Cargo.toml`, sources in `fuzz/fuzz_targets/`:
 | `listeners_handle_wire` | `listeners_handle_wire.rs` | `handle_wire` never panics or hangs on arbitrary wire bytes with a `QueryMeta` derived from the input (async, on a current-thread tokio runtime) |
 | `listeners_doh_request` | `listeners_doh_request.rs` | `parse_doh_path`, `extract_wire` and `content_type_of` never panic on arbitrary method/path/query/headers/body |
 | `mcp_request` | `mcp_request.rs` | `validate_mcp_request` never panics on arbitrary method/headers/body; method, declared and buffered body size, `Origin` and `MCP-Protocol-Version` checks |
-| `mcp_tool_input` | `mcp_tool_input.rs` | `parse_mcp_tool_input` never panics when arbitrary JSON is fed to all 13 tool parsers (`serde_json` + `deny_unknown_fields` + per-tool value checks) |
+| `mcp_tool_input` | `mcp_tool_input.rs` | `parse_mcp_tool_input` never panics when arbitrary JSON is fed to each of the 16 tool names in its list (`serde_json` + `deny_unknown_fields` + per-tool value checks) |
 | `cluster_join_token` | `cluster_join_token.rs` | `EnrollRequest` deserializes from arbitrary JSON without panicking; `check_protocol` accepts only the current version and every rejection has a well-formed `cluster.*` code |
 | `cluster_log_batch` | `cluster_log_batch.rs` | `LogBatch::validate` over arbitrary JSON (matching and mismatching `node_id`) never panics; sequence/count and protocol checks reject with `cluster.*` codes |
 | `cluster_config` | `cluster_config.rs` | `ClusterConfig::from_toml` (parse + role/bind/URL validation) never panics on arbitrary TOML; accepted configs validate again |
@@ -98,5 +98,6 @@ request, plus a Monday schedule for a longer run:
 - Concurrency cancels superseded PR runs, but not pushes to `main`.
 
 The separate `coverage` job fails if line coverage of `dnscraft-proto`,
-`dnscraft-resolver`, `dnscraft-filtering` or `dnscraft-policy` drops under
-**80 %** (`--fail-under-lines 80`).
+`dnscraft-resolver`, `dnscraft-filtering`, `dnscraft-policy`,
+`dnscraft-listeners` or `dnscraft-mcp` drops under **80 %**
+(`--fail-under-lines 80`).

@@ -48,10 +48,10 @@ missing the permission → `403 control_api.auth.insufficient_scope`; missing /
 invalid credential → `401 control_api.auth.unauthenticated`.
 
 **Configuration-family reads are admin-only.** `/config`, `/policy`, `/clients`,
-`/filter-sets`, `/filter-lists`, `/listeners` and `/tls` require `admin` even for
+`/cluster`, `/filter-sets`, `/filter-lists`, `/listeners` and `/tls` require `admin` even for
 `GET`, because they expose network topology, filter rules and TLS settings.
 **Exception:** `GET /api/v1/domain-zones` and `GET …/domain-zones/{zone_id}/records`
-are viewer-readable (public Split-DNS side; no config secrets).
+are viewer-readable (public Split-DNS side; no config secrets). `GET /api/v1/tls/status`, `POST /api/v1/policy/test-query` and `POST /api/v1/filtering/explain-block` are viewer-readable too.
 
 ## REST endpoints — implemented
 
@@ -139,7 +139,7 @@ string `"<id>"`, so snapshots written before labels existed stay unchanged.
 | Method | Path | Summary |
 |---|---|---|
 | GET / POST / PUT / DELETE | `/api/v1/filter-sets` | Filter-set CRUD (`id`, `name`, `lists`, `custom_rules`, `services`, `block_mode`, `mcp_rules`). Pauses are runtime state, not a field here. |
-| GET / POST / PUT / DELETE | `/api/v1/filter-lists` | Filter-list CRUD (URL list sources). Local `file` sources are path-traversal-guarded (`filtering.list_source_path_not_safe`). `GET` adds a `status` object per list when the filter engine is attached and has status for that id: `rules_parsed`, `rules_skipped`, `unique_contribution`, `last_success`, `last_attempt` (RFC 3339 or null), `error_code`, `http_status`. Lists without status (disabled, never fetched) have no `status` key. |
+| GET / POST / PUT / DELETE | `/api/v1/filter-lists` | Filter-list CRUD (URL list sources). A local `file` source must be a relative path without `..`; otherwise the list route returns `filter_store.invalid_source`. `GET` adds a `status` object per list when the filter engine is attached and has status for that id: `rules_parsed`, `rules_skipped`, `unique_contribution`, `last_success`, `last_attempt` (RFC 3339 or null), `error_code`, `http_status`. Lists without status (disabled, never fetched) have no `status` key. |
 
 ### Listeners (admin)
 
@@ -151,7 +151,12 @@ string `"<id>"`, so snapshots written before labels existed stay unchanged.
 
 | Method | Path | Summary |
 |---|---|---|
-| GET / PUT / POST / DELETE | `/api/v1/tls` | TLS config singleton (`public_domain`, `extra_sans`, `key_type`, `renew_before`, `expiry_warn`, `acme`, `cloudflare`, `dyndns`). Cloudflare API token is supplied out-of-band, never via this route. |
+| GET / PUT / POST / DELETE | `/api/v1/tls` | TLS config singleton (`public_domain`, `extra_sans`, `key_type`, `renew_before`, `expiry_warn`, `acme`, `cloudflare`, `dyndns`). The Cloudflare API token is not part of this body; set it with `PUT /api/v1/tls/cloudflare-token`. |
+| GET | `/api/v1/tls/status` | Viewer or admin. Operational TLS state: mode, expiry, fingerprint. |
+| PUT | `/api/v1/tls/cloudflare-token` | Admin only. Write-only Cloudflare API token. Never returned. |
+| GET / PUT | `/api/v1/tls/certificate` | Admin only. Read the certificate as a fullchain PEM envelope / upload a manual certificate. |
+| POST | `/api/v1/tls/renew`, `/revoke`, `/rotate`, `/preflight`, `/dyndns` | Admin only. Engine actions. `revoke` requires a reason. Each is audited. |
+| GET | `/api/v1/tls/records`, `/account`, `/order`, `/audit` | Admin only. Read-only engine reports: records, ACME account, order, TLS audit. |
 
 ### Domain-Zonen (viewer reads; admin writes)
 
@@ -250,6 +255,15 @@ Stats query parameters: `from`, `to`, `node_id`, `profile_id` (exact filters), `
 | PUT | `/api/v1/filtering/services/{service_id}` | Body `{ "filter_set_id", "enabled" }`; edits the set's `services` list as a versioned config write. Errors: `filtering.catalog.unavailable`, `filtering.service.unknown`, `filtering.service.invalid`, 404 for an unknown set. |
 | POST | `/api/v1/filtering/temporary-allows` | Admin. Body `{ "domain", "include_subdomains", "duration": "PT5M"\|"PT15M"\|"PT1H", "filter_set_id", "reason"? }`. |
 | DELETE | `/api/v1/filtering/temporary-allows` | Admin. `domain` and optional `filter_set_id` from the JSON body or the query string (body wins). `{ "removed": true, "domain", "filter_set_id" }`. Nothing removed → `control_api.not_found`. Missing `domain` → `mcp.invalid_input`. |
+| POST | `/api/v1/filtering/explain-block` | Viewer or admin. Dry run: why a domain is blocked for a profile. No live query. |
+| POST | `/api/v1/policy/test-query` | Viewer or admin. Dry run of a DNS query through the policy engine as a client. Not logged, not cached. |
+| GET | `/api/v1/filtering/mcp-rules` | Viewer or admin. MCP-managed rules, active temporary allows and active pauses. |
+| POST / DELETE | `/api/v1/filtering/custom-rules` | Admin only. Add or remove a custom rule. |
+| GET | `/api/v1/filtering/mcp-proposals` | Viewer or admin. Live exception proposals of every filter set. |
+| POST | `/api/v1/filtering/mcp-proposals/{id}/confirm` | Admin only. Owner confirms a proposed exception. |
+| POST | `/api/v1/filtering/mcp-proposals/{id}/reject` | Admin only. Owner rejects a proposed exception. |
+| POST | `/api/v1/filtering/pause` | Admin only. Pause a filter set. GET of the same path is in the Stats table. |
+| POST | `/api/v1/filtering/resume` | Admin only. Resume a paused filter set. |
 
 ### Notifications (viewer/admin read, admin write)
 
@@ -287,6 +301,8 @@ address, no redirects, 5 s connect and 10 s total timeout.
 | GET | `/api/v1/update/check` | Opt-in release check. Off (`control_api_settings.update_check`, default false) → `enabled: false` with no outbound call. On → `latest`, `update_available`, `release_url` from GitHub, cached 24 h (1 h after a failure). Unreachable → `latest: null` and `error.code` `control_api.update.unreachable`. |
 | GET | `/api/v1/backups` | Admin. Backup settings, directory, `files`, `last_run`, `next_run`. 404 when no backup directory is configured. |
 | PUT | `/api/v1/backups/settings` | Admin. `{ "enabled", "retention_count" }` (1..=365), versioned config write. Invalid → `control_api.backups.invalid`. |
+| GET | `/api/v1/web-bans` | Admin only. Sources currently banned, soonest expiry first. Mounted only when the web-ban module is wired. |
+| DELETE | `/api/v1/web-bans/{ip}` | Admin only. Lift the ban for one IP. |
 
 Backups copy the database with `VACUUM INTO` into the backup directory (created
 `0700`, files `0600`), keeping the newest `retention_count`. A copy is written as
@@ -330,7 +346,7 @@ Protocol v2 Prefer-QUIC → HTTP/2 fallback, optional zstd, reverse RPC. See
 | GET | `/api/v1/auth/bootstrap` | public | `{ needs_setup, local_login, oidc }`. `needs_setup` is true only when local login is enabled no local account exists yet and OIDC is not active (first-run `/setup`). |
 | POST | `/api/v1/auth/local/login` | public | Break-glass login with a provisioned local account. `control_api.auth.locked` on lockout, per account and per source IP. |
 | POST | `/api/v1/auth/local/bootstrap` | public | One-shot first local admin when the store is empty. Body `{ username, password }` (password ≥ 8). Returns a cookie session like login. `409 control_api.auth.bootstrap_taken` once any account exists or while OIDC is active; unavailable on cluster sub-nodes. Audited as `auth.local.bootstrap`. |
-| POST | `/api/v1/auth/logout` | viewer/admin | Ends the cookie session. Audited. |
+| POST | `/api/v1/auth/logout` | public | Ends the cookie session. Audited. |
 | GET | `/api/v1/auth/me` | viewer/admin | Current principal: `role`, `actor_id`, `actor_type`, `csrf_token` (cookie sessions). |
 | GET | `/api/v1/auth/sessions` | viewer/admin | Live sessions: own by default, `scope=all` for admins. Rows carry `id` (not the cookie), `client_label`, truncated `ip`, `created_at`, `last_seen`, `expires_at`, `current`. |
 | DELETE | `/api/v1/auth/sessions/{id}` | viewer/admin (own), admin (any) | Revoke a session. `control_api.auth.session_current` (409) for the current one, `control_api.auth.unknown_session` (404) for an unseen or foreign id. Audited. |
@@ -384,6 +400,7 @@ and server instructions. See [`crates/dnscraft-mcp/README.md`](../crates/dnscraf
 | `get_stats` | Aggregated statistics for a period. |
 | `list_clients` | Known clients with names, IPs, VLANs and source (UniFi/manual). |
 | `list_mcp_rules` | MCP-managed rules, active temporary allows, or active pauses for a filter set. |
+| *(workflow)* | `diagnose`, `network_health`, `list_mcp_proposals`. |
 | *(v2)* | `classify_domain`, `list_alerts`, `list_filter_*`, `list_policy_*`, `list_domain_zones`, `list_zone_records`, `list_listeners`, `list_resolver_upstreams`, `list_blocked_services`, `get_domain_stats`, `get_stats_timeseries`, `resolve_client`. |
 
 ### Write tools (`mcp:write` + `write_tools_enabled`)

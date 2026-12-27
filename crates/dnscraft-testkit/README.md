@@ -24,6 +24,7 @@ uses as a dev-dependency. Nothing here ships in the resolver binary.
 | `ServerSpec::new(ns_name, zone)` | One server: name server host and the `Zone` it serves |
 | `Zone::new(origin)` and `with_soa`, `with_ns`, `with_a`, `with_aaaa`, `with_record` | Builder for zone data |
 | `ChildVariant::ALL` | Child zones of `test.`: `secure`, `nsec3`, `nsec3-optout`, `insecure`, and the `bogus-*` variants |
+| `SigAlgorithm` | Zone signing algorithms: ECDSA P-256 (default) and P-384, RSA SHA-256 and SHA-512 (2048-bit), `RsaSha256Weak` (1024-bit), Ed25519 |
 | `ServerHandle` | `stop()`, `start()`, `queries()` (received queries, in order), `clear_queries()`, `addr()` |
 | `Hierarchy::root_hints()`, `nameserver_addrs()`, `trust_anchor()` | Values for `ResolverConfig` and for trust anchors |
 
@@ -73,7 +74,9 @@ async fn resolves_through_the_fake_hierarchy() {
 
 The RSA keys under `src/keys/` are fixed test keys embedded with `include_bytes!`
 (ring cannot generate RSA keys). They are for tests only and must never be used
-for real zones. ECDSA and Ed25519 keys are generated per run.
+for real zones. ECDSA and Ed25519 keys are generated per run. The 1024-bit RSA
+test modulus used by `SigAlgorithm::RsaSha256Weak` is a hex constant in
+`src/signer.rs`, not a file under `src/keys/`.
 
 ## Running
 

@@ -55,7 +55,7 @@ Original A0–A14 checklist (still accurate for the core API):
   `/healthz` and `/readyz`, locale-neutral `area.reason` error codes
 - **Optional web UI**: with `--features web-ui`, non-API GET/HEAD paths serve
   embedded static assets (SPA fallback). Copy a production `web/build` into
-  `embed-web-ui/` before release builds ([notes](../../tasks/w10-rust-embed-notes.md))
+  `embed-web-ui/` before release builds ([notes](../../tasks/archive/w10-rust-embed-notes.md))
 
 This crate does **not** decide which DNS answers are produced — it calls
 `policy`, `clients`, `listeners`, `resolver` and `tls` APIs and persists their
@@ -67,7 +67,8 @@ The control API is a management plane and is **never** exposed on the public
 DoH/DoT/DoQ listeners.
 
 - `ControlApiConfig::validate` accepts only loopback, RFC 1918 private, and
-  IPv6 ULA addresses. It rejects `0.0.0.0`, `::`, and every public address
+  IPv6 ULA addresses. It rejects every public address, and rejects the wildcards
+  `0.0.0.0` and `::` unless `allow_wildcard_bind = true`
   (`control_api.config.invalid`). `serve` validates before opening a socket, so
   a bad bind fails closed.
 - Public DNS listeners classify request paths with
@@ -86,7 +87,7 @@ Both directions are regression-tested in
 
 `ControlApiTls::bootstrap` creates and persists a self-signed ECDSA P-256
 certificate when no ACME certificate exists yet. The status endpoint reports
-`tls_mode` (`self_signed` or `acme`), the leaf fingerprint, and the
+`tls_mode` (`self_signed`, `acme` or `manual`), the leaf fingerprint, and the
 `control_api.tls.self_signed` warning. A `FallbackResolver` serves the
 self-signed leaf until an ACME certificate is present, then switches to it on
 the next handshake without a restart. When the process terminates TLS at a
@@ -171,7 +172,9 @@ via `tokio::task::spawn_blocking` to avoid blocking the async runtime.
 
 Migrations are idempotent and tracked via `PRAGMA user_version`. Schema:
 `kv`, `config_versions`, `audit_log`, `sessions`, `tokens`, `local_accounts`,
-`query_log`, `stats_hourly`, `stats_daily`.
+`query_log`, `query_log_detail`, `query_log_name`, `stats_hourly`, `stats_daily`,
+`stats_client_hourly`, `stats_client_daily`, `stats_domain_hourly`, `stats_domain_daily`,
+`oauth_refresh_history`.
 
 All SQL uses bind parameters — never string interpolation. Covered by
 `tests/storage.rs::sql_injection_is_treated_as_data` and
@@ -192,8 +195,8 @@ All SQL uses bind parameters — never string interpolation. Covered by
 Line coverage for `dnscraft-api` measured with
 `cargo llvm-cov -p dnscraft-api --summary-only` is **88.98 %** (functions
 88.00 %, regions 88.36 %), above the 80 % bar. The workspace CI coverage job
-still lists only the resolver/filtering/policy/listeners crates; adding
-`dnscraft-api` there is a follow-up outside A14's scope.
+now lists proto, resolver, filtering, policy, listeners and mcp, but not
+`dnscraft-api`; adding it there is a follow-up outside A14's scope.
 
 ## Traceability to SPEC Success Criteria
 
@@ -209,7 +212,7 @@ still lists only the resolver/filtering/policy/listeners crates; adding
 | 8 | Coherent audit before/after digests; login failures audited | `tests/config_store.rs::audit_redacts_secrets_and_digests`, `audit_digest_is_over_redacted_snapshot`; `tests/auth_local.rs::every_success_and_failure_is_audited_without_the_password`, `audit_records_the_locked_attempt_too` |
 | 9 | Internal-only binding; no answer on public listener ports | `src/config.rs::bind_rejects_wildcard_and_public`, `tests/security.rs::security_api_refuses_wildcard_and_public_bind_addresses`, `security_public_doh_listener_serves_only_dns_query_paths`, `security_control_api_router_does_not_serve_dns_query_paths` |
 | 10 | No real provider contacted; fmt/clippy/test/deny green | In-process mock OIDC/TLS harnesses in `tests/auth_oidc.rs`, `tests/tls_bind.rs`; workspace DoD recorded for A14 |
-| 11 | Self-signed served only before ACME; status mode/fingerprint; automatic switch | `src/tls.rs::status_flips_from_self_signed_to_acme`, `handshake_serves_self_signed_then_switches_to_acme`; `tests/tls_bind.rs::status_reports_tls_mode_fingerprint_and_self_signed_warning`, `bootstrap_creates_persisted_self_signed_cert` |
+| 11 | Self-signed served only before ACME; status mode/fingerprint; automatic switch | `src/tls.rs::status_flips_from_self_signed_to_acme`, `handshake_serves_self_signed_then_switches_to_acme`; `tests/security_headers.rs::status_is_minimal_for_anonymous_and_full_for_an_authenticated_caller`; `tests/tls_bind.rs::bootstrap_creates_persisted_self_signed_cert` |
 | 12 | NDJSON primary streaming export obeying filters/retention; CSV remains | `tests/stats_export.rs::stats_export_ndjson_streams_and_obeys_filters`, `stats_export_csv_returns_the_same_filtered_set` |
 | 13 | Audit/config secrets masked; no plaintext secret in audit or query log | `tests/config_store.rs::audit_redacts_secrets_and_digests`, `tests/security.rs::security_secrets_never_leak_through_config_audit_or_errors`, `tests/auth_oidc.rs::client_secret_is_redacted_in_debug_and_serialized_config` |
 

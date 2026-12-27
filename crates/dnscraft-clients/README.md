@@ -52,7 +52,7 @@ Pin mismatch → `clients.tls.untrusted` (fail closed).
 | `ipv6_address_ttl` | 24 h | Drop stale UniFi IPv6 after last sighting |
 | `unifi.enabled` | false | Manuals-only when off |
 | `unifi.base_url` | — | HTTPS gateway origin |
-| `unifi.site_id` | auto | Required when more than one site |
+| `unifi.site_id` | unset | Unset picks the only site; required when more than one site |
 | `unifi.poll_interval` | 60 s | ±10 % jitter in the engine |
 | `unifi.classic_clients` | true | Full IPv6 via `stat/sta` (+ `rest/user`) |
 | `unifi.tls_pin_sha256` / `unifi.ca_file` / `unifi.insecure_skip_verify` | system CA bundle | At most one; selects the TLS trust mode above |
@@ -118,7 +118,8 @@ Stable `area.reason` via [`ClientsError::code`](src/error.rs):
 `clients.config.invalid`, `clients.secret.missing`, `clients.tls.untrusted`,
 `clients.tls.handshake`, `clients.connect`, `clients.http.status`,
 `clients.http.body`, `clients.sync.partial`, `clients.sync.backoff`,
-`clients.too_many`, `clients.ip.conflict`, `clients.name.collision`.
+`clients.sync.not_owner`, `clients.too_many`, `clients.ip.conflict`,
+`clients.name.collision`.
 
 A superseded mid-flight fetch is **not** an error code — it returns `Ok(SyncReport)`
 with `superseded: true` and `rebuilt: false`.

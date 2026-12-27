@@ -274,10 +274,10 @@ pnpm build                                  # → web/build, embedded into the b
 
 # Container
 docker build -t dnscraft:dev .
-docker compose -f deploy/compose.dev.yml up
+docker compose up --build
 
 # Run locally
-cargo run -p dnscraft -- --config deploy/dnscraft.dev.toml
+cargo run -p dnscraft -- deploy/dnscraft.example.toml
 ```
 
 ## Project Structure
@@ -300,7 +300,8 @@ dnscraft/
 │   └── dnscraft-testkit/      → test helpers: fake DNS hierarchy, DNSSEC test zones (uses hickory as an independent oracle)
 ├── web/                       → module web-ui (SvelteKit)
 │   └── messages/              → i18n catalogs (en.json, de.json, …)
-├── deploy/                    → Dockerfile variants, compose examples (macvlan, host), sample config
+├── Dockerfile, Dockerfile.musl, compose.yaml → container images (glibc default, musl experimental) and dev stack
+├── deploy/                    → sample configs and Docker deployment guide (deploy/README.md)
 ├── docs/                      → SPECs, API reference, ADRs (adr/), design/
 ├── CAPABILITY-MAP.md
 └── tasks/                     → progress log and open work
@@ -353,8 +354,8 @@ API types generated from the `control-api` OpenAPI schema, never hand-maintained
 
 ```svelte
 <script lang="ts">
-  import * as m from '$lib/paraglide/messages';
-  export let blocked: number;
+  import { m } from '$lib/paraglide/messages';
+  let { blocked }: { blocked: number } = $props();
 </script>
 
 <!-- "{count, plural, one {# query blocked} other {# queries blocked}}" -->

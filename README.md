@@ -1,92 +1,129 @@
+![DNScraft dashboard and query log. A DNS server that asks the root servers itself, with no Google or Cloudflare in between.](docs/images/hero.webp)
+
 # DNScraft
 
-Self-hosted recursive DNS for home networks — Rust, Docker-first, no upstream
-resolver required.
+DNScraft is a DNS server for your home network. It resolves names itself,
+starting at the root servers, so no public resolver sees everything you look up.
+On the way it blocks ads and trackers with the filter lists you may know from
+AdGuard Home, and shows you which device asked for what.
 
-DNScraft walks the delegation chain from the root with DNSSEC validation,
-applies AdGuard-compatible filter lists, answers split-horizon names per
-source subnet, and serves Do53 / DoT / DoH / DoQ. A control API (and optional
-MCP endpoint) manages configuration, the query log, and stats. A multi-node
-cluster and an embedded web UI are part of the same binary.
+It is written in Rust, runs in Docker and has its own web interface in English
+and German.
+
+[Try it](#try-it) · [Features](#features) · [Deploy it](deploy/README.md) · [API](docs/API-REFERENCE.md) · [Releases](https://github.com/xeonixo/DNScraft/releases)
+
+## Straight from the root
+
+![A lookup of debian.org: DNScraft asks the root servers, then the org servers, then the debian.org servers.](docs/images/root.webp)
+
+Most home setups forward every lookup to one public resolver. DNScraft walks the
+delegation chain instead. Each server is asked only for the part it needs to know
+([QNAME minimisation](https://www.rfc-editor.org/rfc/rfc9156)), so the root
+servers see `org`, not `debian.org`. Signed domains are verified with DNSSEC from
+the built-in root keys down.
+
+Two limits worth knowing: queries from DNScraft to those servers are plain DNS, as
+is usual for recursive resolvers, so your internet provider can still read them.
+And if you want a private zone answered elsewhere, such as an office over VPN, you
+can forward just that zone.
+
+## What it looks like
+
+| | |
+|---|---|
+| ![Query log with time, domain, device and result](docs/images/queries.webp) | ![Decision steps of a blocked query, ending at a tracker behind a CNAME](docs/images/why.webp) |
+| Find any query by domain, device, protocol or result | See the rule and list behind a block, and allow the name from there |
+| ![Client ID page on a phone, next to DoH, DoT, DoQ and Apple profile](docs/images/secure.webp) | ![Dashboard and query log on two phones](docs/images/mobile.webp) |
+| Keep using DNScraft on mobile data, over an encrypted connection | Pause filtering or check a block from your phone |
+
+The screenshots show demo data.
 
 ## Features
 
-- **Recursion + DNSSEC** — no forwarding of public names to a third-party resolver
-- **Filtering** — AdGuard DNS / hosts syntax, custom rules, temporary allows,
-  blocked-services catalog, “why was this blocked?”
-- **Policy** — views by source IP/subnet, local records, forward zones,
-  SafeSearch, schedules, rebind protection, pause
-- **Names / Domain-Zonen** — split-DNS editor (`/names`): Cloudflare public
-  records first, then per-Netzbereich local overrides; attach zones via the
-  shared Cloudflare token
-- **Clients** — UniFi inventory + manual names for the query log and local PTR
-- **Encrypted DNS** — DoT, DoH (HTTP/2 + HTTP/1.1 + HTTP/3), DoQ; public access
-  via per-device Client IDs (`<id>.dns.<domain>` / `/dns-query/<id>`)
-- **TLS** — ACME DNS-01 (Cloudflare), cert store, DynDNS
-- **Control plane** — REST `/api/v1`, OIDC + break-glass login, API tokens,
-  audit log, backups
-- **MCP** — 39 tools (incl. diagnose/network_health workflows), safe resources/prompts, and OAuth connectors on `/mcp/v1` (opt-in)
-- **Cluster** — master + sub-nodes, config sync, write relay, log aggregation
-- **Web UI** — SvelteKit SPA (en/de), embeddable into the binary (`web-ui` feature)
+**Resolving**
+- Full recursion with DNSSEC validation and a cache
+- Forward zones for private domains
 
-## Status
+**Filtering**
+- AdGuard DNS and hosts list syntax, custom rules, temporary allows
+- One-click blocking of whole services, SafeSearch and schedules
+- Trackers hidden behind a CNAME are found and blocked
 
-| Area | State |
-|------|--------|
-| `resolver`, `filtering`, `clients`, `tls`, `policy`, `listeners` | Complete |
-| `control-api`, `mcp`, `cluster` | Complete and wired into the `dnscraft` binary |
-| `web-ui` | SPA screens in place (dashboard, query log, policy, filtering, listeners, settings including public web access). `rust-embed` behind `--features web-ui`. Docker image embeds it automatically; local release builds still need `web/build` → `crates/dnscraft-api/embed-web-ui/` |
+**Your network**
+- Different answers and filters per subnet, for example for guests or IoT devices
+- Local names, with split DNS next to your public Cloudflare records
+- Device names from UniFi or entered by hand
 
-Details and resume point: [`tasks/progress.md`](tasks/progress.md). Module index:
-[`CAPABILITY-MAP.md`](CAPABILITY-MAP.md).
+**Encrypted DNS**
+- DNS over HTTPS (HTTP/1.1, HTTP/2, HTTP/3), over TLS and over QUIC
+- From the internet, only devices with a registered Client ID get an answer
+- Apple configuration profiles, and a hostname for Private DNS on Android
+- Certificates through ACME DNS-01 with Cloudflare, plus DynDNS
 
-## Quick start
+**Running it**
+- Single sign-on with OIDC, a local fallback account, API tokens and an audit log
+- Several nodes: one master holds the configuration, sub-nodes keep answering
+- REST API for everything the web interface does
+- Optional [MCP server](crates/dnscraft-mcp/README.md), so an assistant such as Claude can search the log or explain a block
 
-### Local (loopback)
+## Try it
 
-Requires Rust **1.89+** (workspace `rust-version`; CI uses `stable`).
+The image runs on `amd64` and `arm64` and includes the web interface.
 
 ```bash
-cargo run -p dnscraft -- deploy/dnscraft.example.toml
-dig @127.0.0.1 -p 5300 example.com A +short
-curl -kfsS https://127.0.0.1/healthz
+docker run --rm --name dnscraft \
+  -p 5300:5300/udp -p 5300:5300/tcp \
+  -p 127.0.0.1:80:80/tcp \
+  -v dnscraft-data:/var/lib/dnscraft \
+  ghcr.io/xeonixo/dnscraft:latest
 ```
 
-The sample binds plain DNS on `127.0.0.1:5300` and the control API on loopback
-`:443` (TLS, self-signed until a certificate is configured). Persistence defaults under the process `data_dir` (see the TOML).
-Secrets (TLS PEMs, OIDC, UniFi, Cloudflare, cluster join) come from the
-environment or `*_FILE` — never from the config file. See
-[`deploy/README.md`](deploy/README.md).
-
-### Docker
+Ask it something, then open <http://127.0.0.1> and create the first account:
 
 ```bash
-docker compose up --build
-curl -fsS http://127.0.0.1:80/healthz
 dig @127.0.0.1 -p 5300 example.com A +short
 ```
 
-DNS on host port **5300**, control API on loopback port **80**, data in the
-`dnscraft-data` volume. Image variants (glibc vs musl/scratch) and Buildx:
-[`deploy/README.md`](deploy/README.md).
+> [!IMPORTANT]
+> This is a trial setup. DNS listens on port 5300 on all interfaces of the host,
+> and the web interface uses plain HTTP, reachable from the host only. Devices
+> expect DNS on port 53, so publish it as `-p 53:5300/udp -p 53:5300/tcp` when you
+> are ready to switch. Read [`deploy/README.md`](deploy/README.md) first: it covers
+> TLS, secrets, proxies and backups.
 
-### Resolver library only
+To build the image yourself, clone the repository and run `docker compose up --build`.
+
+### From source
+
+Needs Rust 1.89 or newer.
+
+The sample config serves DNS on `127.0.0.1:5300`. It leaves the API on port 443,
+which a normal user may not open, so move it to 8443 in a copy:
+
+```bash
+cp deploy/dnscraft.example.toml dnscraft.local.toml
+printf '\n[control_api]\nport = 8443\n' >> dnscraft.local.toml
+cargo run -p dnscraft -- dnscraft.local.toml
+```
+
+In a second terminal:
+
+```bash
+dig @127.0.0.1 -p 5300 example.com A +short
+curl -kfsS https://127.0.0.1:8443/healthz
+```
+
+The certificate is self-signed and nothing is kept after a restart until you set
+`data_dir`. A plain source build does not contain the web interface;
+[`web/README.md`](web/README.md) explains how to embed it or run it against a mock.
+
+To use only the resolver as a library:
 
 ```bash
 cargo run -p dnscraft-resolver --example query -- example.com A
 ```
 
-### Web UI (dev)
-
-```bash
-cd web && pnpm install --frozen-lockfile
-pnpm build && pnpm mock   # mock control-api on :4173 + static SPA
-# or: pnpm dev            # Vite against a real/mock API
-```
-
-See [`web/README.md`](web/README.md).
-
-## Architecture
+## How it is built
 
 ```text
                     ┌─────────────────────────────────────────┐
@@ -101,9 +138,9 @@ See [`web/README.md`](web/README.md).
                     └─────────────────────────────────────────┘
 ```
 
-Query path: listeners stamp metadata → `PolicyEngine` selects a view/profile →
-filter / local records / forward / recurse → answer. The control plane never
-shares sockets with public DoH/DoT/DoQ listeners.
+A query enters through a listener, gets a view and profile from its source
+address, and is then filtered, answered from local records, forwarded or
+resolved. Everything ships as one binary.
 
 | Crate | Role |
 |-------|------|
@@ -138,8 +175,8 @@ addresses, cluster role, secrets paths).
 
 ```bash
 # Health
-curl -kfsS https://127.0.0.1/healthz
-curl -kfsS https://127.0.0.1/readyz
+curl -kfsS https://127.0.0.1:8443/healthz
+curl -kfsS https://127.0.0.1:8443/readyz
 
 # REST surface (auth required for /api/v1/*)
 # MCP is opt-in: [control_api.mcp] enabled = true
@@ -149,24 +186,16 @@ Full endpoint list: [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md).
 
 ## Documentation
 
-| Doc | Contents |
-|-----|----------|
-| [`docs/SPEC.md`](docs/SPEC.md) | Project-wide goals and non-goals |
-| [`docs/SPEC-*.md`](docs/SPEC.md) | Per-module requirements |
-| [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md) | REST + MCP explorer |
-| [`docs/adr/`](docs/adr/) | Architecture decisions |
-| [`deploy/README.md`](deploy/README.md) | Docker images, ports, secrets |
-| [`fuzz/README.md`](fuzz/README.md) | Fuzz targets and CI |
-| [`tasks/progress.md`](tasks/progress.md) | Progress log / resume point |
-| [`tasks/archive/cursor-next.md`](tasks/archive/cursor-next.md) | Agent workflow rules (archived templates) |
-
-ADRs: [0001 recursion](docs/adr/0001-recursion-engine.md) ·
-[0002 ring-only crypto](docs/adr/0002-ring-only-crypto.md) ·
-[0003 policy ClientDirectory](docs/adr/0003-policy-client-directory.md) ·
-[0004 listeners admission](docs/adr/0004-listeners-shared-admission.md) ·
-[0005 injectable Clock](docs/adr/0005-injectable-clock.md) ·
-[0006 MCP rmcp](docs/adr/0006-mcp-rmcp-stateless.md),
-[0007 MCP v2 surface](docs/adr/0007-mcp-v2-surface.md).
+| Where | What you find there |
+|-------|---------------------|
+| [`deploy/README.md`](deploy/README.md) | Docker images, ports, secrets, proxies, backup and restore |
+| [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md) | REST endpoints and MCP |
+| [`docs/SPEC.md`](docs/SPEC.md) | Goals, non-goals and project-wide decisions |
+| [`CAPABILITY-MAP.md`](CAPABILITY-MAP.md) | Index of the module specs and build order |
+| [`docs/adr/`](docs/adr/) | Why the larger technical decisions were made |
+| [`web/README.md`](web/README.md) | Working on the web interface |
+| [`fuzz/README.md`](fuzz/README.md) | Fuzz targets |
+| [`tasks/progress.md`](tasks/progress.md) | Progress log |
 
 ## Development
 

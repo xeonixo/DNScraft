@@ -288,8 +288,8 @@ pub struct Config {
 ///
 /// The database only labels domains in the query log; it never blocks. It is
 /// downloaded from `url` at runtime and not shipped with dnscraft. The default
-/// source (AdGuard's `trackers.json`, derived from whotracks.me) is licensed
-/// CC BY-NC-SA 4.0: the operator is responsible for the terms of whatever
+/// source (`trackers.json` from AdGuard's companiesdb) is licensed
+/// CC BY-SA 4.0: the operator is responsible for the terms of whatever
 /// source is configured. Set `enabled = false` to never download it.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]

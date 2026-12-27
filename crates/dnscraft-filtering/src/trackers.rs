@@ -1,8 +1,8 @@
 //! Known-tracker database (name and category per domain).
 //!
 //! Enrichment only: it labels a domain for the query log and never blocks
-//! anything. The file is the `trackers.json` that AdGuard Home ships (derived
-//! from whotracks.me, CC BY-NC-SA 4.0). It is **downloaded at runtime** like a
+//! anything. The file is `trackers.json` from AdGuard's companiesdb (CC BY-SA
+//! 4.0), the source AdGuard Home uses. It is **downloaded at runtime** like a
 //! filter list and cached under the services directory; it is never committed
 //! or embedded.
 //!
@@ -18,7 +18,8 @@ use crate::fetch::{FetchOutcome, Fetcher};
 use crate::store::ListStore;
 
 /// Default URL of the tracker database (not bundled).
-pub const TRACKERS_URL: &str = "https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/master/client/src/helpers/trackers/trackers.json";
+pub const TRACKERS_URL: &str =
+    "https://raw.githubusercontent.com/AdguardTeam/companiesdb/main/dist/trackers.json";
 
 /// On-disk stem of the cached body (`trackers.json` in the services dir).
 pub const TRACKERS_STEM: &str = "trackers";

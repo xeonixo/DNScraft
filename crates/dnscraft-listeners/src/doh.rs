@@ -16,7 +16,9 @@ use rustls::ServerConfig;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
@@ -367,7 +369,16 @@ fn handle_accept<H>(
                 act.begin();
                 let resp = route(shared, peer, peer_cert, req).await;
                 act.end(clock.as_ref());
-                Ok::<_, Infallible>(resp)
+                // Hyper drives the body after the service returns, so
+                // `begin`/`end` alone leave `in_flight` at 0 while a
+                // streaming body (SSE/NDJSON/live log) is still flowing.
+                // Touch activity on every body poll so the idle branch does
+                // not close a healthy streaming connection.
+                Ok::<_, Infallible>(resp.map(|body| ActivityBody {
+                    inner: body,
+                    activity: Arc::clone(&act),
+                    clock: Arc::clone(&clock),
+                }))
             }
         });
 
@@ -508,6 +519,27 @@ impl ConnActivity {
 
     pub(crate) fn wake(&self) -> &Notify {
         &self.wake
+    }
+}
+
+/// Response body that stamps connection activity on every poll, keeping the
+/// idle-close branch from firing while the body is still being streamed.
+struct ActivityBody {
+    inner: WebBody,
+    activity: Arc<ConnActivity>,
+    clock: Arc<dyn Clock>,
+}
+
+impl hyper::body::Body for ActivityBody {
+    type Data = Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        self.activity.touch(self.clock.as_ref());
+        Pin::new(&mut self.inner).poll_frame(cx)
     }
 }
 

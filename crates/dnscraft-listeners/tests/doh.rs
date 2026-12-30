@@ -1803,3 +1803,88 @@ async fn proof_b2_after_reload() {
         r.0
     );
 }
+
+struct Ticks(tokio::time::Interval);
+impl hyper::body::Body for Ticks {
+    type Data = Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        self.0.poll_tick(cx).map(|_| {
+            Some(Ok(hyper::body::Frame::data(Bytes::from_static(
+                b"data: x\n\n",
+            ))))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proof_b3_live_stream() {
+    install_ring();
+    let slot = Arc::new(WebSlot::default());
+    assert!(slot.set(Arc::new(|_p, _r| {
+        Box::pin(async {
+            http::Response::new(
+                Ticks(tokio::time::interval(Duration::from_millis(500))).boxed_unsync(),
+            )
+        })
+    })));
+    let h = web_harness(Exposure::Local, slot).await;
+    for alpn in [&b"h2"[..], &b"http/1.1"[..]] {
+        let tcp = TcpStream::connect(h.addr).await.unwrap();
+        let tls = connector(&[alpn])
+            .connect(ServerName::try_from("dns.example.com").unwrap(), tcp)
+            .await
+            .unwrap();
+        let resp = if alpn == b"h2" {
+            let (mut s, c) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .handshake(TokioIo::new(tls))
+                .await
+                .unwrap();
+            tokio::spawn(c);
+            let r = s.send_request(get_req("/live")).await.unwrap();
+            std::mem::forget(s);
+            r
+        } else {
+            let (mut s, c) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                .await
+                .unwrap();
+            tokio::spawn(c);
+            let r = s.send_request(get_req("/live")).await.unwrap();
+            std::mem::forget(s);
+            r
+        };
+        let mut body = resp.into_body();
+        let t = std::time::Instant::now();
+        let mut frames = 0usize;
+        let end = tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                match body.frame().await {
+                    Some(Ok(_)) => frames += 1,
+                    other => break format!("{other:?}"),
+                }
+            }
+        })
+        .await;
+        println!(
+            "{}: ended after {:.1}s after {} frames: {end:?}",
+            String::from_utf8_lossy(alpn),
+            t.elapsed().as_secs_f32(),
+            frames
+        );
+        assert!(
+            end.is_err(),
+            "{} stream closed early after {:.1}s: {end:?}",
+            String::from_utf8_lossy(alpn),
+            t.elapsed().as_secs_f32()
+        );
+        assert!(
+            frames >= 20,
+            "{} stream delivered too few frames in 40s: {frames}",
+            String::from_utf8_lossy(alpn)
+        );
+    }
+    h.stop().await;
+}

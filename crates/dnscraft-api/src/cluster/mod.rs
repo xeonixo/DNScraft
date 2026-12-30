@@ -30,6 +30,8 @@ mod runtime;
 
 pub use log_bridge::{QueryLogIngest, QueryLogOutbox, backfill_logs};
 pub use relay_exec::ConfigWriteExecutor;
+#[doc(hidden)]
+pub use runtime::handle_reverse_rpc;
 pub use runtime::{ClusterRuntime, ClusterRuntimeOptions};
 
 use std::sync::Arc;

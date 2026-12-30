@@ -164,7 +164,7 @@ async fn policy_views_crud_round_trip() {
 }
 
 #[tokio::test]
-async fn policy_profiles_and_pause_round_trip() {
+async fn policy_profiles_crud_and_pause_route_is_removed() {
     let h = harness().await;
     seed_profile(&h.state, "kids").await;
 
@@ -181,23 +181,11 @@ async fn policy_profiles_and_pause_round_trip() {
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["data"]["profile"]["suppress_aaaa"], true);
 
-    let (status, response) = put(
-        &h.state,
-        "/api/v1/policy/pause",
-        json!({ "global": { "until": 1_700_003_600u64 } }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    let (status, response) = get(&h.state, "/api/v1/policy/pause").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        response["data"]["pause"]["global"]["until"],
-        1_700_003_600u64
-    );
-
-    let (status, response) = delete(&h.state, "/api/v1/policy/pause", None).await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response["data"]["deleted"], true);
+    for method in ["GET", "PUT", "POST", "DELETE"] {
+        let body = (method != "GET").then(|| json!({}));
+        let (status, response) = call(&h.state, method, "/api/v1/policy/pause", body, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method}: {response}");
+    }
 
     let (status, response) = delete(&h.state, "/api/v1/policy/profiles/kids", None).await;
     assert_eq!(status, StatusCode::OK, "{response}");

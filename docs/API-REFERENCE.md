@@ -121,7 +121,6 @@ entry, trimmed, at most 128 characters, no control characters. A blank label or
 device is stored as absent. An entry without label, device or view is stored as the bare
 string `"<id>"`, so snapshots written before labels existed stay unchanged.
 | GET / PUT / POST / DELETE | `/api/v1/policy/profiles/{id}` | Profile CRUD. `policy.config.unknown_filter_set` on bad references. |
-| GET / PUT / POST / DELETE | `/api/v1/policy/pause` | Global/per-profile pause state (singleton). |
 
 ### Clients (admin)
 

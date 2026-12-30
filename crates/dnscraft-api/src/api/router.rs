@@ -28,9 +28,8 @@ use super::cluster_endpoints::{
     put_cluster_settings, revoke_node, update_node,
 };
 use super::config_routes::{
-    delete_pause, delete_profile, delete_view, get_config, get_pause, get_profile, get_view,
-    list_versions, list_views, put_config, put_pause, put_profile, put_view, rollback,
-    validate_config,
+    delete_profile, delete_view, get_config, get_profile, get_view, list_versions, list_views,
+    put_config, put_profile, put_view, rollback, validate_config,
 };
 use super::domain_zones_routes::{
     attach_domain_zone, create_domain_zone_record, delete_domain_zone_record, detach_domain_zone,
@@ -165,13 +164,6 @@ pub(crate) fn build_router(state: AppState) -> Router {
                     .put(put_profile)
                     .post(put_profile)
                     .delete(delete_profile),
-            )
-            .route(
-                "/policy/pause",
-                get(get_pause)
-                    .put(put_pause)
-                    .post(put_pause)
-                    .delete(delete_pause),
             )
             .route(
                 "/clients/manual",

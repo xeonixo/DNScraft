@@ -264,7 +264,6 @@ or secret token material. The `CertResolver` is passed to listeners as
 | PUT/POST | `/api/v1/policy/views/{id}` | admin | create/update view | `policy.config.invalid` etc. |
 | DELETE | `/api/v1/policy/views/{id}` | admin | delete view (rejected while Client IDs are pinned to it: `policy.config.invalid`, `reason: view_in_use`) | `control_api.not_found` |
 | GET/POST/PUT/DELETE | `/api/v1/policy/profiles/{id}` | admin | profile CRUD | `policy.config.unknown_filter_set` |
-| GET/POST/PUT/DELETE | `/api/v1/policy/pause` | admin | global/per-profile pause state | `policy.config.invalid` |
 | GET/POST/PUT/DELETE | `/api/v1/clients/manual` | admin | manual IP/CIDR entries | `clients.config.invalid` |
 | GET | `/api/v1/clients` | admin | client directory/list | – |
 | POST | `/api/v1/clients/sync` | admin | trigger UniFi sync (sync_owner only) | `clients.sync.*`, `clients.sync.not_owner` |

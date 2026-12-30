@@ -22,15 +22,16 @@ use dnscraft_api::{
     ClusterStatusHandle, ConfigActor, ConfigService, ConfigStore, ConfigWriteExecutor,
     ControlApiError, Db, LocalAccountStore, ManualClock as ApiClock, ModuleAppliers, ModuleFuture,
     OidcState, QueryLog, QueryLogIngest, QueryLogOutbox, SessionStore, StateAuthApplier,
-    StateRuntimeApplier, SyncedConfigApplier, TokenStore,
+    StateRuntimeApplier, SyncedConfigApplier, TokenStore, handle_reverse_rpc,
     mcp_backend_for_test_writes_with_broadcast, node_scoped_snapshot, node_scoped_views,
 };
 use dnscraft_cluster::{
     AuthSnapshotApplier, ClusterCa, ClusterClient, ClusterConfig, ClusterServer,
     ClusterServerConfig, ClusterStore, ConfigApplier, JoinConfig, ListenConfig, LogConfig,
     LogIngest, LogOutbox, LogRecord, LogStreamer, NodeIdentity, OfflineWriteQueue,
-    OfflineWritesConfig, PendingNodeIdentity, QuotaConfig, RelayResponse, RelayedActor, Role,
-    RuntimeCommandApplier, TlsPaths, WriteExecutor, WriteRelay,
+    OfflineWritesConfig, PendingNodeIdentity, QuotaConfig, RPC_CONFIG_REAPPLY, RPC_RUNTIME_EXEC,
+    RelayResponse, RelayedActor, Role, RpcRequest, RuntimeCommandApplier, TlsPaths, WriteExecutor,
+    WriteRelay,
 };
 use dnscraft_common::clock::ManualClock as ClusterClock;
 use dnscraft_common::secret::Secret;
@@ -942,8 +943,6 @@ async fn sub_node_module_writes_reach_the_master_and_never_fork() {
     converged().await;
 
     let writes = [
-        ("PUT", "/api/v1/policy/pause", json!({ "until": NOW + 60 })),
-        ("DELETE", "/api/v1/policy/pause", json!({})),
         (
             "PUT",
             "/api/v1/filtering/services/video",
@@ -1305,6 +1304,112 @@ async fn runtime_applier_pauses_resumes_and_temporarily_allows() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), "cluster.runtime_command.failed");
+}
+
+struct RecordingFiltering {
+    applied: Arc<Mutex<Vec<Value>>>,
+}
+
+impl ApplyFiltering for RecordingFiltering {
+    fn apply<'a>(&'a self, config: &'a Value) -> ModuleFuture<'a> {
+        Box::pin(async move {
+            self.applied.lock().unwrap().push(config.clone());
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn reverse_rpc_runtime_exec_applies_pause_and_rejects_unknown_kinds() {
+    let temp = TempDir::new("reverse-rpc-runtime");
+    let filter = filter_engine(&temp);
+    let state = AppState::new()
+        .with_clock(Arc::new(ApiClock::new(at(NOW))))
+        .with_filter_engine(Arc::clone(&filter));
+    let status = ClusterStatusHandle::new();
+    let set = dnscraft_filtering::SetId::new("default").unwrap();
+
+    let response = handle_reverse_rpc(
+        &state,
+        &status,
+        &RpcRequest {
+            request_id: "rpc-pause".to_owned(),
+            method: RPC_RUNTIME_EXEC.to_owned(),
+            params: json!({
+                "kind": "pause",
+                "payload": { "filter_set_id": "default", "duration": "PT5M" }
+            }),
+            timeout_ms: None,
+        },
+    )
+    .await;
+    assert_eq!(response.error, None, "{response:?}");
+    assert!(filter.paused_until(&set).is_some());
+    assert_eq!(response.data.unwrap()["accepted"], true);
+
+    let response = handle_reverse_rpc(
+        &state,
+        &status,
+        &RpcRequest {
+            request_id: "rpc-unknown".to_owned(),
+            method: RPC_RUNTIME_EXEC.to_owned(),
+            params: json!({ "kind": "unknown", "payload": {} }),
+            timeout_ms: None,
+        },
+    )
+    .await;
+    assert!(
+        response
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == "cluster.rpc.unsupported"),
+        "{response:?}"
+    );
+}
+
+#[tokio::test]
+async fn reverse_rpc_config_reapply_applies_the_stored_snapshot() {
+    let db = Db::open_in_memory(Arc::new(ApiClock::new(at(NOW))))
+        .await
+        .unwrap();
+    let store = ConfigStore::new(db.clone());
+    store.store(&snapshot("stored")).await.unwrap();
+    let applied = Arc::new(Mutex::new(Vec::new()));
+    let service = Arc::new(ConfigService::new(
+        store,
+        Audit::new(db),
+        ModuleAppliers {
+            filtering: Some(Arc::new(RecordingFiltering {
+                applied: Arc::clone(&applied),
+            })),
+            ..ModuleAppliers::default()
+        },
+        "node-b",
+    ));
+    let state = AppState::new().with_config_service(Arc::clone(&service));
+    let status = ClusterStatusHandle::new();
+
+    let response = handle_reverse_rpc(
+        &state,
+        &status,
+        &RpcRequest {
+            request_id: "rpc-reapply".to_owned(),
+            method: RPC_CONFIG_REAPPLY.to_owned(),
+            params: json!({}),
+            timeout_ms: None,
+        },
+    )
+    .await;
+
+    assert_eq!(response.error, None, "{response:?}");
+    assert_eq!(
+        applied.lock().unwrap().as_slice(),
+        &[snapshot("stored")["filtering"].clone()]
+    );
+    let data = response.data.unwrap();
+    assert_eq!(data["reapplied"], true);
+    assert_eq!(data["version"], 1);
+    assert_eq!(service.current().await.unwrap().0, Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -1771,12 +1876,6 @@ async fn relayed_module_writes_dispatch_through_the_config_service() {
             "/api/v1/clients/manual",
             json!({ "name": "laptop", "ip": "192.0.2.10" }),
         ),
-        (
-            "PUT",
-            "/api/v1/policy/pause",
-            json!({ "until": "2026-01-01T00:00:00Z" }),
-        ),
-        ("DELETE", "/api/v1/policy/pause", json!({})),
         ("DELETE", "/api/v1/listeners", json!({ "id": "l1" })),
     ];
     for (method, path, body) in writes {
@@ -1798,7 +1897,7 @@ async fn relayed_module_writes_dispatch_through_the_config_service() {
     }
 
     let (version, snapshot) = service.current().await.unwrap();
-    assert_eq!(version, Some(9));
+    assert_eq!(version, Some(7));
     let snapshot = snapshot.unwrap();
     assert_eq!(snapshot["filtering"]["sets"][0]["id"], "family");
     assert_eq!(snapshot["listeners"]["listeners"], json!([]));
@@ -1806,7 +1905,6 @@ async fn relayed_module_writes_dispatch_through_the_config_service() {
     assert_eq!(snapshot["policy"]["views"][0]["id"], "kids");
     assert_eq!(snapshot["tls"]["public_domain"], "dns.example.com");
     assert_eq!(snapshot["clients"]["manual"][0]["name"], "laptop");
-    assert!(snapshot["policy"].get("pause").is_none());
 
     // Rollback is relayed through the same path and audits the sub-node too.
     let rollback = executor
@@ -1824,10 +1922,10 @@ async fn relayed_module_writes_dispatch_through_the_config_service() {
         .unwrap();
     assert_eq!(rollback.status, 200);
     assert_eq!(rollback.body["data"]["restored_from"], 1);
-    assert_eq!(service.current().await.unwrap().0, Some(10));
+    assert_eq!(service.current().await.unwrap().0, Some(8));
 
     let rows = db.audit_list(100, 0).await.unwrap();
-    assert_eq!(rows.len(), 10);
+    assert_eq!(rows.len(), 8);
     assert!(rows.iter().all(|row| row.node_id == "node-b"), "{rows:?}");
     assert!(rows.iter().all(|row| row.actor_id == "admin-a"));
 }

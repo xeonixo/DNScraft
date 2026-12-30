@@ -1,4 +1,4 @@
-//! `/api/v1/config` routes plus the policy views/profiles/pause resources.
+//! `/api/v1/config` routes plus the policy views/profiles resources.
 //!
 //! All handlers delegate to [`crate::ConfigService`]; they only translate HTTP
 //! concerns (auth extension, `If-Match`, pagination, envelope) into service
@@ -735,103 +735,6 @@ pub(crate) async fn delete_profile(
     )
     .await?;
     Ok(success(data).into_response())
-}
-
-// ---------------------------------------------------------------------------
-// Policy pause (singleton)
-// ---------------------------------------------------------------------------
-
-/// `GET /api/v1/policy/pause`.
-pub(crate) async fn get_pause(
-    State(state): State<AppState>,
-) -> Result<impl IntoResponse, ControlApiError> {
-    let snapshot = stored_snapshot(service(&state)?).await?;
-    let pause = snapshot
-        .get("policy")
-        .and_then(|policy| policy.get("pause"))
-        .cloned();
-    Ok(success(json!({ "pause": pause })))
-}
-
-/// `POST|PUT /api/v1/policy/pause` — store the pause state object.
-pub(crate) async fn put_pause(
-    State(state): State<AppState>,
-    auth: Option<Extension<Authenticated>>,
-    headers: HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
-) -> Result<impl IntoResponse, ControlApiError> {
-    let pause = json_body(body, "policy.config.invalid")?;
-    if let Some(response) = relay_config_family_write(
-        &state,
-        "PUT",
-        "/api/v1/policy/pause",
-        pause.clone(),
-        auth.clone(),
-        &headers,
-    )
-    .await?
-    {
-        return Ok(response.into_response());
-    }
-    let data = save_pause(service(&state)?, &actor(auth), if_match(&headers), pause).await?;
-    Ok(success(data).into_response())
-}
-
-/// Stores the pause state object.
-pub(crate) async fn save_pause(
-    service: &ConfigService,
-    actor: &ConfigActor,
-    if_match: Option<&str>,
-    pause: Value,
-) -> Result<Value, ControlApiError> {
-    if !pause.is_object() {
-        return Err(module_error(
-            "policy.config.invalid",
-            "pause state must be a JSON object",
-        ));
-    }
-    let (version, _) = service
-        .edit(actor, if_match, |snapshot| {
-            Ok(section_mut(snapshot, "policy")?.insert("pause".to_owned(), pause.clone()))
-        })
-        .await?;
-    Ok(json!({ "version": version, "pause": pause }))
-}
-
-/// `DELETE /api/v1/policy/pause`.
-pub(crate) async fn delete_pause(
-    State(state): State<AppState>,
-    auth: Option<Extension<Authenticated>>,
-    headers: HeaderMap,
-) -> Result<impl IntoResponse, ControlApiError> {
-    if let Some(response) = relay_config_family_write(
-        &state,
-        "DELETE",
-        "/api/v1/policy/pause",
-        json!({}),
-        auth.clone(),
-        &headers,
-    )
-    .await?
-    {
-        return Ok(response.into_response());
-    }
-    let data = clear_pause(service(&state)?, &actor(auth), if_match(&headers)).await?;
-    Ok(success(data).into_response())
-}
-
-/// Removes the pause state.
-pub(crate) async fn clear_pause(
-    service: &ConfigService,
-    actor: &ConfigActor,
-    if_match: Option<&str>,
-) -> Result<Value, ControlApiError> {
-    let (version, removed) = service
-        .edit(actor, if_match, |snapshot| {
-            Ok(section_mut(snapshot, "policy")?.remove("pause").is_some())
-        })
-        .await?;
-    Ok(json!({ "version": version, "deleted": removed }))
 }
 
 /// Finds an entry by `id`, returning `404` when absent.

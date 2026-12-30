@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
@@ -977,8 +977,9 @@ async fn run_sub_node_loop(
 }
 
 /// Handles a master-initiated reverse RPC on the sub-node.
-async fn handle_reverse_rpc(
-    _state: &AppState,
+#[doc(hidden)]
+pub async fn handle_reverse_rpc(
+    state: &AppState,
     status: &ClusterStatusHandle,
     request: &RpcRequest,
 ) -> RpcResponse {
@@ -1015,13 +1016,46 @@ async fn handle_reverse_rpc(
                 })),
             }),
         ),
-        RPC_CONFIG_REAPPLY => RpcResponse::ok(
-            &request.request_id,
-            json!({ "queued": true, "note": "next config_push will re-apply" }),
-        ),
+        RPC_CONFIG_REAPPLY => {
+            let Some(service) = state.config_service_arc() else {
+                return RpcResponse::err(
+                    &request.request_id,
+                    "cluster.rpc.unavailable:config service is not configured",
+                );
+            };
+            match service.apply_stored_current().await {
+                Ok(Some(version)) => RpcResponse::ok(
+                    &request.request_id,
+                    json!({ "reapplied": true, "version": version }),
+                ),
+                Ok(None) => RpcResponse::err(
+                    &request.request_id,
+                    "cluster.rpc.unavailable:no stored config",
+                ),
+                Err(error) => RpcResponse::err(
+                    &request.request_id,
+                    format!("cluster.rpc.reapply:{}", error.code()),
+                ),
+            }
+        }
         RPC_RUNTIME_EXEC => {
-            // Params are applied via the normal runtime_command path when present.
-            RpcResponse::ok(&request.request_id, json!({ "accepted": true }))
+            let Some(kind) = request.params.get("kind").and_then(Value::as_str) else {
+                return RpcResponse::err(&request.request_id, "cluster.rpc.unsupported");
+            };
+            if !matches!(
+                kind,
+                "pause" | "resume" | "temporary_allow" | "remove_temporary_allow"
+            ) {
+                return RpcResponse::err(&request.request_id, "cluster.rpc.unsupported");
+            }
+            let payload = request.params.get("payload").unwrap_or(&request.params);
+            match state.apply_runtime_command(kind, payload).await {
+                Ok(()) => RpcResponse::ok(&request.request_id, json!({ "accepted": true })),
+                Err(error) => RpcResponse::err(
+                    &request.request_id,
+                    format!("cluster.rpc.exec:{}", error.code()),
+                ),
+            }
         }
         other => RpcResponse::err(
             &request.request_id,

@@ -214,8 +214,13 @@ allowlisted **typed RPCs** toward a connected sub-node:
 |---|---|
 | `node.status` | Snapshot of sub-node `/api/v1/status` fields needed for cluster UI |
 | `node.diagnostics` | Bounded diagnostic bundle (versions, module readiness, last errors) |
-| `config.reapply` | Re-run atomic apply of the last acked snapshot (no version bump) |
-| `runtime.exec` | Allowlisted maintenance actions (e.g. filter-list refresh trigger); not arbitrary shell |
+| `config.reapply` | Re-run atomic apply of the stored snapshot (no version bump); success is `{ "reapplied": true, "version": N }` |
+| `runtime.exec` | Apply an allowlisted volatile runtime command; not arbitrary shell |
+
+`runtime.exec` takes `{ "kind": "pause"|"resume"|"temporary_allow"|"remove_temporary_allow", "payload": { ... } }`.
+The payload fields may also be flattened beside `kind`. Success is `{ "accepted": true }` only after
+the command applied; unknown kinds return `cluster.rpc.unsupported`. `config.reapply` returns an
+error when no snapshot is stored or the apply fails.
 
 Responses ride the same NDJSON stream as `runtime_command`/`ack` records or a
 dedicated reverse channel on the QUIC/h2 connection (implementation detail);

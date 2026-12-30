@@ -16,8 +16,7 @@ use dnscraft_common::clock::Clock;
 use crate::api::auth::{Scope, authorize, requirement};
 use crate::api::clients_routes::{ManualEntryBody, add_manual, remove_manual, save_manual};
 use crate::api::config_routes::{
-    ProfileBody, ViewBody, clear_pause, delete_by_id, module_error, remove_view, save_pause,
-    save_profile, save_view,
+    ProfileBody, ViewBody, delete_by_id, module_error, remove_view, save_profile, save_view,
 };
 use crate::api::domain_zones_routes::{ZoneChange, change_zones};
 use crate::api::filter_routes::{
@@ -280,10 +279,6 @@ impl ConfigWriteExecutor {
                 let body = parse_body::<ClientIdBody>(body, "policy.config.invalid")?;
                 add_client_id(service, actor, if_match, body).await
             }
-            ("POST" | "PUT", "/api/v1/policy/pause") => {
-                save_pause(service, actor, if_match, body).await
-            }
-            ("DELETE", "/api/v1/policy/pause") => clear_pause(service, actor, if_match).await,
             ("PUT", "/api/v1/notifications") => {
                 save_notifications(state, actor, if_match, body).await
             }
@@ -376,7 +371,7 @@ impl ConfigWriteExecutor {
             let confirm = decision == "confirm";
             return decide_proposal(state, actor, if_match, id.to_owned(), confirm).await;
         }
-        const COLLECTIONS: [&str; 8] = [
+        const COLLECTIONS: [&str; 7] = [
             "/api/v1/filter-sets",
             "/api/v1/filter-lists",
             "/api/v1/listeners",
@@ -384,7 +379,6 @@ impl ConfigWriteExecutor {
             "/api/v1/clients/manual",
             "/api/v1/policy/records",
             "/api/v1/policy/client-ids",
-            "/api/v1/policy/pause",
         ];
         if COLLECTIONS.contains(&path) {
             return Err(method_not_allowed(method, path));

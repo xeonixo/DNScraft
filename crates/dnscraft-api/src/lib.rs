@@ -59,6 +59,8 @@ pub use api::clients_routes::{
 pub use api::filter_routes::ServiceCatalogProvider;
 pub use api::rate_limit::{DEFAULT_MAX_TRACKED_SOURCES, RateLimiter};
 pub use audit::{Audit, ConfigChangeRecord};
+#[doc(hidden)]
+pub use cluster::handle_reverse_rpc;
 pub use cluster::{
     ClusterRuntime, ClusterRuntimeOptions, ConfigWriteExecutor, QueryLogIngest, QueryLogOutbox,
     StateAuthApplier, StateRuntimeApplier, SyncedConfigApplier, backfill_logs,

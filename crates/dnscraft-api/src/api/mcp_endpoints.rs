@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::api::auth::Authenticated;
 use crate::api::config_routes::{
-    actor, json_body, relay_config_family_write, service, stored_snapshot,
+    actor, json_body, relay_config_family_write, service, stored_snapshot, sub_node_local_only,
 };
 use crate::api::pagination::Pagination;
 use crate::api::response::success;
@@ -389,6 +389,11 @@ pub(crate) async fn allow_temporarily(
     body: Result<Json<TempAllowBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
     let body = json_body(body, "mcp.invalid_input")?;
+    if state.is_cluster_sub_node() {
+        return Err(sub_node_local_only(
+            "POST /api/v1/filtering/temporary-allows",
+        ));
+    }
     let actor = actor(auth);
     if let Some(error) = duration_error(
         body.duration.seconds(),
@@ -505,6 +510,11 @@ pub(crate) async fn remove_temporary_allow(
             )
         })?
     };
+    if state.is_cluster_sub_node() {
+        return Err(sub_node_local_only(
+            "DELETE /api/v1/filtering/temporary-allows",
+        ));
+    }
     let domain_raw = nonempty(from_body.domain).or(nonempty(query.domain));
     let Some(domain_raw) = domain_raw else {
         return Err(mcp_backend::mcp_error(
@@ -619,6 +629,9 @@ pub(crate) async fn pause_filter_set(
     body: Result<Json<PauseBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
     let body = json_body(body, "mcp.invalid_input")?;
+    if state.is_cluster_sub_node() {
+        return Err(sub_node_local_only("POST /api/v1/filtering/pause"));
+    }
     let actor = actor(auth);
     if let Some(error) = duration_error(
         body.duration.seconds(),
@@ -687,6 +700,9 @@ pub(crate) async fn resume_filter_set(
     body: Result<Json<ResumeBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
     let body = json_body(body, "mcp.invalid_input")?;
+    if state.is_cluster_sub_node() {
+        return Err(sub_node_local_only("POST /api/v1/filtering/resume"));
+    }
     let actor = actor(auth);
     let filter = state
         .filter_engine()

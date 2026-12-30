@@ -348,7 +348,8 @@ pub(crate) fn build_router(state: AppState) -> Router {
                 let state = state_for_alerts.clone();
                 Box::pin(async move { crate::api::alerts_routes::collect_alerts(&state).await })
             }));
-            let backend = Arc::new(ControlMcpBackend::new(inner));
+            let backend =
+                Arc::new(ControlMcpBackend::new(inner).with_sub_node(state.is_cluster_sub_node()));
             router = router.nest_service("/mcp/v1", dnscraft_mcp::service(backend, mcp_config));
             // OAuth sign-in for MCP clients; only the master issues credentials.
             if state.auth_state().is_some() && !state.is_cluster_sub_node() {

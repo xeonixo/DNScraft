@@ -53,6 +53,7 @@ use super::Role;
 use super::roles::Authenticated;
 use super::sessions::{secure_cookie, session_set_cookie};
 use super::{cookie_value, ensure_same_origin};
+use crate::api::config_routes::sub_node_local_only;
 use crate::config::AuthConfig;
 use crate::error::ControlApiError;
 use crate::oidc_secrets;
@@ -680,6 +681,9 @@ pub(crate) async fn put_oidc_client_secret(
         return Err(ControlApiError::AuthInsufficientScope {
             required: "admin".to_owned(),
         });
+    }
+    if state.is_cluster_sub_node() {
+        return Err(sub_node_local_only("PUT /api/v1/auth/oidc/client-secret"));
     }
     let db = state.db().ok_or_else(|| ControlApiError::Internal {
         message: "database is not configured".to_owned(),

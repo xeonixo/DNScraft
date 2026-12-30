@@ -25,7 +25,7 @@ use crate::Secret;
 use crate::api::auth::Authenticated;
 use crate::api::config_routes::{
     actor, if_match, json_body, module_error, relay_config_family_write, section_mut, service,
-    stored_snapshot,
+    stored_snapshot, sub_node_local_only,
 };
 use crate::api::response::success;
 use crate::config_apply::{ConfigActor, ConfigService};
@@ -442,6 +442,9 @@ pub(crate) async fn put_tls_certificate(
         key_pem,
         chain_pem,
     } = json_body(body, "tls.cert.manual.invalid")?;
+    if state.is_cluster_sub_node() {
+        return Err(sub_node_local_only("PUT /api/v1/tls/certificate"));
+    }
     let actor = actor(auth);
     if let Err(error) = validate_manual_cert(&cert_pem, &key_pem, chain_pem.as_deref()) {
         audit(&state, &actor, "tls.certificate.upload", Some(error.code())).await;

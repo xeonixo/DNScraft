@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::api::auth::Authenticated;
 use crate::api::config_routes::{
     actor, array, array_mut, if_match, json_body, module_error, relay_config_family_write, service,
-    stored_snapshot, valid_ip_or_cidr,
+    stored_snapshot, sub_node_local_only, valid_ip_or_cidr,
 };
 use crate::api::response::success;
 use crate::config_apply::{ConfigActor, ConfigService};
@@ -553,6 +553,11 @@ pub(crate) async fn put_unifi_api_key(
     body: Result<Json<ApiKeyBody>, JsonRejection>,
 ) -> Result<impl IntoResponse, ControlApiError> {
     let _ = service(&state)?;
+    if state.is_cluster_sub_node() {
+        return Err(sub_node_local_only(
+            "PUT /api/v1/clients/unifi-profiles/{id}/api-key",
+        ));
+    }
     if id.trim().is_empty() {
         return Err(module_error(
             "clients.config.invalid",

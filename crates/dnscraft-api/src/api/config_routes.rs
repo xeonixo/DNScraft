@@ -110,6 +110,20 @@ pub(crate) fn module_error(code: &'static str, reason: &str) -> ControlApiError 
     }
 }
 
+/// Refusal for a write that only changes this node's local runtime state.
+///
+/// These writes are not relayed to the master (there is no
+/// `relay_config_family_write` for them), so a sub-node must refuse them
+/// instead of reporting success for a change only that node can see.
+pub(crate) fn sub_node_local_only(endpoint: &str) -> ControlApiError {
+    module_error(
+        "cluster.sub_node_local_only",
+        &format!(
+            "{endpoint} applies only on the cluster master; use the master or wait for relay support"
+        ),
+    )
+}
+
 /// Parses a JSON body, mapping malformed input to a module's stable code.
 pub(crate) fn json_body<T: DeserializeOwned>(
     body: Result<Json<T>, JsonRejection>,

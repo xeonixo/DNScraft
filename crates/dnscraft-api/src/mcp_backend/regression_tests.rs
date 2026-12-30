@@ -17,7 +17,7 @@ use dnscraft_proto::{Class, Name, Rcode, RecordType};
 use dnscraft_resolver::Query;
 use serde_json::{Value, json};
 
-use super::mcp_backend_for_test_wired;
+use super::{ControlMcpBackend, McpBackendInner, mcp_backend_for_test_wired};
 use crate::api::clients_routes::{ClientDirectory, DirectoryClient, SyncSummary};
 use crate::api::filter_routes::ServiceCatalogProvider;
 use crate::config::QueryLogConfig;
@@ -453,4 +453,72 @@ async fn set_blocked_service_audits_the_token_as_actor() {
         .find(|row| row.action == "mcp.set_blocked_service")
         .expect("audit row written");
     assert_eq!(row.actor_id, "tok-1");
+}
+
+/// A backend with nothing wired: every write below would fail on its missing
+/// engine, so the error that comes back names the guard that fired first.
+fn bare_backend() -> ControlMcpBackend {
+    ControlMcpBackend::new(Arc::new(McpBackendInner {
+        policy: None,
+        filter: None,
+        query_log: None,
+        tokens: None,
+        audit: None,
+        config: None,
+        clock: Arc::new(ManualClock::new(base_time())),
+        tls: None,
+        resolver: None,
+        clients: None,
+        listeners: None,
+        node_id: "node-a".into(),
+        version: "0.0.0".into(),
+        start_time: std::time::Instant::now(),
+        mcp_config: dnscraft_mcp::McpConfig::default(),
+        oidc_issuer: None,
+        cluster_broadcast: Arc::new(Mutex::new(None)),
+        list_alerts: None,
+        tls_admin: None,
+        service_catalog: None,
+    }))
+}
+
+/// The MCP write tools bypass the HTTP handlers, so the sub-node refusal has to
+/// live in the backend too: these four only change this node's engines.
+#[tokio::test]
+async fn sub_node_backend_refuses_runtime_only_writes() {
+    use dnscraft_mcp::dto::{CancelTempAllowParams, PauseParams, TempAllowParams};
+
+    let backend = bare_backend().with_sub_node(true);
+    let errors = [
+        backend
+            .allow_temporarily(TempAllowParams::default())
+            .await
+            .unwrap_err(),
+        backend
+            .pause_filter_set(PauseParams::default())
+            .await
+            .unwrap_err(),
+        backend.resume_filter_set(None).await.unwrap_err(),
+        backend
+            .cancel_temporary_allow(CancelTempAllowParams::default())
+            .await
+            .unwrap_err(),
+    ];
+    for error in errors {
+        assert_eq!(error.code(), "cluster.sub_node_local_only");
+        assert!(
+            error.params().is_some_and(|params| params["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("cluster master"))),
+            "{error:?}"
+        );
+    }
+
+    // On a master or a standalone node the same calls reach the engine lookup.
+    let master = bare_backend();
+    let error = master
+        .pause_filter_set(PauseParams::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "control_api.internal");
 }

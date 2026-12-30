@@ -287,6 +287,14 @@ struct Harness {
 }
 
 async fn harness_with(status: TlsStatus, fail: Option<&'static str>) -> Harness {
+    harness_with_role(status, fail, None).await
+}
+
+async fn harness_with_role(
+    status: TlsStatus,
+    fail: Option<&'static str>,
+    role: Option<dnscraft_cluster::Role>,
+) -> Harness {
     let clock = Arc::new(ManualClock::new(at(NOW)));
     let db = Db::open_in_memory(clock).await.unwrap();
     let service = Arc::new(ConfigService::new(
@@ -296,13 +304,18 @@ async fn harness_with(status: TlsStatus, fail: Option<&'static str>) -> Harness 
         "node-a",
     ));
     let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let router = AppState::new()
+    let state = AppState::new()
         .with_config_service(service)
         .with_tls(Arc::new(StaticStatus(status)))
         .with_tls_admin(Arc::new(FakeAdmin {
             calls: Arc::clone(&calls),
             fail,
-        }))
+        }));
+    let state = match role {
+        Some(role) => state.with_cluster_role(role),
+        None => state,
+    };
+    let router = state
         .router()
         // The rate-limiter middleware extracts the peer address; without a
         // ConnectInfo the request would fail before reaching the handler.
@@ -545,4 +558,35 @@ async fn engine_tls_errors_are_forwarded_unchanged_and_audited_as_failures() {
             && record.result == "error"
             && record.error_code.as_deref() == Some("tls.acme.order_pending")
     }));
+}
+
+/// A manual certificate upload only changes the certificate this node serves;
+/// it is never relayed, so a sub-node refuses it instead of reporting success.
+#[tokio::test]
+async fn sub_node_refuses_a_manual_certificate_upload() {
+    let harness = harness_with_role(
+        TlsStatus::new(TlsMode::SelfSigned, "fp"),
+        None,
+        Some(dnscraft_cluster::Role::SubNode),
+    )
+    .await;
+
+    let (code, body) = request(
+        &harness.router,
+        Method::PUT,
+        "/api/v1/tls/certificate",
+        Some(json!({
+            "cert_pem": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+            "key_pem": "-----BEGIN PRIVATE KEY-----\nMIIEvQ\n-----END PRIVATE KEY-----\n",
+        })),
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "cluster.sub_node_local_only");
+    assert!(
+        calls(&harness).is_empty(),
+        "no certificate may be installed"
+    );
+    assert!(harness.db.audit_list(10, 0).await.unwrap().is_empty());
 }

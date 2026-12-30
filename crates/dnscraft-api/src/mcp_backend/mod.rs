@@ -208,11 +208,36 @@ impl McpBackendInner {
 
 pub(crate) struct ControlMcpBackend {
     inner: Arc<McpBackendInner>,
+    /// True on a cluster sub-node: runtime-only writes are refused there.
+    sub_node: bool,
 }
 
 impl ControlMcpBackend {
     pub fn new(inner: Arc<McpBackendInner>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            sub_node: false,
+        }
+    }
+
+    /// Marks this backend as running on a cluster sub-node.
+    ///
+    /// The runtime commands that only change this node's engines are never
+    /// relayed to the master, so the backend refuses them with
+    /// `cluster.sub_node_local_only` instead of reporting a local-only success.
+    pub(crate) fn with_sub_node(mut self, sub_node: bool) -> Self {
+        self.sub_node = sub_node;
+        self
+    }
+
+    /// Refuses a runtime-only write on a sub-node.
+    fn reject_local_only(&self, endpoint: &str) -> Result<(), BackendError> {
+        if !self.sub_node {
+            return Ok(());
+        }
+        Err(backend_error(
+            crate::api::config_routes::sub_node_local_only(endpoint),
+        ))
     }
 
     /// The directory entry with this id, if any.
@@ -733,6 +758,7 @@ impl McpBackend for ControlMcpBackend {
         &self,
         params: TempAllowParams,
     ) -> Result<TempAllowResult, BackendError> {
+        self.reject_local_only("allow_temporarily")?;
         rule_writes::allow_temporarily(self, params).await
     }
 
@@ -770,6 +796,7 @@ impl McpBackend for ControlMcpBackend {
     }
 
     async fn pause_filter_set(&self, params: PauseParams) -> Result<PauseResult, BackendError> {
+        self.reject_local_only("pause_filter_set")?;
         rule_writes::pause_filter_set(self, params).await
     }
 
@@ -777,6 +804,7 @@ impl McpBackend for ControlMcpBackend {
         &self,
         filter_set_id: Option<&str>,
     ) -> Result<ResumeResult, BackendError> {
+        self.reject_local_only("resume_filter_set")?;
         rule_writes::resume_filter_set(self, filter_set_id).await
     }
 
@@ -1110,6 +1138,7 @@ impl McpBackend for ControlMcpBackend {
         &self,
         params: CancelTempAllowParams,
     ) -> Result<CancelTempAllowResult, BackendError> {
+        self.reject_local_only("remove_temporary_allow")?;
         rule_writes::cancel_temporary_allow(self, params).await
     }
 

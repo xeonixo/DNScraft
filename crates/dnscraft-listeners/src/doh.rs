@@ -412,7 +412,15 @@ fn handle_accept<H>(
                     break;
                 }
                 changed = listener_shutdown.changed() => {
-                    if changed.is_err() || *listener_shutdown.borrow() {
+                    if changed.is_err() {
+                        // Sender dropped: shutdown is final and no further
+                        // change can arrive. Without this, `changed()` returns
+                        // Err immediately on every iteration and the loop
+                        // spins, recomputing the grace deadline forever.
+                        conn.as_mut().graceful_shutdown();
+                        break;
+                    }
+                    if *listener_shutdown.borrow() && !shutting_down {
                         shutting_down = true;
                         conn.as_mut().graceful_shutdown();
                         if !skip_app_idle {

@@ -1708,3 +1708,98 @@ async fn aborted_doh_bodies_do_not_ban_but_oversized_ones_do() {
     assert!(banned.is_err(), "over-length bodies must still ban");
     h.stop().await;
 }
+
+fn cpu_secs() -> f64 {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "cputime=", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    let s = String::from_utf8(out.stdout).unwrap();
+    s.trim()
+        .split(':')
+        .fold(0.0, |a, p| a * 60.0 + p.parse::<f64>().unwrap())
+}
+
+async fn proof_b2(drop_sender: bool) -> (f64, u64) {
+    install_ring();
+    let h = web_harness(Exposure::Local, web_slot()).await;
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let paddr = proxy.local_addr().unwrap();
+    let saddr = h.addr;
+    let (freeze_tx, mut freeze) = watch::channel(false);
+    tokio::spawn(async move {
+        let (mut c, _) = proxy.accept().await.unwrap();
+        let mut s = TcpStream::connect(saddr).await.unwrap();
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut c, &mut s) => {},
+            _ = freeze.changed() => { std::future::pending::<()>().await; }
+        }
+    });
+    let tcp = TcpStream::connect(paddr).await.unwrap();
+    let tls = connector(&[b"h2"])
+        .connect(ServerName::try_from("dns.example.com").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    let _c = tokio::spawn(conn);
+    let _ = sender
+        .send_request(get_req("/"))
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap();
+    freeze_tx.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // same steps as ListenerSet::stop_one
+    let DohHarness {
+        stats, shutdown, mut join, ..
+    } = h;
+    let _ = shutdown.send(true);
+    if tokio::time::timeout(Duration::from_secs(2), &mut join)
+        .await
+        .is_err()
+    {
+        join.abort();
+        let _ = join.await;
+    }
+    let keep = if drop_sender {
+        drop(shutdown);
+        None
+    } else {
+        Some(shutdown)
+    };
+    let c0 = cpu_secs();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let used = cpu_secs() - c0;
+    drop(keep);
+    (used, stats.closed.load(Ordering::Relaxed))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proof_b2_control_sender_alive() {
+    let r = proof_b2(false).await;
+    println!(
+        "control: cpu {:.2}s of 10s, closed={}",
+        r.0, r.1
+    );
+    assert!(r.0 < 2.0, "control should not spin: cpu {:.2}s", r.0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proof_b2_after_reload() {
+    let r = proof_b2(true).await;
+    println!(
+        "after reload: cpu {:.2}s of 10s, closed={}",
+        r.0, r.1
+    );
+    assert!(
+        r.0 < 2.0,
+        "after reload should not spin on dropped shutdown sender: cpu {:.2}s",
+        r.0
+    );
+}

@@ -230,20 +230,9 @@ impl ApplyTls for TlsApplier {
     }
 }
 
-/// Wires the five adapters around the assembled engines and listener set, plus
-/// the query log's runtime settings and the stdout debug gate.
-///
-/// A TLS section is only applied when a TLS engine exists; an unconfigured
-/// `[tls]` section leaves the slot empty, so the service treats it as a no-op.
-pub(crate) fn appliers(
-    engines: &Engines,
-    listeners: &Arc<ListenerSet<PolicyEngine>>,
-    query_log: &Arc<QueryLog>,
-    stdout_queries: Arc<dnscraft_api::StdoutQueriesGate>,
-    db: &Db,
-    node_id: &str,
-    oidc: Option<Arc<dnscraft_api::OidcRuntime>>,
-) -> ModuleAppliers {
+/// The appliers of the sections that need neither the listener set nor the TLS
+/// engine, so they can run before any listener binds.
+fn engine_appliers(engines: &Engines, db: &Db, node_id: &str) -> ModuleAppliers {
     ModuleAppliers {
         filtering: Some(Arc::new(FilteringApplier {
             engine: Arc::clone(&engines.filtering),
@@ -259,6 +248,59 @@ pub(crate) fn appliers(
         policy: Some(Arc::new(PolicyApplier {
             engine: Arc::clone(&engines.policy),
         })),
+        ..ModuleAppliers::default()
+    }
+}
+
+/// Applies the engine-only sections of a stored `snapshot` (filtering,
+/// resolver, clients, policy) to the live engines.
+///
+/// Startup runs this before the listeners bind: a stored snapshot that differs
+/// from the TOML would otherwise be missing for every answer served until the
+/// whole snapshot is applied. The order and the validate-then-apply semantics
+/// match the config service's apply order; `listeners` and `tls` are left to
+/// the full apply, which needs the running listener set.
+pub(crate) async fn apply_engine_sections(
+    engines: &Engines,
+    snapshot: &Value,
+    db: &Db,
+    node_id: &str,
+) -> Result<(), ControlApiError> {
+    let modules = engine_appliers(engines, db, node_id);
+    if let (Some(module), Some(config)) = (&modules.filtering, snapshot.get("filtering")) {
+        module.validate(config)?;
+        module.apply(config).await?;
+    }
+    if let (Some(module), Some(config)) = (&modules.resolver, snapshot.get("resolver")) {
+        module.validate(config)?;
+        module.apply(config).await?;
+    }
+    if let (Some(module), Some(config)) = (&modules.clients, snapshot.get("clients")) {
+        module.validate(config)?;
+        module.apply(config).await?;
+    }
+    if let (Some(module), Some(config)) = (&modules.policy, snapshot.get("policy")) {
+        module.validate(config)?;
+        module.apply(config).await?;
+    }
+    Ok(())
+}
+
+/// Wires the five adapters around the assembled engines and listener set, plus
+/// the query log's runtime settings and the stdout debug gate.
+///
+/// A TLS section is only applied when a TLS engine exists; an unconfigured
+/// `[tls]` section leaves the slot empty, so the service treats it as a no-op.
+pub(crate) fn appliers(
+    engines: &Engines,
+    listeners: &Arc<ListenerSet<PolicyEngine>>,
+    query_log: &Arc<QueryLog>,
+    stdout_queries: Arc<dnscraft_api::StdoutQueriesGate>,
+    db: &Db,
+    node_id: &str,
+    oidc: Option<Arc<dnscraft_api::OidcRuntime>>,
+) -> ModuleAppliers {
+    ModuleAppliers {
         listeners: Some(Arc::new(ListenersApplier {
             set: Arc::downgrade(listeners),
         })),
@@ -272,6 +314,7 @@ pub(crate) fn appliers(
         stdout_queries: Some(stdout_queries),
         oidc,
         web: Some(listeners.web_slot()),
+        ..engine_appliers(engines, db, node_id)
     }
 }
 
@@ -310,6 +353,77 @@ mod tests {
             matches!(error, ControlApiError::Module { code, .. } if code == "filter_list.url_invalid")
         );
         let error = parse::<FilterConfig>(&json!({ "sets": "no" }), FILTERING_INVALID).unwrap_err();
+        assert_eq!(error.code(), FILTERING_INVALID);
+    }
+
+    /// A stored snapshot that differs from the TOML reaches the engines
+    /// through [`apply_engine_sections`], which startup runs before any
+    /// listener binds (D4).
+    #[tokio::test]
+    async fn stored_engine_sections_replace_the_toml_engines() {
+        use dnscraft_filtering::{DomainName, SetId, Verdict};
+
+        let dir =
+            std::env::temp_dir().join(format!("dnscraft-apply-sections-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config: crate::Config = toml::from_str(&format!(
+            r#"
+public_domain = "example.com"
+data_dir = "{data}"
+
+[filtering]
+lists = []
+update_interval = "1d"
+max_list_size_mb = 16
+
+[[filtering.sets]]
+id = "default"
+name = "Default"
+lists = []
+custom_rules = "||toml.example^"
+services = []
+block_mode = "Refused"
+mcp_rules = []
+"#,
+            data = dir.display(),
+        ))
+        .unwrap();
+        config.resolver.root_hints = vec!["127.0.0.1:9".parse().unwrap()];
+        let clock: Arc<dyn dnscraft_filtering::Clock> = Arc::new(dnscraft_filtering::SystemClock);
+        let engines = crate::engine::build_engines(&config, clock).await.unwrap();
+        let set = SetId::new("default").unwrap();
+        let verdict = |name: &str| {
+            engines
+                .filtering
+                .match_name(
+                    &set,
+                    &DomainName::parse(name).unwrap(),
+                    1,
+                    std::time::SystemTime::now(),
+                )
+                .unwrap()
+        };
+        assert!(matches!(verdict("toml.example"), Verdict::Blocked(_)));
+        assert!(matches!(verdict("stored.example"), Verdict::Pass));
+
+        let db = Db::open(&dir.join("t.db"), Arc::new(dnscraft_api::SystemClock))
+            .await
+            .unwrap();
+        let mut snapshot = crate::config_snapshot(&config, &ListenersConfig::default()).unwrap();
+        snapshot["filtering"]["sets"][0]["custom_rules"] = json!("||stored.example^");
+        apply_engine_sections(&engines, &snapshot, &db, "node-a")
+            .await
+            .unwrap();
+
+        assert!(matches!(verdict("stored.example"), Verdict::Blocked(_)));
+        assert!(matches!(verdict("toml.example"), Verdict::Pass));
+
+        // Same validate-then-apply semantics as the config service: a stored
+        // section that does not parse fails with the module's own code.
+        snapshot["filtering"]["sets"][0]["block_mode"] = json!("Nonsense");
+        let error = apply_engine_sections(&engines, &snapshot, &db, "node-a")
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), FILTERING_INVALID);
     }
 

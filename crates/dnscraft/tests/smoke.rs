@@ -592,3 +592,123 @@ async fn rejected_policy_record_keeps_the_stored_version() {
     app.shutdown(Duration::from_secs(1)).await;
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+/// TOML for the stored-snapshot tests: the smoke config plus one filter set
+/// that blocks `rules`, with the UDP listener on a fixed port so a query can
+/// race the boot.
+fn filtering_toml(data_dir: &Path, port: u16, dns_port: u16, rules: &str) -> String {
+    let base = config_toml(data_dir, port, "paperless").replace(
+        "address = \"127.0.0.1:0\"",
+        &format!("address = \"127.0.0.1:{dns_port}\""),
+    );
+    format!(
+        r#"{base}
+[filtering]
+lists = []
+update_interval = "1d"
+max_list_size_mb = 16
+
+[[filtering.sets]]
+id = "default"
+name = "Default"
+lists = []
+custom_rules = "{rules}"
+services = []
+block_mode = "Refused"
+mcp_rules = []
+"#
+    )
+}
+
+/// One A query for `name`; the response RCODE, or `None` when nothing answered
+/// within `wait`.
+fn udp_rcode(dns_port: u16, name: &str, wait: Duration) -> Option<u8> {
+    let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.trim_end_matches('.').split('.') {
+        query.push(u8::try_from(label.len()).unwrap());
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    socket.set_read_timeout(Some(wait)).unwrap();
+    socket.send_to(&query, ("127.0.0.1", dns_port)).ok()?;
+    let mut buf = [0u8; 512];
+    let (len, _) = socket.recv_from(&mut buf).ok()?;
+    (len >= 4).then(|| buf[3] & 0x0f)
+}
+
+/// The RCODE of the first answer the listener gives, waiting for it to bind.
+fn first_answer_rcode(dns_port: u16, name: &str) -> u8 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Some(rcode) = udp_rcode(dns_port, name, Duration::from_millis(50)) {
+            return rcode;
+        }
+    }
+    panic!("the listener never answered a query for {name}");
+}
+
+/// D4: a stored snapshot that differs from the TOML is applied before the
+/// listeners bind, so no query is answered from the TOML engines. Without the
+/// pre-apply the first answers of this boot would come from the TOML rules.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_snapshot_filters_before_the_first_answer() {
+    /// RCODE REFUSED: how this filter set answers a blocked name.
+    const REFUSED: u8 = 5;
+    /// RCODE SERVFAIL: the unroutable root hint, i.e. the name was not blocked.
+    const SERVFAIL: u8 = 2;
+
+    let data_dir = temp_dir("stored-preapply");
+    let port = free_port();
+    let dns_port = free_port();
+    let toml = filtering_toml(&data_dir, port, dns_port, "||toml.example^");
+
+    // First boot seeds the store from the TOML.
+    let app = boot(&toml).await;
+    app.shutdown(Duration::from_secs(1)).await;
+
+    // An admin edit from that run: the store now blocks another domain.
+    let db = Db::open(
+        &dnscraft_api::config_db_path(&data_dir),
+        Arc::new(dnscraft_api::SystemClock),
+    )
+    .await
+    .unwrap();
+    let store = ConfigStore::new(db);
+    let version = store.current().await.unwrap().expect("seeded version");
+    let mut stored = store.load(version).await.unwrap().expect("snapshot");
+    stored["filtering"]["sets"][0]["custom_rules"] = json!("||stored.example^");
+    store.store(&stored).await.unwrap();
+
+    // Second boot: query while it runs, so the answer comes from the listener
+    // as soon as it binds, not only after the control-api is up.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let poller = std::thread::spawn(move || {
+        let _ = tx.send(first_answer_rcode(dns_port, "stored.example"));
+    });
+    let app = boot(&toml).await;
+    poller.join().unwrap();
+    let rcode = rx.recv().unwrap();
+    assert_eq!(
+        rcode, REFUSED,
+        "the stored rule must be live for the very first answer"
+    );
+
+    // The TOML rule is gone: the store owns the config after the first seed.
+    assert_ne!(
+        udp_rcode(dns_port, "toml.example", Duration::from_secs(5)),
+        Some(REFUSED),
+        "the TOML rules must not come back on a later boot"
+    );
+    assert_eq!(
+        udp_rcode(dns_port, "stored.example", Duration::from_secs(5)),
+        Some(REFUSED)
+    );
+    // SERVFAIL above is the unroutable root hint doing its job.
+    assert_eq!(
+        udp_rcode(dns_port, "other.example", Duration::from_secs(5)),
+        Some(SERVFAIL)
+    );
+    app.shutdown(Duration::from_secs(1)).await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

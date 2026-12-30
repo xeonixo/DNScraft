@@ -377,6 +377,44 @@ pub async fn build_with_enrollment(
     let listener_sink = Arc::clone(&sink);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let api_acme = certs.clone();
+    // D4: the stored snapshot can differ from the TOML (an admin edit from an
+    // earlier run, or the master's config on a sub-node). Its engine-only
+    // sections are applied before any listener binds, so no answer is served
+    // from the TOML engines while the stored filtering, resolver, clients or
+    // policy is still missing. `apply_stored_config` re-applies the whole
+    // snapshot below once the listener set exists (idempotent, and the only
+    // place `listeners` and `tls` are applied).
+    if let Some(version) = store.current().await.map_err(|e| {
+        Error::startup(
+            "dnscraft.startup.config_apply",
+            format!("config store: {e}"),
+        )
+    })? {
+        let stored = store.load(version).await.map_err(|e| {
+            Error::startup(
+                "dnscraft.startup.config_apply",
+                format!("config store: {e}"),
+            )
+        })?;
+        let Some(stored) = stored else {
+            return Err(Error::startup(
+                "dnscraft.startup.config_apply",
+                format!("config store points at version {version} but no snapshot is stored"),
+            ));
+        };
+        apply::apply_engine_sections(&engines, &stored, &db, node_id.as_str())
+            .await
+            .map_err(|e| {
+                Error::startup(
+                    "dnscraft.startup.config_apply",
+                    format!("config store: {e}"),
+                )
+            })?;
+        tracing::info!(
+            version,
+            "applied the stored engine sections before binding listeners"
+        );
+    }
     let set = Arc::new(
         ListenerSet::start(
             listeners,

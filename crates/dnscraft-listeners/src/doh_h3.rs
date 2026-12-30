@@ -440,17 +440,37 @@ where
         }
     };
 
+    // Observe shutdown like `serve_h3`: a quiet cluster stream holds a
+    // connection permit indefinitely, so without this `serve_doh_h3` waits
+    // forever in `acquire_many` and the UDP socket is never released for a
+    // reload rebind. Closing the QUIC connection ends the stream and
+    // releases the permit; live streams are unaffected while not shutting down.
+    let mut listener_shutdown = shared.doh.shutdown.clone();
+    if *listener_shutdown.borrow() {
+        conn.close(VarInt::from_u32(0), b"shutdown");
+        return;
+    }
     loop {
-        match h3_conn.accept().await {
-            Ok(Some(resolver)) => {
-                let attachment = attachment.clone();
-                let peer_cert = peer_cert.clone();
-                tokio::spawn(async move {
-                    let _ = dispatch_cluster_h3(resolver, attachment, peer, peer_cert).await;
-                });
+        tokio::select! {
+            changed = listener_shutdown.changed() => {
+                if changed.is_err() || *listener_shutdown.borrow() {
+                    conn.close(VarInt::from_u32(0), b"shutdown");
+                    return;
+                }
             }
-            Ok(None) => return,
-            Err(_) => return,
+            accepted = h3_conn.accept() => {
+                match accepted {
+                    Ok(Some(resolver)) => {
+                        let attachment = attachment.clone();
+                        let peer_cert = peer_cert.clone();
+                        tokio::spawn(async move {
+                            let _ = dispatch_cluster_h3(resolver, attachment, peer, peer_cert).await;
+                        });
+                    }
+                    Ok(None) => return,
+                    Err(_) => return,
+                }
+            }
         }
     }
 }

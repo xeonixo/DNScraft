@@ -192,6 +192,8 @@ pub struct App {
     backup: JoinHandle<()>,
     /// Periodic retry of failed listener binds; aborted on shutdown.
     bind_retry: JoinHandle<()>,
+    /// Hourly query-log retention pass; aborted on shutdown.
+    retention: JoinHandle<()>,
 }
 
 impl App {
@@ -226,6 +228,9 @@ impl App {
         // Wait for it: a retry in progress holds a clone of the listener set.
         self.bind_retry.abort();
         let _ = self.bind_retry.await;
+        // A retention pass in progress holds the store; let it stop first.
+        self.retention.abort();
+        let _ = self.retention.await;
         if let Some(set) = Arc::into_inner(self.set) {
             set.shutdown(grace).await;
         } else {
@@ -338,6 +343,15 @@ pub async fn build_with_enrollment(
         )
     })?;
     let query_log_task = Some(handle.spawn(Arc::clone(&query_log).run(query_rx)));
+    // Inserts prune expired rows in chunks, but `query_log_name` (the
+    // distinct-name inventory substring search reads) is only pruned by an
+    // explicit retention pass. The task runs one at startup (its first tick is
+    // due immediately) and then hourly, so the inventory cannot grow forever
+    // and never leaks into a backup.
+    let retention = QueryLog::spawn_retention_task(
+        Arc::downgrade(&query_log),
+        dnscraft_api::RETENTION_INTERVAL,
+    );
 
     // The JSON-lines stdout writer is always wired but gated: bootstrap
     // `[log] queries` and runtime `stdout_queries` control whether events
@@ -518,6 +532,7 @@ pub async fn build_with_enrollment(
         cluster: control_api.cluster,
         backup: control_api.backup,
         bind_retry,
+        retention,
     })
 }
 

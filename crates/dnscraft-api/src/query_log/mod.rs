@@ -21,6 +21,7 @@ use std::net::IpAddr;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -111,6 +112,10 @@ const RETENTION_CHUNK: usize = 5_000;
 
 /// Live-stream queue per subscriber, in events (WX2).
 const STREAM_QUEUE: usize = 512;
+
+/// How often the background driver runs a retention pass: inserts prune rows
+/// in chunks, but the distinct-name inventory is only pruned by such a pass.
+pub const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Milliseconds in a day, used to turn [`QueryLogConfig::retention_days`] into
 /// a microsecond window.
@@ -423,6 +428,34 @@ impl QueryLog {
                 tracing::error!(error = %error, "query-log batch insert failed");
             }
         }
+    }
+
+    /// Spawns the periodic retention driver over `query_log`.
+    ///
+    /// The first tick of [`tokio::time::interval`] is due immediately, so the
+    /// task also runs one pass at startup; later passes repeat every `period`.
+    /// The loop holds only a [`Weak`] handle: once the app drops the log the
+    /// task returns on its next tick. A failed pass is logged and retried on
+    /// the next tick, and a late pass never queues up ticks.
+    pub fn spawn_retention_task(
+        query_log: Weak<QueryLog>,
+        period: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let Some(query_log) = query_log.upgrade() else {
+                    return;
+                };
+                match query_log.apply_retention().await {
+                    Ok(0) => {}
+                    Ok(deleted) => tracing::debug!(deleted, "query-log retention pass"),
+                    Err(error) => tracing::error!(error = %error, "query-log retention failed"),
+                }
+            }
+        })
     }
 
     /// Deletes rows older than the configured retention window.
@@ -1712,6 +1745,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(orphaned, 0, "apply_retention must prune the name inventory");
+    }
+
+    /// The production driver prunes on its own: no direct `apply_retention`
+    /// call is made here, yet the name of an expired row leaves the inventory.
+    #[tokio::test]
+    async fn the_retention_task_prunes_expired_names() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let db = Db::open_in_memory(Arc::new(ManualClock::new(now)))
+            .await
+            .unwrap();
+        let log = Arc::new(QueryLog::new(
+            db.clone(),
+            QueryLogConfig {
+                retention_days: 1,
+                ..QueryLogConfig::default()
+            },
+            "node-a",
+        ));
+
+        // The batch insert deletes the expired *row* chunk-wise and leaves its
+        // name behind; only a retention pass prunes the inventory.
+        let day = Duration::from_secs(86_400);
+        log.insert_batch(vec![
+            event("stale", now - 2 * day),
+            event("fresh", now - Duration::from_secs(60)),
+        ])
+        .await
+        .unwrap();
+        log.insert_batch(vec![event("later", now - Duration::from_secs(30))])
+            .await
+            .unwrap();
+
+        let task = QueryLog::spawn_retention_task(Arc::downgrade(&log), Duration::from_millis(20));
+        let names = |name: &'static str| {
+            let db = db.clone();
+            async move {
+                db.with_conn(move |conn| {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM query_log_name WHERE name = ?1",
+                        params![name],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(db_err)
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while names("stale.example.com").await != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the retention task never pruned the expired name"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        task.abort();
+        assert_eq!(
+            names("fresh.example.com").await,
+            1,
+            "a retained name must survive the pass"
+        );
     }
 
     /// Fills `query_log` with `n` rows: names with a periodic `rare` prefix, times

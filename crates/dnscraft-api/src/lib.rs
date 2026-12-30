@@ -93,7 +93,7 @@ pub use oidc_runtime::OidcRuntime;
 pub use protected_list::{derive_protected_domains, populate_mcp_protected_domains};
 pub use query_log::{
     ClientEnricher, ClientView, Order, OrderBy, QueryLog, QueryLogFilter, QueryLogPage,
-    QueryLogSink,
+    QueryLogSink, RETENTION_INTERVAL,
 };
 pub use server::{
     AppState, ListenersStatusProvider, Readiness, SharedBody, handle_request, prepare_router, serve,

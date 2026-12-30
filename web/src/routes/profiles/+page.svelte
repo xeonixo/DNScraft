@@ -134,7 +134,6 @@
 				.filter(Boolean);
 		try {
 			await patchConfigSection('policy', {
-				...policyBaseline,
 				default_rebind: formDefaultRebind,
 				ptr_prefixes: lines(formPtrPrefixes),
 				local_nxdomain_suffixes: lines(formLocalNxdomain),

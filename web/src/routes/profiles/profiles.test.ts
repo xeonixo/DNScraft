@@ -134,6 +134,55 @@ describe('profiles delete guard', () => {
 	});
 });
 
+describe('policy globals', () => {
+	it('preserves profile changes made after the page loaded', async () => {
+		let fresh = false;
+		const stalePolicy = {
+			profiles: [profile('default')],
+			default_rebind: true,
+			ptr_prefixes: ['stale.example'],
+			local_nxdomain_suffixes: [],
+			rebind_check_forward_zones: [],
+		};
+		const freshPolicy = { ...stalePolicy, profiles: [profile('default'), profile('kids')] };
+		handlers['GET /api/v1/config'] = () => {
+			return ok({
+				version: fresh ? 4 : 3,
+				config: {
+					policy: fresh ? freshPolicy : stalePolicy,
+					resolver: { forward_zones: [] },
+				},
+			});
+		};
+		handlers['PUT /api/v1/config'] = () => ok({ version: 5 });
+		const user = userEvent.setup();
+		render(ProfilesPage);
+		await user.click(await screen.findByRole('button', { name: m.profiles_policy_advanced() }));
+		await waitFor(() =>
+			expect(screen.getByLabelText(m.profiles_ptr_prefixes_label())).toHaveValue('stale.example'),
+		);
+		fresh = true;
+
+		await user.click(screen.getByRole('button', { name: m.action_save() }));
+
+		await waitFor(() =>
+			expect(
+				fetchMock.mock.calls.some(
+					([url, init]) =>
+						String(url).endsWith('/api/v1/config') && init?.method === 'PUT',
+				),
+			).toBe(true),
+		);
+		const put = fetchMock.mock.calls.find(
+			([url, init]) => String(url).endsWith('/api/v1/config') && init?.method === 'PUT',
+		);
+		const body = JSON.parse(String(put?.[1]?.body)) as {
+			policy: { profiles: { id: string }[] };
+		};
+		expect(body.policy.profiles.map((entry) => entry.id)).toEqual(['default', 'kids']);
+	});
+});
+
 describe('listeners delete confirmation', () => {
 	it('names the listener and says clients using it lose DNS', async () => {
 		const user = userEvent.setup();
